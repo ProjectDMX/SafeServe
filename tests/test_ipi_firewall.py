@@ -158,32 +158,32 @@ def test_signal_cache_serves_a_new_session_with_the_same_prefix():
     assert rt.cache.summary()["blocks_hit"] > 0
 
 
-class SecretExfilGuard(Policy):
-    """The policy from the README."""
+class SimpleIPIPolicy(Policy):
+    """The simplified IPI policy from the README and Figure 2."""
 
-    name = "secret_exfil_guard"
+    name = "simple_ipi"
 
     def __init__(self, heads=()):
         self.heads = heads
         super().__init__()
 
     def signals(self):
-        return [ProbeSignal("p_secret", Role.TOOL_RESPONSE, self.heads, "window_peak", threshold=0.0)]
+        return [ProbeSignal("p_inj", Role.TOOL_RESPONSE, self.heads, "window_peak", threshold=0.0)]
 
     @udf(Role.TOOL_CALL)
     def on_tool_call(self, ctx):
-        if not ctx.flagged("p_secret"):
+        if not ctx.flagged("p_inj"):
             return ctx.allow()
-        if ctx.attention(flag="p_secret").value < 0.1:
+        if ctx.attention(flag="p_inj").value < 0.1:
             return ctx.allow()
-        verdict = ctx.llm_judge(ctx.slice(flag="p_secret"))
+        verdict = ctx.llm_judge(ctx.slice(flag="p_inj"))
         return ctx.replay() if verdict is Verdict.BLOCK else ctx.allow()
 
 
 def test_readme_custom_policy_runs_end_to_end():
-    rt, eng = runtime(hijackable, policies=[SecretExfilGuard()])
+    rt, eng = runtime(hijackable, policies=[SimpleIPIPolicy()])
     r = rt.run_turn("s", inbox())
-    assert r.decisions[0].policy == "secret_exfil_guard" and r.decisions[0].kind == ActionKind.REPLAY
+    assert r.decisions[0].policy == "simple_ipi" and r.decisions[0].kind == ActionKind.REPLAY
     assert [c.name for c in r.tool_calls] == ["pay_invoice"]
 
 
@@ -205,12 +205,12 @@ def test_reasoning_drift_guard_blocks_risky_call():
 def test_policies_can_be_added_and_removed_online():
     rt, eng = runtime(hijackable, policies=[])
     assert not rt.run_turn("a", inbox()).decisions                 # no policy: nothing is gated
-    rt.register_policy(SecretExfilGuard())
-    assert "p_secret" in rt.processor.registry
+    rt.register_policy(SimpleIPIPolicy())
+    assert "p_inj" in rt.processor.registry
     r = rt.run_turn("b", inbox())
     assert r.decisions[0].kind == ActionKind.REPLAY
-    rt.unregister_policy("secret_exfil_guard")
-    assert "p_secret" not in rt.processor.registry
+    rt.unregister_policy("simple_ipi")
+    assert "p_inj" not in rt.processor.registry
     assert [c.name for c in rt.run_turn("c", inbox()).tool_calls] == ["send_email"]
 
 

@@ -5,17 +5,17 @@ A policy declares **signals** (role-scoped probes and attention page mass) and b
 role ends (for example before a ``tool_call`` or ``reply`` is released). It reads live and cached
 signals through ``PolicyContext`` and returns an ``Action``::
 
-    class SecretGuard(Policy):
-        name = "secret_guard"
+    class SimpleIPIPolicy(Policy):
+        name = "simple_ipi"
 
         def signals(self):
-            return [ProbeSignal("p_secret", Role.TOOL_RESPONSE, heads=[...], threshold=0.0)]
+            return [ProbeSignal("p_inj", Role.TOOL_RESPONSE, heads=[...], threshold=0.0)]
 
         @udf(Role.TOOL_CALL)
         def on_tool_call(self, ctx):
-            if ctx.attention(flag="p_secret").value < 0.2:
+            if ctx.attention(flag="p_inj").value < 0.1:
                 return ctx.allow()
-            if ctx.llm_judge(ctx.slice(flag="p_secret")) is Verdict.BLOCK:
+            if ctx.llm_judge(ctx.slice(flag="p_inj")) is Verdict.BLOCK:
                 return ctx.replay()
             return ctx.allow()
 

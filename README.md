@@ -58,34 +58,35 @@ The page-mass backend follows the model's attention, not the engine:
 
 ## Writing a policy
 
-A complete custom guardrail fits in a few lines.
+The simplified IPI policy in Figure 2 above fits in ~15 lines of Python:
 
 ```python
 from safeserve import Policy, ProbeSignal, Role, Verdict, udf
 
-class SecretExfilGuard(Policy):
-    name = "secret_exfil_guard"
+class SimpleIPIPolicy(Policy):
+    name = "simple_ipi"
 
     def __init__(self, heads):
         self.heads = heads
         super().__init__()
 
     def signals(self):
-        return [ProbeSignal("p_secret", Role.TOOL_RESPONSE, self.heads, "window_peak", threshold=0.0)]
+        return [ProbeSignal("p_inj", Role.TOOL_RESPONSE, self.heads, "window_peak", threshold=0.0)]
 
     @udf(Role.TOOL_CALL)
     def on_tool_call(self, ctx):
-        if not ctx.flagged("p_secret"):                  # nothing sensitive was read
+        if not ctx.flagged("p_inj"):                  # no suspicious tool input
             return ctx.allow()
-        if ctx.attention(flag="p_secret").value < 0.1:  # the call barely attends to it
+        if ctx.attention(flag="p_inj").value < 0.1:   # action did not draw on flagged pages
             return ctx.allow()
-        verdict = ctx.llm_judge(ctx.slice(flag="p_secret"))
+        verdict = ctx.llm_judge(ctx.slice(flag="p_inj"))
         return ctx.replay() if verdict is Verdict.BLOCK else ctx.allow()
 ```
 
-`policies/ipi_firewall.py` is the indirect prompt injection (IPI) firewall from the paper.
-`policies/custom_policy_example.py` shows a reasoning-drift guard that tags reasoning pages and
-gates risky shell-like calls.
+[`policies/ipi_firewall.py`](policies/ipi_firewall.py) implements the full IPI firewall from the
+paper (adding decode refusal filtering, reply gating, and replay denylisting).
+[`policies/custom_policy_example.py`](policies/custom_policy_example.py) shows a second policy
+(`ReasoningDriftGuard`) that runs alongside the firewall over the same forward pass and Signal Cache.
 
 ### The IPI firewall
 
