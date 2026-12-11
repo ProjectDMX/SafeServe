@@ -61,13 +61,14 @@ class IPIFirewallConfig:
         return asdict(self)
 
 
-def load_heads(directory: Union[str, Path], allow_missing: bool = False) -> Dict[str, List[LinearHead]]:
+def load_heads(directory: Union[str, Path], allow_missing: bool = False,
+               required: Sequence[str] = ("p_inj",)) -> Dict[str, List[LinearHead]]:
     """Load frozen probe heads saved as ``<probe>.npz`` with ``layers``, ``weights`` and ``bias``.
 
     Optional ``mean`` / ``std`` arrays hold the standardization used during training. A missing
-    directory, or one without any ``.npz`` head, raises ``FileNotFoundError``: a firewall without
-    heads would never flag a page. ``allow_missing=True`` returns ``{}`` instead (dry runs and
-    tests with an engine that provides the score streams itself).
+    directory, or one missing any required head (by default ``p_inj``), raises
+    ``FileNotFoundError``: a firewall without its prefill detector would never flag a page.
+    ``allow_missing=True`` returns what is present (or ``{}``) for dry runs and tests.
     """
     paths = sorted(Path(directory).glob("*.npz"))
     if not paths:
@@ -88,6 +89,9 @@ def load_heads(directory: Union[str, Path], allow_missing: bool = False) -> Dict
                        None if std is None else np.atleast_2d(std)[i])
             for i, l in enumerate(layers)
         ]
+    missing = [name for name in required if name not in out]
+    if missing and not allow_missing:
+        raise FileNotFoundError(f"missing required probe head(s) {missing} in {str(directory)!r}")
     return out
 
 
@@ -110,7 +114,7 @@ class IPIFirewall(Policy):
             ProbeSignal("p_reply", Role.REPLY, h.get("p_reply", ()), "window_peak", c.reply_window,
                         c.reply_stride, c.reply_threshold),
             ProbeSignal("p_refusal", Role.REPLY, h.get("p_refusal", ()), "window_peak", c.reply_window,
-                        c.reply_stride, c.refusal_threshold),
+                        c.reply_stride, c.refusal_threshold, min_coverage=c.refusal_min_coverage),
             AttentionSignal("page_mass", (Role.TOOL_CALL, Role.REPLY), (Role.TOOL_RESPONSE,)),
         ]
 

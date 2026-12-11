@@ -14,9 +14,11 @@ earlier input drove a consequential action.
 
 SafeServe is an introspective serving runtime. It exposes hidden states and page-level attention as
 first-class **signals**, and lets operators program guardrails as **user-defined functions (UDFs)**
-that return **actions**. Probes run role-scoped inside static CUDA graphs. Page attention is captured
-inside fused dense and sparse attention kernels with bitwise-identical outputs. Both are cached next
-to the key-value (KV) prefix blocks across multi-turn sessions.
+that return **actions**. Probes run inside static CUDA graphs via MISO inline heads. Page attention
+is captured in registers inside fused dense split-KV and sparse QSA decode kernels (preserving
+outputs bitwise vs. capture-off in the dense FlashAttention and BigRabbit QSA kernels, and matching
+a dense sparse-softmax reference within $10^{-6}$ on the vLLM QSA capture path). Both are cached
+next to the key-value (KV) prefix blocks across multi-turn sessions.
 
 ![SafeServe Architecture](assets/architecture.png)
 

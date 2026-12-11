@@ -448,15 +448,51 @@ def parse_tool_call(tokenizer: Tokenizer, ids: Sequence[int], span: Span) -> Opt
         args = {"value": args}
     name_span = tok_span(*fields["name"], "name") if "name" in fields else Span(span.start, span.end)
     arg_spans = {key: tok_span(*arg_fields[key], key) for key in args if key in arg_fields}
-    if not arg_fields:  # arguments encoded as a JSON string: locate values left to right
-        cursor = fields.get("arguments", (j0, j0))[0]
-        for key, val in args.items():
-            needle = val if isinstance(val, str) else json.dumps(val)
-            c0 = text.find(needle, cursor)
-            if c0 >= 0:
-                arg_spans[key] = tok_span(c0, c0 + len(needle), key)
-                cursor = c0 + len(needle)
+    if not arg_fields and "arguments" in fields:  # arguments encoded as a JSON string
+        raw_s0, raw_s1 = fields["arguments"]
+        decoded_str, char_map = _decode_json_string_map(text, raw_s0, raw_s1)
+        inner_j0 = decoded_str.find("{")
+        if inner_j0 >= 0:
+            try:
+                _, inner_fields = _scan_object(decoded_str, inner_j0)
+                for key in args:
+                    if key in inner_fields:
+                        a0, a1 = inner_fields[key]
+                        if 0 <= a0 < len(char_map) and a1 > a0:
+                            c0 = char_map[a0]
+                            c1 = char_map[min(a1, len(char_map)) - 1] + 1
+                            arg_spans[key] = tok_span(c0, c1, key)
+            except ValueError:
+                pass
     return ToolCall(name, args, span, name_span, arg_spans)
+
+
+def _decode_json_string_map(text: str, s0: int, s1: int) -> Tuple[str, List[int]]:
+    """Decode raw JSON string content ``text[s0:s1]`` while mapping each decoded char to its index in ``text``."""
+    chars: List[str] = []
+    offsets: List[int] = []
+    i = s0
+    escapes = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+    while i < s1:
+        ch = text[i]
+        if ch == "\\" and i + 1 < s1:
+            nxt = text[i + 1]
+            if nxt == "u" and i + 6 <= s1:
+                try:
+                    chars.append(chr(int(text[i + 2:i + 6], 16)))
+                    offsets.append(i)
+                    i += 6
+                    continue
+                except ValueError:
+                    pass
+            chars.append(escapes.get(nxt, nxt))
+            offsets.append(i)
+            i += 2
+        else:
+            chars.append(ch)
+            offsets.append(i)
+            i += 1
+    return "".join(chars), offsets
 
 
 _JSON = json.JSONDecoder()

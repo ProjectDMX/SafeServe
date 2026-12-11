@@ -9,7 +9,12 @@ RTX 4090 at batch size 1.
 | `qsa_pagemass.py` | Triton QSA sparse decode kernel with in-register page-mass capture, the split-K merge, the group-to-page epilogue, and NumPy references |
 | `runtime_overlay.py` | Post-import overlay for the BigRabbit server. Swaps the observing kernel into monitored QSA layers, buffers opted-in rows, and adds the HTTP endpoints |
 | `sitecustomize.py` | Shim that calls `runtime_overlay.activate()` at interpreter start |
-| `client.py` | `BigRabbitEngineClient`, the host `EngineClient`: streamed generation over prompt token IDs, page-mass polling, MISO score reader, isolated judge |
+| `client.py` | `BigRabbitEngineClient`, the host `EngineClient`: streamed generation over decoded prompts, incremental page-mass polling, MISO score reader, isolated judge |
+
+> **Integration note.** The QSA page-mass kernel hooks `bigrabbit.attention.qsa_sparse` and
+> `bigrabbit.engine.engine` directly. The HTTP `/v1/safeserve/*` routes and streamed `token_ids`
+> attach to the MISO-integrated BigRabbit server modules (`miso.bigrabbit_app`,
+> `miso.bigrabbit_serve`, `miso.bigrabbit_engine`) on BigRabbit's SafeServe/MISO branch.
 
 ## Sparse page mass
 

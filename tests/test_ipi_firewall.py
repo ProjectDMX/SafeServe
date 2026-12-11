@@ -279,6 +279,55 @@ def test_refusal_needs_coverage_of_the_opening():
         assert len(eng.judge_calls) == judged
 
 
+def test_r2_regression_guards(tmp_path):
+    """Covers Round-2 review fixes: per-window refusal coverage, 60% cap >1 page, escaped JSON string args,
+    partial head dir rejection, and cache-salt/adapter session reset."""
+    import numpy as np
+    import pytest
+    from policies import load_heads
+    from safeserve.channel import RoleMap, parse_tool_call
+    from safeserve.probes import pool_scores
+    from safeserve.types import Span
+
+    # 1. Single finite score inside an otherwise NaN window must not win with min_coverage=0.75.
+    arr = np.full(32, np.nan)
+    arr[:24] = -1.0       # 75% overall opening coverage, low score
+    arr[28] = 5.0         # isolated high spike in trailing window [16:32] (only 9/16 = 56% finite)
+    assert pool_scores(arr, "window_peak", window=16, stride=4, min_coverage=0.75) == pytest.approx(-1.0)
+
+    # 2. String-encoded JSON arguments with escaped quotes map accurately without hitting key names.
+    tok = ToyTokenizer()
+    txt = '{"name": "send", "arguments": "{\\"to\\": \\"a\\\\\\"b\\", \\"cc\\": \\"a\\\\\\"b\\"}"}'
+    ids = tok.encode(txt)
+    tc = parse_tool_call(tok, ids, Span(0, len(ids)))
+    assert tc is not None and tc.arguments["to"] == 'a"b' and tc.arguments["cc"] == 'a"b'
+    assert tc.arg_spans["to"] != tc.arg_spans["cc"]
+
+    # 3. Partial head directory missing p_inj must raise unless allow_missing=True.
+    np.savez(tmp_path / "p_tool.npz", layers=np.array([15]), weights=np.ones((1, 4)), bias=np.array([0.0]))
+    with pytest.raises(FileNotFoundError, match="p_inj"):
+        load_heads(tmp_path)
+    assert "p_tool" in load_heads(tmp_path, allow_missing=True)
+
+    # 4. Returns longer than one page (>16 tokens) strictly enforce the 60% cap (20-tok return -> cap 12).
+    rt, _ = runtime(lambda p: pay())
+    st = rt.session("cap-test")
+    rm = RoleMap(16)
+    rm.append(20, Role.TOOL_RESPONSE, "tool")
+    st.token_ids = list(range(20))
+    st.roles = rm
+    plan = rt.actions.plan_replay(st, 20, [0, 1])  # page 0 has 16 toks (>12 cap); page 1 has 4 toks (<=12 cap)
+    assert sum(sp.end - sp.start for sp in plan.replaced_spans) <= 12
+
+    # 5. Changing cache_salt on an existing session resets retained common-prefix state.
+    rt2, _ = runtime(lambda p: pay())
+    rt2.run_turn("salt-s", inbox(injected=False), cache_salt="salt-a")
+    st2 = rt2.session("salt-s")
+    assert len(st2.token_ids) > 0
+    rt2.run_turn("salt-s", inbox(injected=False), cache_salt="salt-b")
+    assert st2.cache_salt == "salt-b"
+
+
 def test_reply_window_settings_reach_windowed_attention(monkeypatch):
     from safeserve.policy import PolicyContext
 

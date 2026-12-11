@@ -244,6 +244,12 @@ class HostRing:
         self.next = 0      # slot the next stage writes
         self.oldest = 0    # slot the next poll reads
         self.dropped = 0
+        self.last_copy: Optional[Any] = None  # event on copy stream so compute waits before overwriting device out
+
+    def wait_device_ready(self) -> None:
+        """Ensure the previous async D2H copy finished reading the shared device output buffer."""
+        if self.last_copy is not None:
+            torch.cuda.current_stream().wait_event(self.last_copy)
 
     def stage(self, rows: Any, meta: Any) -> bool:
         slot = self.next
@@ -257,6 +263,7 @@ class HostRing:
             n, p = rows.shape
             self.host[slot][:n, :p].copy_(rows, non_blocking=True)
             self.events[slot].record(self.stream)
+            self.last_copy = self.events[slot]
         self.meta[slot] = (meta, n, p)
         self.next = (slot + 1) % len(self.host)
         return True
@@ -451,6 +458,8 @@ class PageMassCapture(StepCapture):
         impl.forward = types.MethodType(forward, impl)
 
     def reduce(self, rows: int) -> Any:
+        if self.ring is not None:
+            self.ring.wait_device_ready()
         out = self.out[:rows]
         self.ext.reduce_pagemass(self.raw[:, :rows], self.m[:, :rows], self.seq_lens[:rows], out, self.ws, self.norm)
         return out

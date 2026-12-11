@@ -107,6 +107,8 @@ class QSAPageMassCapture(StepCapture):
 
     # ------------------------------------------------------------------ step end
     def reduce(self, rows: int) -> Any:
+        if self.ring is not None:
+            self.ring.wait_device_ready()
         pm = self.Q.finalize_page_mass(self.ws, list(self.indices), rows, self.max_pages)
         if self.tp_size > 1:
             pm.div_(self.tp_size)  # each rank averaged its own heads; the all-reduce sums ranks

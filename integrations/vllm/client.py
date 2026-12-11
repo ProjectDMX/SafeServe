@@ -101,9 +101,11 @@ class VLLMEngineClient:
         prompt: Dict[str, Any] = {"prompt_token_ids": list(request.prompt_ids)}
         if request.cache_salt:
             prompt["cache_salt"] = request.cache_salt
+        sp_kwargs: Dict[str, Any] = {"max_tokens": request.max_tokens, "temperature": self.temperature}
+        if request.plan.skip_prefix_cache:
+            sp_kwargs["skip_reading_prefix_cache"] = True
         self._rpc("safeserve_register_request", rid, [Role(r).value for r in request.roles])
-        self.llm.llm_engine.add_request(
-            rid, prompt, SamplingParams(max_tokens=request.max_tokens, temperature=self.temperature))
+        self.llm.llm_engine.add_request(rid, prompt, SamplingParams(**sp_kwargs))
         try:
             first = self._run_until(rid, lambda o: o is not None and (o.finished or len(o.outputs[0].token_ids) > 0))
             self._barrier()

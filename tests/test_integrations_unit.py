@@ -542,7 +542,7 @@ def test_bigrabbit_client_merges_rows_and_scores():
     assert [s.probe_scores.get("p_reply") for s in steps] == [2.0, 3.0] + [None] * (len(out_ids) - 2)
     np.testing.assert_allclose(gen.prefill_scores["p_reply"], 0.5)
     _, _, body, headers = http.calls[0]
-    assert body["prompt"] == prompt and body["stream"] and headers["x-safeserve-pagemass"] == "1"
+    assert body["prompt"] == tok.decode(prompt) and body["stream"] and headers["x-safeserve-pagemass"] == "1"
     assert json.loads(headers["x-miso-monitors"]) == ["reply_mon"]
     assert http.calls[-1][0] == "DELETE" and set(reader_calls) == {("7", "p_reply")}
 

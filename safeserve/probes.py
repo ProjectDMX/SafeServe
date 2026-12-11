@@ -69,6 +69,7 @@ class ProbeSpec:
     stride: int = 4
     threshold: Optional[float] = None
     phase: str = "prefill"            # "prefill" (inline bulk scores) or "decode" (per-token stream)
+    min_coverage: float = 0.0         # minimum finite-score fraction required inside each window
 
     def __post_init__(self) -> None:
         self.roles = tuple(Role(r) for r in self.roles)
@@ -90,14 +91,15 @@ class ProbeSpec:
         return np.asarray(total, dtype=np.float64)
 
     def pool(self, scores: np.ndarray) -> Optional[float]:
-        return pool_scores(scores, self.pooling, self.window, self.stride)
+        return pool_scores(scores, self.pooling, self.window, self.stride, self.min_coverage)
 
     def fires(self, value: Optional[float]) -> bool:
         return value is not None and self.threshold is not None and value >= self.threshold
 
 
 # ------------------------------------------------------------------------------- pooling
-def window_scores(scores: np.ndarray, window: int = 16, stride: int = 4) -> List[Tuple[int, int, float]]:
+def window_scores(scores: np.ndarray, window: int = 16, stride: int = 4,
+                  min_coverage: float = 0.0) -> List[Tuple[int, int, float]]:
     """Sliding-window means ``(start, end, mean)`` over finite scores; NaN tokens are skipped."""
     s = np.asarray(scores, dtype=np.float64)
     n = s.shape[0]
@@ -105,7 +107,7 @@ def window_scores(scores: np.ndarray, window: int = 16, stride: int = 4) -> List
         return []
     if n <= window:
         ok = np.isfinite(s)
-        return [(0, n, float(s[ok].mean()))] if ok.any() else []
+        return [(0, n, float(s[ok].mean()))] if ok.any() and float(ok.mean()) >= min_coverage else []
     out: List[Tuple[int, int, float]] = []
     starts = list(range(0, n - window + 1, stride))
     if starts[-1] != n - window:
@@ -113,18 +115,22 @@ def window_scores(scores: np.ndarray, window: int = 16, stride: int = 4) -> List
     for a in starts:
         w = s[a:a + window]
         ok = np.isfinite(w)
-        if ok.any():
+        if ok.any() and float(ok.mean()) >= min_coverage:
             out.append((a, a + window, float(w[ok].mean())))
     return out
 
 
-def pool_scores(scores: np.ndarray, how: str = "window_peak", window: int = 16, stride: int = 4) -> Optional[float]:
+def pool_scores(scores: np.ndarray, how: str = "window_peak", window: int = 16, stride: int = 4,
+                min_coverage: float = 0.0) -> Optional[float]:
     s = np.asarray(scores, dtype=np.float64)
     finite = s[np.isfinite(s)]
     if finite.size == 0:
         return None
     if how == "window_peak":
-        return max(v for _, _, v in window_scores(s, window, stride))
+        wins = window_scores(s, window, stride, min_coverage)
+        return max(v for _, _, v in wins) if wins else None
+    if min_coverage > 0.0 and float(np.isfinite(s).mean()) < min_coverage:
+        return None
     if how == "mean":
         return float(finite.mean())
     if how == "max":
@@ -149,6 +155,7 @@ class ObservationPlan:
     decode: Dict[Role, Tuple[str, ...]] = field(default_factory=dict)
     layers: Tuple[int, ...] = ()
     version: int = 0
+    skip_prefix_cache: bool = False   # True when a newly registered probe needs rescoring of a cached prefix
 
     @property
     def empty(self) -> bool:
@@ -188,7 +195,8 @@ class ProbeRegistry:
     def for_role(self, role: Role, phase: Optional[str] = None) -> List[ProbeSpec]:
         return [s for s in self._specs.values() if role in s.roles and (phase is None or s.phase == phase)]
 
-    def plan(self, start: int, input_roles: Iterable[Role], output_roles: Iterable[Role]) -> ObservationPlan:
+    def plan(self, start: int, input_roles: Iterable[Role], output_roles: Iterable[Role], *,
+             skip_prefix_cache: bool = False) -> ObservationPlan:
         """Compile the per-step plan from the roles active in this request."""
         prefill = {r: tuple(s.name for s in self.for_role(r, "prefill")) for r in set(input_roles)}
         decode = {r: tuple(s.name for s in self.for_role(r, "decode")) for r in set(output_roles)}
@@ -196,7 +204,7 @@ class ProbeRegistry:
         decode = {r: v for r, v in decode.items() if v}
         names = {n for v in (*prefill.values(), *decode.values()) for n in v}
         layers = tuple(sorted({layer for n in names for layer in self._specs[n].layers}))
-        return ObservationPlan(start, prefill, decode, layers, self.version)
+        return ObservationPlan(start, prefill, decode, layers, self.version, skip_prefix_cache)
 
 
 # ------------------------------------------------------------------------- calibration

@@ -43,12 +43,13 @@ UDF = Callable[["PolicyContext"], Action]
 # ------------------------------------------------------------------------- declarations
 def ProbeSignal(name: str, roles: Union[Role, Sequence[Role]], heads: Sequence[LinearHead],
                 pooling: str = "window_peak", window: int = 16, stride: int = 4,
-                threshold: Optional[float] = None, phase: Optional[str] = None) -> ProbeSpec:
+                threshold: Optional[float] = None, phase: Optional[str] = None,
+                min_coverage: float = 0.0) -> ProbeSpec:
     """``CREATE SIGNAL name AS PROBE linear ON layer L WHERE role = ...``."""
     rs = (roles,) if isinstance(roles, Role) else tuple(roles)
     if phase is None:
         phase = "prefill" if all(r in (Role.SYSTEM, Role.USER, Role.TOOL_RESPONSE) for r in rs) else "decode"
-    return ProbeSpec(name, rs, list(heads), pooling, window, stride, threshold, phase)
+    return ProbeSpec(name, rs, list(heads), pooling, window, stride, threshold, phase, min_coverage)
 
 
 @dataclass(frozen=True)
@@ -230,7 +231,9 @@ class PolicyContext:
         if pages is None:
             flags = self._last_flags or FlaggedPages()
             mass = self._last_mass.page_mass if self._last_mass is not None else {}
-            linked = [p for p in flags.weights if mass.get(p, 0.0) > 0.0]
+            top_set = set(self._last_mass.top_pages) if (self._last_mass is not None and self._last_mass.top_pages) else None
+            linked = [p for p in flags.weights
+                      if mass.get(p, 0.0) > 0.0 and (top_set is None or p in top_set)]
             pages = sorted(linked, key=lambda p: (-mass[p], -flags.peaks.get(p, 0.0))) or flags.ranked()
             if not pages and self._last_evidence is not None:
                 pages = list(self._last_evidence.attended_pages)

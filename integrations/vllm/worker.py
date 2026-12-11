@@ -305,14 +305,15 @@ def make_worker_class(base: Optional[type] = None, probes: Sequence[ProbeBinding
             return n
 
         def safeserve_release(self, req_id: str) -> None:
-            """Request finished: drop consumer state and retire this request's shared-memory files."""
+            """Request finished: drain pending copies, drop consumer state, and retire shm files."""
+            capture = getattr(getattr(self, "model_runner", None), "safeserve_capture", None)
+            if capture is not None:
+                capture.flush()
+                capture.retire(req_id)
             self.safeserve_pump()
             self.safeserve_consumer.release(req_id)
             if self.safeserve_shm is not None:
                 self.safeserve_shm.retire_prefix(req_id)
-            capture = getattr(getattr(self, "model_runner", None), "safeserve_capture", None)
-            if capture is not None:
-                capture.retire(req_id)
 
     SafeServeWorker.__name__ = SafeServeWorker.__qualname__ = f"SafeServe{base.__name__}"
     return SafeServeWorker

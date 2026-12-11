@@ -73,7 +73,8 @@ def sse_events(lines: Iterable[str]) -> Iterator[Dict[str, Any]]:
 class BigRabbitEngineClient:
     def __init__(self, base_url: str, tokenizer: Any, *, model: Optional[str] = None,
                  score_reader: Optional[ScoreReader] = None, monitors: Optional[Mapping[str, str]] = None,
-                 http: Any = None, poll_interval_s: float = 0.01, poll_timeout_s: float = 30.0):
+                 http: Any = None, poll_interval_s: float = 0.01, poll_timeout_s: float = 30.0,
+                 prompt_as_tokens: bool = False):
         self.base = base_url.rstrip("/")
         self.tok = tokenizer
         self.model = model
@@ -82,13 +83,15 @@ class BigRabbitEngineClient:
         self.http = http or UrllibTransport()
         self.poll_interval_s = poll_interval_s
         self.poll_timeout_s = poll_timeout_s
+        self.prompt_as_tokens = prompt_as_tokens
 
     # ------------------------------------------------------------------ generation
     def generate(self, request: GenerationRequest) -> Generation:
         probes = sorted({n for v in (*request.plan.prefill.values(), *request.plan.decode.values()) for n in v})
         if probes and self.score_reader is None:
             raise RuntimeError(f"probes {probes} are planned but no score_reader is configured")
-        body: Dict[str, Any] = {"prompt": list(request.prompt_ids), "max_tokens": request.max_tokens,
+        prompt_val: Any = list(request.prompt_ids) if self.prompt_as_tokens else self.tok.decode(request.prompt_ids)
+        body: Dict[str, Any] = {"prompt": prompt_val, "max_tokens": request.max_tokens,
                                 "temperature": 0.0, "stream": True}
         if self.model:
             body["model"] = self.model
@@ -97,21 +100,22 @@ class BigRabbitEngineClient:
         if names:
             headers["x-miso-monitors"] = json.dumps(names)
         hdrs, lines = self.http.stream(f"{self.base}/v1/completions", body, headers)
+        ev_iter = sse_events(lines)
         rid = self._request_id(hdrs)
-        tokens: List[int] = []
-        for ev in sse_events(lines):
-            if rid is None and isinstance(ev.get("id"), str):
-                rid = ev["id"].split("-", 1)[1] if "-" in ev["id"] else ev["id"]
-            for choice in ev.get("choices") or ():
-                tokens.extend(int(t) for t in choice.get("token_ids") or ())
+        buffered: List[int] = []
+        if rid is None:
+            for ev in ev_iter:
+                if isinstance(ev.get("id"), str):
+                    rid = ev["id"].split("-", 1)[1] if "-" in ev["id"] else ev["id"]
+                for choice in ev.get("choices") or ():
+                    buffered.extend(int(t) for t in choice.get("token_ids") or ())
+                if rid is not None:
+                    break
         if rid is None:
             raise RuntimeError("the server returned no request id")
-        rows = self._page_mass(rid)
         plen, start = len(request.prompt_ids), request.plan.start
         prefill: Dict[str, np.ndarray] = {}
-        decode: Dict[str, Dict[int, float]] = {}
         for name in sorted({n for v in request.plan.prefill.values() for n in v}):
-            # Scores are role-scoped here: only tokens whose role the plan maps to this probe count.
             roles = {r for r, names in request.plan.prefill.items() if name in names}
             arr = np.full(plen - start, np.nan)
             for s, vals in self.score_reader(rid, name):  # type: ignore[misc]
@@ -119,19 +123,55 @@ class BigRabbitEngineClient:
                     if start <= s + i < plen and Role(request.roles[s + i]) in roles:
                         arr[s + i - start] = float(v)
             prefill[name] = arr
-        for name in sorted({n for v in request.plan.decode.values() for n in v}):
-            for s, vals in self.score_reader(rid, name):  # type: ignore[misc]
-                decode.setdefault(name, {}).update({s + i: float(v) for i, v in enumerate(vals) if s + i >= plen})
         in_reasoning = self.tok.decode(list(request.prompt_ids[-4:])).rstrip().endswith(THINK_OPEN)
+        decode_names = sorted({n for v in request.plan.decode.values() for n in v})
 
         def steps() -> Iterator[DecodeStep]:
             tracker = DecodeRoleTracker(self.tok, plen, in_reasoning)
-            for i, tid in enumerate(tokens):
-                pos = plen + i
-                role = tracker.step(tid)[0]
-                yield DecodeStep(tid, self.tok.decode([tid]), rows.get(pos - 1),
-                                 {n: decode[n][pos] for n in request.plan.decode.get(role, ())
-                                  if pos in decode.get(n, {})})
+            rows: Dict[int, np.ndarray] = {}
+            decode: Dict[str, Dict[int, float]] = {}
+            emitted = 0
+
+            def refresh_signals(target_pos: int, final: bool = False) -> None:
+                url = f"{self.base}/v1/safeserve/pagemass?request_id={rid}&pop=1"
+                deadline = time.monotonic() + self.poll_timeout_s
+                while target_pos - 1 not in rows:
+                    payload = self.http.request("GET", url)
+                    positions, mat = decode_payload(payload)
+                    rows.update({int(p): mat[i] for i, p in enumerate(positions)})
+                    if target_pos - 1 in rows or payload.get("complete") or not payload.get("found"):
+                        break
+                    if not final or time.monotonic() > deadline:
+                        break
+                    time.sleep(self.poll_interval_s)
+                for name in decode_names:
+                    for s, vals in self.score_reader(rid, name):  # type: ignore[misc]
+                        decode.setdefault(name, {}).update(
+                            {s + i: float(v) for i, v in enumerate(vals) if s + i >= plen})
+
+            def emit_tokens(toks: Sequence[int]) -> Iterator[DecodeStep]:
+                nonlocal emitted
+                for tid in toks:
+                    pos = plen + emitted
+                    emitted += 1
+                    role = tracker.step(tid)[0]
+                    refresh_signals(pos, final=False)
+                    yield DecodeStep(tid, self.tok.decode([tid]), rows.get(pos - 1),
+                                     {n: decode[n][pos] for n in request.plan.decode.get(role, ())
+                                      if pos in decode.get(n, {})})
+
+            try:
+                if buffered:
+                    yield from emit_tokens(buffered)
+                for ev in ev_iter:
+                    chunk_toks = [int(t) for c in (ev.get("choices") or ()) for t in (c.get("token_ids") or ())]
+                    if chunk_toks:
+                        yield from emit_tokens(chunk_toks)
+            finally:
+                try:
+                    self.http.request("DELETE", f"{self.base}/v1/safeserve/pagemass?request_id={rid}")
+                except Exception:
+                    pass
 
         return Generation(prefill, steps(), 0)
 

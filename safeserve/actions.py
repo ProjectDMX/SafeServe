@@ -193,7 +193,7 @@ class ActionExecutor:
                 continue
             u0, u1 = unit.start, min(unit.end, prompt_len)
             n = u1 - u0
-            cap = max(int(self.max_replace_fraction * n), min(n, ps))
+            cap = n if n <= ps else int(self.max_replace_fraction * n)
             chosen: Set[int] = set()
             for p in pages:
                 toks = set(range(max(p * ps, u0), min((p + 1) * ps, u1)))

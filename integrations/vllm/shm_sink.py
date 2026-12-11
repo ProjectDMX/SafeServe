@@ -165,28 +165,36 @@ class ShmReader:
         self._done_offset = 0
         self.delivered: Dict[str, int] = {}
 
-    def _read(self, name: str) -> bytes:
+    def _read_from(self, name: str, offset: int) -> bytes:
         try:
             with open(os.path.join(self.root, name), "rb") as f:
+                if offset:
+                    f.seek(offset)
                 return f.read()
         except FileNotFoundError:
             return b""
 
     def poll_completions(self) -> Dict[str, int]:
         """Highest delivered position per request since the last poll."""
-        recs, self._done_offset = decode_completions(self._read(ShmSink.COMPLETIONS), self._done_offset)
+        chunk = self._read_from(ShmSink.COMPLETIONS, self._done_offset)
+        recs, consumed = decode_completions(chunk, 0)
+        self._done_offset += consumed
         for key, pos, _ in recs:
             self.delivered[key] = max(self.delivered.get(key, -1), pos)
         return dict(self.delivered)
 
     def pagemass(self, key: str) -> Tuple[List[int], List[np.ndarray]]:
         name = f"{safe_key(key)}.pm"
-        pos, rows, self._offsets[name] = decode_pagemass(self._read(name), self._offsets.get(name, 0))
+        off = self._offsets.get(name, 0)
+        pos, rows, consumed = decode_pagemass(self._read_from(name, off), 0)
+        self._offsets[name] = off + consumed
         return pos, rows
 
     def scores(self, key: str) -> List[Tuple[int, int, np.ndarray]]:
         name = f"{safe_key(key)}.sc"
-        recs, self._offsets[name] = decode_scores(self._read(name), self._offsets.get(name, 0))
+        off = self._offsets.get(name, 0)
+        recs, consumed = decode_scores(self._read_from(name, off), 0)
+        self._offsets[name] = off + consumed
         return recs
 
     def forget(self, key: str) -> None:

@@ -75,8 +75,10 @@ from integrations.vllm.client import VLLMEngineClient
 from policies import IPIFirewall, load_heads
 from safeserve import HFTokenizer, SafeServeRuntime
 
+# Enable MISO inline head slots (and per-hook gather) so probes score inside CUDA graphs.
 llm = LLM(model="Qwen/Qwen3.5-27B", enable_prefix_caching=True, worker_cls="my_workers.SafeServeWorker",
-          compilation_config={"cudagraph_mode": "PIECEWISE"})
+          compilation_config={"cudagraph_mode": "PIECEWISE"},
+          additional_config={"dmx_inline_head_slots": 4})
 tok = HFTokenizer(llm.get_tokenizer())
 runtime = SafeServeRuntime(VLLMEngineClient(llm, tok), tok,
                            [IPIFirewall(heads=load_heads("heads/qwen3.5-27b"))])
@@ -84,8 +86,15 @@ result = runtime.run_turn("session-0", messages, tools)
 ```
 
 Registering a policy installs its probe heads in the workers (`VLLMEngineClient.register_probe`,
-one inline head slot per probe). Generation streams decode steps as their page-mass rows and
-decode-probe scores arrive, and every finished or abandoned request releases its worker state and
+one inline head slot per probe) and filters delivered scores by token role on the worker/host side.
+Generation streams decode steps as their page-mass rows and decode-probe scores arrive, and every
+finished or abandoned request drains pending copies before releasing its worker state and
 shared-memory files. The judge runs with `skip_reading_prefix_cache=True`.
+
+**Backend notes.** Public `DMI-vLLM-Integration` registers `Qwen3_5ForConditionalGeneration` out of
+the box; running `Qwen4Exp` (Flash-Next 125B) with `MonitoringWorker` requires registering that
+model class in DMI's architecture table. On the vLLM QSA path, `qsa_plugin.py` substitutes
+BigRabbit's 16-token QSA capture kernel (matching the sparse-softmax reference within `1e-6`,
+rather than matching stock vLLM's 64-token QSA tile split bitwise).
 
 See `configs/ipi_firewall_vllm.yaml` for the Qwen3.5-27B (1×H100) and Flash-Next 125B (TP=2) settings.

@@ -214,7 +214,9 @@ class SafeServeRuntime:
         """``cache_salt`` / ``adapter_id`` give the request's prefix-cache identity; the Signal Cache
         keys its blocks under the same identity the engine uses for the KV blocks."""
         state = self.session(session_id)
-        state.cache_salt, state.adapter_id = cache_salt, adapter_id
+        if (state.cache_salt, state.adapter_id) != (cache_salt, adapter_id):
+            state.truncate(0)
+            state.cache_salt, state.adapter_id = cache_salt, adapter_id
         self.actions.denylist.reset(session_id)
         decisions: List[PolicyDecision] = []
         replays: List[ReplayPlan] = []

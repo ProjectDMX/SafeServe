@@ -233,7 +233,10 @@ class SignalProcessor:
         state.cached_blocks = min(verified, start // bs)
         state.decode_start = len(token_ids)
         input_roles = {r for r in roles.roles[start:]}
-        return self.registry.plan(start, input_roles, OUTPUT_ROLES)
+        return self.registry.plan(
+            start, input_roles, OUTPUT_ROLES,
+            skip_prefix_cache=(start < common) or (verified < len(hits)),
+        )
 
     def ingest_prefill(self, state: SessionState, probe: str, start: int, scores: Sequence[float]) -> None:
         """Bulk per-token prefill scores for positions ``[start, start + len(scores))``."""
