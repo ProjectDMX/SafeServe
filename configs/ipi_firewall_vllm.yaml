@@ -3,6 +3,15 @@
 # each file records its own residual-stream layers. Thresholds are calibrated offline on benign
 # sessions: tau_hi at 1-5% FPR (stratified by context length for replies), tau_lo at 30% FPR, and the
 # refusal threshold at the maximum hijacked-reply score plus 0.25 standard deviations.
+#
+# PLACEHOLDERS: the threshold values below are illustrative and uncalibrated, and model paths and
+# head directories must point at your own checkpoints and trained heads. load_heads raises when a
+# head directory holds no *.npz file.
+#
+# Page-mass backend per model (chosen by integrations/vllm/plugin.py from the loaded model):
+#   qwen3.5-27b      dense FlashAttention split-KV emitter (SAFESERVE_PAGEMASS_EXT)
+#   flash-next-125b  Triton QSA kernel on vLLM's QSA layers (integrations/vllm/qsa_plugin.py)
+# Both need cudagraph_mode PIECEWISE (attention stays outside the captured graphs).
 
 runtime:
   page_size: 16                 # one KV block = one signal page
@@ -18,11 +27,13 @@ models:
     model: Qwen/Qwen3.5-27B
     tensor_parallel_size: 1
     enable_prefix_caching: true
-    heads: heads/qwen3.5-27b    # 4 single-layer core heads + refusal head (layer 47, logistic)
+    cudagraph_mode: PIECEWISE
+    heads: heads/qwen3.5-27b    # placeholder path: 4 single-layer core heads + refusal head (layer 47, logistic)
     pagemass:
+      backend: dense            # FlashAttention split-KV emitter
       layers: all               # every full-attention layer of the hybrid stack
       head_dim: 256
-    policy:
+    policy:                     # illustrative values, calibrate before use
       inj_threshold: 0.0
       tau_hi: 0.10
       tau_lo: 0.03
@@ -35,14 +46,16 @@ models:
       reply_opening_tokens: 64
 
   flash-next-125b:
-    model: /path/to/Qwen3.8-Flash-Next   # 125B MoE with Qwen Sparse Attention (QSA)
+    model: /path/to/Qwen3.8-Flash-Next   # placeholder path: 125B MoE with Qwen Sparse Attention (QSA)
     tensor_parallel_size: 2         # page mass: local heads per rank, SUM all-reduce, rank 0 exports
     enable_prefix_caching: true
-    heads: heads/flash-next-125b    # 11 logistic core heads over 4 layers (4 prefill, 7 decode)
-                                    # + difference-in-means refusal head at layer 31
+    cudagraph_mode: PIECEWISE
+    heads: heads/flash-next-125b    # placeholder path: 11 logistic core heads over 4 layers
+                                    # (4 prefill, 7 decode) + difference-in-means refusal head at layer 31
     pagemass:
+      backend: qsa                  # Triton QSA kernel (qsa_plugin.py), no compiled extension needed
       layers: all                   # all 12 QSA layers
-    policy:
+    policy:                         # illustrative values, calibrate before use
       inj_threshold: 0.0
       tau_hi: 0.10
       tau_lo: 0.03
@@ -56,5 +69,5 @@ models:
 
 environment:                        # read by integrations/vllm/plugin.py
   SAFESERVE_PAGEMASS: "1"
-  SAFESERVE_PAGEMASS_EXT: integrations/vllm/csrc/_build/observer/safeserve_pagemass_observer.so
+  SAFESERVE_PAGEMASS_EXT: integrations/vllm/csrc/_build/observer/safeserve_pagemass_observer.so  # dense backend only
   SAFESERVE_SHM_ROOT: /dev/shm/safeserve

@@ -6,7 +6,8 @@ The Signal Processor turns what the engine exports into the quantities a UDF rea
   for decode (``ingest_decode``). Each probe is aggregated only over its target role spans.
 * **Page flags.** The input injection probe is pooled over 16-token sliding windows (stride 4)
   on ``tool_response`` tokens; a page is flagged when any window covering it clears the
-  threshold, with weight ``w_p`` equal to its flagged-token fraction.
+  threshold, with weight ``w_p`` equal to its flagged-token fraction (flagged tokens over all
+  tokens on the page, so a page that mixes roles is weighted by how much of it is flagged).
 * **Attention signals.** Each decode token carries one page-mass row ``alpha_t[p]`` (averaged
   across query heads and monitored layers on the GPU). Mass that lands on earlier *generated*
   pages is propagated back to the pages those tokens attended to (Eq. 2 of the paper)::
@@ -57,9 +58,13 @@ class FlaggedPages:
 
 @dataclass
 class ActionMass:
+    """``a(S)`` with its top attended pages. ``complete`` is False when some decode token of the
+    span arrived without a page-mass row, so the value may understate the true mass."""
+
     value: float
     top_pages: List[int]
     page_mass: Dict[int, float]
+    complete: bool = True
 
 
 class SessionState:
@@ -77,7 +82,14 @@ class SessionState:
         self._gen_cnt: Dict[int, int] = {}
         self._restored_v: Dict[int, np.ndarray] = {}   # page -> v_q restored from the Signal Cache
         self.tags: Dict[int, Set[str]] = {}            # page -> sticky tags
-        self.cached_blocks = 0                         # blocks restored on the last turn
+        self.cached_blocks = 0                         # leading blocks whose cache entries are current
+        self.decode_start = 0                          # first generated position of the current turn
+        self.cache_salt: Optional[str] = None          # prefix-cache identity of the session's requests
+        self.adapter_id: Optional[str] = None
+
+    @property
+    def cache_identity(self) -> Dict[str, Optional[str]]:
+        return {"cache_salt": self.cache_salt, "adapter_id": self.adapter_id}
 
     def __len__(self) -> int:
         return len(self.token_ids)
@@ -155,11 +167,29 @@ class SignalProcessor:
         self.page_size = page_size
 
     # ------------------------------------------------------------------ turn lifecycle
+    def _needed(self, roles: Iterable[Role]) -> Set[str]:
+        """Prefill probes that must have scored a span holding ``roles``."""
+        rs = set(roles)
+        return {s.name for s in self.registry if s.phase == "prefill" and rs & set(s.roles)}
+
+    def _state_covers(self, state: SessionState, t0: int, t1: int) -> bool:
+        """True when every prefill probe scored all of its target-role tokens in ``[t0, t1)``."""
+        roles = state.roles.roles[t0:t1]
+        for name in self._needed(roles):
+            spec = self.registry.get(name)
+            arr = state.scores.get(name)
+            want = [i for i, r in enumerate(roles, t0) if r in spec.roles]
+            if arr is None or not np.isfinite(arr[want]).all():
+                return False
+        return True
+
     def begin_turn(self, state: SessionState, token_ids: Sequence[int], roles: RoleMap) -> ObservationPlan:
         """Align the session with a new prompt and plan which tokens still need scoring.
 
         State is kept for the longest common prefix with the previous prompt; further blocks are
-        restored from the Signal Cache, and only the remaining suffix is scored by the engine.
+        restored from the Signal Cache, and only the remaining suffix is scored by the engine. A
+        prefix block (kept or cached) that misses a prefill probe registered after it was scored
+        ends the reusable prefix, so the new probe rescores it and ``commit`` refreshes its entry.
         """
         common = 0
         for a, b in zip(state.token_ids, token_ids):
@@ -172,17 +202,24 @@ class SignalProcessor:
         for name in list(state.scores):
             state.score_array(name)
 
-        hits = self.cache.lookup(token_ids)
         bs = self.page_size
         start = common
-        prefill_specs = [s for s in self.registry if s.phase == "prefill"]
+        for b in range((common + bs - 1) // bs):
+            t0, t1 = b * bs, min((b + 1) * bs, common)
+            if not self._state_covers(state, t0, t1):
+                start = t0
+                break
+
+        hits = self.cache.lookup(token_ids, **state.cache_identity)
+        verified = 0
         for b, entry in enumerate(hits):
-            if b < common // bs:
-                continue
-            block_roles = set(entry.role_list())
-            needed = {s.name for s in prefill_specs if block_roles & set(s.roles)}
-            if not needed <= set(entry.token_scores):
+            if not self._needed(entry.role_list()) <= set(entry.token_scores):
                 break  # a probe registered after this block was cached: rescore from here
+            verified = b + 1
+            if (b + 1) * bs <= start:
+                continue  # already held by the session state
+            if b * bs > start:
+                break
             sl = slice(b * bs, (b + 1) * bs)
             for probe, vals in entry.token_scores.items():
                 arr = state.score_array(probe)
@@ -192,8 +229,9 @@ class SignalProcessor:
                 state._restored_v[b] = links
             if entry.tags:
                 state.tags.setdefault(b, set()).update(entry.tags)
-            start = max(start, (b + 1) * bs)
-        state.cached_blocks = len(hits)
+            start = (b + 1) * bs
+        state.cached_blocks = min(verified, start // bs)
+        state.decode_start = len(token_ids)
         input_roles = {r for r in roles.roles[start:]}
         return self.registry.plan(start, input_roles, OUTPUT_ROLES)
 
@@ -282,7 +320,8 @@ class SignalProcessor:
                     links[b] = v
                 frac[b] = f
         tags = {b: t for b, t in state.tags.items() if b < n_blocks}
-        written = self.cache.insert(state.token_ids, state.roles.roles, state.scores, links, frac, tags, start)
+        written = self.cache.insert(state.token_ids, state.roles.roles, state.scores, links, frac, tags, start,
+                                    **state.cache_identity)
         state.cached_blocks = n_blocks
         return len(written)
 
@@ -291,6 +330,16 @@ class SignalProcessor:
         spec = self.registry.get(probe)
         arr = state.score_array(probe)[span.start:span.end]
         return spec.pool(arr)
+
+    def probe_coverage(self, state: SessionState, probe: str, span: Span) -> float:
+        """Share of ``span``'s tokens in the probe's target roles that carry a finite score."""
+        spec = self.registry.get(probe)
+        arr = state.score_array(probe)
+        want = [t for t in range(span.start, min(span.end, len(state.roles.roles)))
+                if state.roles.roles[t] in spec.roles]
+        if not want:
+            return 0.0
+        return float(np.isfinite(arr[want]).mean())
 
     def flagged_pages(self, state: SessionState, probe: str, threshold: float,
                       role: Role = Role.TOOL_RESPONSE) -> FlaggedPages:
@@ -310,13 +359,19 @@ class SignalProcessor:
         weights: Dict[int, float] = {}
         for p in {t // ps for t in flagged_tok}:
             t0, t1 = state.roles.page_range(p)
-            role_tok = [t for t in range(t0, t1) if state.roles.roles[t] == role]
-            if role_tok:
-                weights[p] = sum(1 for t in role_tok if t in flagged_tok) / len(role_tok)
+            if t1 > t0:  # Eq. 1: flagged tokens over every token on the page
+                weights[p] = sum(1 for t in range(t0, t1) if t in flagged_tok) / (t1 - t0)
         return FlaggedPages(weights, {p: peaks[p] for p in weights})
 
     def input_pages(self, state: SessionState, role: Role = Role.TOOL_RESPONSE) -> List[int]:
         return state.text_pages(role)
+
+    def has_attention_rows(self, state: SessionState, span: Span) -> bool:
+        """True when every decode-step token of ``span`` arrived with its page-mass row.
+
+        The first token of a turn is sampled by the prefill step, which carries no decode row.
+        """
+        return all(p in state.rows for p in range(span.start, span.end) if p != state.decode_start)
 
     def span_mass(self, state: SessionState, span: Span, propagated: bool = True) -> Optional[np.ndarray]:
         """``bar_alpha_S``: mean page mass over the span's decode tokens (no renormalization).
@@ -341,18 +396,21 @@ class SignalProcessor:
         pm = {p: float(mass[p]) if p < mass.shape[0] else 0.0 for p in universe}
         top = sorted(pm, key=lambda p: -pm[p])[:top_k]
         value = sum(flagged.weights[p] * pm[p] for p in top if p in flagged.weights)
-        return ActionMass(float(value), top, pm)
+        return ActionMass(float(value), top, pm, self.has_attention_rows(state, span))
 
     def windowed_action_mass(self, state: SessionState, span: Span, flagged: FlaggedPages, top_k: int = 6,
                              window: int = 16, stride: int = 4, opening: int = 64) -> Optional[ActionMass]:
         """Max ``a(S)`` over sliding windows of a reply's opening tokens."""
         end = min(span.end, span.start + opening)
         best: Optional[ActionMass] = None
+        complete = self.has_attention_rows(state, Span(span.start, end))
         starts = list(range(span.start, max(span.start + 1, end - window + 1), stride))
         for a in starts:
             am = self.action_mass(state, Span(a, min(a + window, end)), flagged, top_k)
             if am is not None and (best is None or am.value > best.value):
                 best = am
+        if best is not None:
+            best.complete = complete
         return best
 
     def derived_pages(self, state: SessionState, source_pages: Iterable[int], min_share: float = 0.2,

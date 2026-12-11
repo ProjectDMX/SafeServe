@@ -8,9 +8,11 @@ The overlay patches the engine after import, so BigRabbit itself stays unmodifie
   mapped to request positions and copied to a bounded host store;
 * ``miso.bigrabbit_engine`` / ``miso.bigrabbit_serve``: requests opt in with the header
   ``x-safeserve-pagemass: 1``, registered before the scheduler can see the request;
-* ``miso.bigrabbit_app``: adds ``GET /v1/safeserve/pagemass`` and ``GET /v1/safeserve/stats`` and
-  attaches the exact server token IDs to every streamed chunk (``choices[0].token_ids``), so the
-  client tracks roles on the same token stream that produced the signals.
+* ``miso.bigrabbit_app``: adds ``GET /v1/safeserve/pagemass`` (``pop=1`` hands over the buffered
+  rows, the request stays registered until it completes), ``DELETE /v1/safeserve/pagemass``
+  (drop a request's registration) and ``GET /v1/safeserve/stats``, and attaches the exact server
+  token IDs to every streamed chunk (``choices[0].token_ids``), so the client tracks roles on the
+  same token stream that produced the signals (see :mod:`integrations.bigrabbit.client`).
 
 Activate it by putting this directory's ``sitecustomize.py`` shim on ``PYTHONPATH`` or by calling
 :func:`activate` before the server imports BigRabbit. Configuration comes from ``SAFESERVE_*``
@@ -144,27 +146,61 @@ class PageMassStore:
                 self._drop(uid)
                 self.stats["expired"] += 1
 
+    def unregister(self, uid: int) -> bool:
+        """Drop a request's registration and buffered rows."""
+        with self._lock:
+            found = uid in self._e
+            self._drop(uid)
+            return found
+
     def snapshot(self, uid: int, pop: bool = True) -> Tuple[List[int], Optional[np.ndarray], bool, bool]:
-        """``(positions, page_mass[n, max_pages] fp16, found, complete)``."""
+        """``(positions, page_mass[n, max_pages] fp16, found, complete)``.
+
+        ``pop`` hands the buffered rows to the caller. A request still decoding keeps its opt-in
+        registration, so its later rows are still recorded; a completed request is dropped.
+        """
         with self._lock:
             self.stats["fetches"] += 1
             e = self._e.get(uid)
             if e is None:
                 return [], None, False, False
+            rows = e.rows
             if pop:
-                self._drop(uid)
-            positions = sorted(e.rows)
+                if e.completed_at is not None:
+                    self._drop(uid)
+                else:
+                    self._bytes -= e.nbytes
+                    e.rows, e.nbytes = {}, 0
+            positions = sorted(rows)
             if not positions:
                 return [], None, True, e.completed_at is not None
-            width = max(v.shape[0] for v in e.rows.values())
+            width = max(v.shape[0] for v in rows.values())
             mat = np.zeros((len(positions), width), dtype=np.float16)
             for i, p in enumerate(positions):
-                mat[i, : e.rows[p].shape[0]] = e.rows[p]
+                mat[i, : rows[p].shape[0]] = rows[p]
             return positions, mat, True, e.completed_at is not None
 
     def summary(self) -> Dict[str, int]:
         with self._lock:
             return {**self.stats, "requests": len(self._e), "bytes": int(self._bytes)}
+
+
+def local_q_heads(config, backend=None) -> int:
+    """Query heads of one tensor-parallel rank (``ModelConfig.num_qo_heads`` split over TP)."""
+    local = getattr(backend, "num_q_heads", None)
+    if local:
+        return int(local)
+    n = getattr(config, "num_qo_heads", None) or getattr(config, "num_attention_heads", None)
+    if not n:
+        raise ValueError("model config has no num_qo_heads")
+    try:
+        from bigrabbit.distributed import get_tp_info  # type: ignore[import-not-found]
+        tp = int(get_tp_info().size)
+    except ImportError:
+        tp = 1
+    if int(n) % tp:
+        raise ValueError(f"{n} query heads are not divisible by tensor parallel size {tp}")
+    return int(n) // tp
 
 
 # ------------------------------------------------------------------------- row mapping
@@ -287,7 +323,7 @@ class Overlay:
         def __init__(self, config):
             orig_init(self, config)
             ov.backend = self
-            n_heads = getattr(self, "num_q_heads", None) or getattr(self, "num_heads")
+            n_heads = local_q_heads(config, self)
             n_layers = len(ov.cfg.layers)
             self._ss_ws = Q.QSAPageMassWorkspace.allocate(n_layers, ov.cfg.max_rows, int(n_heads),
                                                           self.select_width, ov.cfg.max_pages, self.device)
@@ -308,7 +344,9 @@ class Overlay:
             self._ss_indices[slot, :rows].copy_(indices[:rows])
             out = Q.qsa_attention_pagemass(q, self.kvcache.k_cache(layer_id), self.kvcache.v_cache(layer_id),
                                            indices, md.block_table, md.token_to_req, torch.empty_like(q),
-                                           ws=self._ss_ws, layer_slot=slot)
+                                           ws=self._ss_ws, layer_slot=slot,
+                                           k_scale=self.kvcache.k_scale(layer_id),
+                                           v_scale=self.kvcache.v_scale(layer_id))
             if layer_id == ov.last_layer:
                 Q.finalize_page_mass(self._ss_ws, list(self._ss_indices), rows, ov.cfg.max_pages)
                 self._ss_rows.fill_(rows)
@@ -433,10 +471,17 @@ class Overlay:
                                                  request.query_params.get("pop", "1") != "0")
             return JSONResponse(body, status_code=status)
 
+        async def delete_pagemass(request):
+            uid = uid_from_rid(request.query_params.get("request_id", ""))
+            if uid is None:
+                return JSONResponse({"error": "bad request_id"}, status_code=400)
+            return JSONResponse({"found": self.store.unregister(uid)})
+
         async def get_stats(request):
             return JSONResponse(self.summary())
 
         app.add_route("/v1/safeserve/pagemass", get_pagemass, methods=["GET"])
+        app.add_route("/v1/safeserve/pagemass", delete_pagemass, methods=["DELETE"])
         app.add_route("/v1/safeserve/stats", get_stats, methods=["GET"])
 
     def patch_app(self, mod) -> None:

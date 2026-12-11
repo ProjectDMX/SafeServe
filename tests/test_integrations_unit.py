@@ -15,6 +15,7 @@ from integrations.bigrabbit import qsa_pagemass as Q
 from integrations.bigrabbit import runtime_overlay as O
 from integrations.vllm import plugin as P
 from integrations.vllm.shm_sink import ShmReader, ShmSink
+from integrations.vllm import worker as W
 from integrations.vllm.worker import ProbeBinding, RingScoreConsumer
 from safeserve import Role
 
@@ -97,32 +98,155 @@ def test_shm_sink_roundtrip(tmp_path):
 
 
 # ---------------------------------------------------------------------- worker consumer
+HEAD = W.HEAD_ACT
+
+
 def test_ring_consumer_completes_across_layers_and_scopes_roles(tmp_path):
     probe = ProbeBinding("p_inj", (3, 5), (Role.TOOL_RESPONSE,), slot=1)
     c = RingScoreConsumer([probe], ShmSink(str(tmp_path)))
     c.register("r", [Role.USER] * 4 + [Role.TOOL_RESPONSE] * 4)
     assert c.plan("r", "prefill") == {"p_inj": (3, 5)} and c.plan("r", "decode") == {}
     t3 = np.stack([np.zeros(8), np.arange(8.0)], axis=1)
-    c.ingest("hidden", 3, t3, ["r", "ghost"], [[0, 0, 8], [0, 0, 2]])
-    assert c.take("r", "p_inj")[1].size == 0                        # layer 5 still missing
-    c.ingest("hidden", 5, t3 * 10, ["r"], [[0, 0, 8]])
-    start, scores = c.take("r", "p_inj")
+    c.ingest(HEAD, 3, t3, ["r", "ghost"], [[0, 0, 8, 0], [0, 0, 2, 0]])
+    c.ingest("blocks.hook_resid_post", 5, t3, ["r"], [[0, 0, 8, 0]])   # not the head hook
+    assert c.take("r", "p_inj") == []                                  # layer 5 still missing
+    c.ingest_item(("m", 0, HEAD, 5, 0, 1, True, t3 * 10, ["r"], [[0, 0, 8, 0]]))
+    ((start, scores),) = c.take("r", "p_inj")
     assert start == 0 and np.isnan(scores[:4]).all()
     np.testing.assert_allclose(scores[4:], 11 * np.arange(4.0, 8.0))
-    assert c.stats["unmapped"] == 2 and c.stats["dropped_role"] == 4
+    assert c.stats["unmapped"] == 2 and c.stats["dropped_role"] == 4 and c.stats["other_act"] == 1
     ((s, e, sc),) = ShmReader(str(tmp_path)).scores("r.p_inj")
     assert (s, e) == (0, 8)
 
 
-def test_ring_consumer_decode_probe_on_generated_tokens():
+def test_ring_consumer_prefix_hit_scores_absolute_positions():
+    """A 16-token KV prefix hit: the engine computes positions 16..31 only."""
+    c = RingScoreConsumer([ProbeBinding("p_inj", (3,), (Role.TOOL_RESPONSE,))])
+    c.register("r", [Role.USER] * 16 + [Role.TOOL_RESPONSE] * 16)
+    c.ingest(HEAD, 3, np.arange(16.0)[:, None], ["r"], [[0, 16, 32, 16]])
+    ((start, scores),) = c.take("r", "p_inj")
+    assert start == 16 and scores.shape == (16,)
+    np.testing.assert_allclose(scores, np.arange(16.0))
+
+
+def test_ring_consumer_decode_rows_wait_for_roles():
     c = RingScoreConsumer([ProbeBinding("p_tool", (7,), (Role.TOOL_CALL,))])
     c.register("r", [Role.USER] * 2)
-    c.extend_roles("r", [Role.REASONING, Role.TOOL_CALL])
+    c.ingest(HEAD, 7, np.array([[9.0], [9.0]]), ["r"], [[0, 0, 2, 0]])
+    c.ingest(HEAD, 7, np.array([[0.5], [2.0]]), ["r"], [[0, 2, 4, 2]])
+    ((start, scores),) = c.take("r", "p_tool")                         # prompt rows, wrong role
+    assert start == 0 and np.isnan(scores).all()
+    c.extend_roles("r", [Role.REASONING, Role.TOOL_CALL])               # decode rows now resolve
     assert c.plan("r", "decode") == {"p_tool": (7,)}
-    c.ingest("hidden", 7, np.array([[0.5], [2.0]]), ["r"], [[0, 2, 4]])
-    c.ingest("hidden", 7, np.array([[9.0], [9.0]]), ["r"], [[0, 0, 2]])
-    start, scores = c.take("r", "p_tool")
-    assert start == 0 and np.isnan(scores[:3]).all() and scores[3] == 2.0
+    ((start, scores),) = c.take("r", "p_tool")
+    assert start == 2 and np.isnan(scores[0]) and scores[1] == 2.0
+
+
+class _FakeEngine:
+    """Engine stand-in: step 1 prefills, every later step decodes one token. The step that feeds
+    token ``p`` writes the page-mass row and the head row of query position ``p``."""
+
+    def __init__(self, worker, plen, tokens):
+        self.worker, self.plen, self.tokens = worker, plen, tokens
+        self.live, self.aborted = {}, []
+
+    def add_request(self, rid, prompt, params):
+        self.live[rid] = 0
+
+    def abort_request(self, rids):
+        self.aborted += rids
+        for r in rids:
+            self.live.pop(r, None)
+
+    def has_unfinished_requests(self):
+        return bool(self.live)
+
+    def step(self):
+        outs = []
+        for rid, n in list(self.live.items()):
+            if n:
+                pos = self.plen + n - 1
+                self.worker.shm.append_pagemass(rid, pos, np.full(4, float(pos), np.float32))
+                self.worker.consumer.ingest(HEAD, 3, np.array([[float(pos)]]), [rid], [[0, pos, pos + 1, pos]])
+            n += 1
+            self.live[rid] = n
+            done = n == len(self.tokens)
+            outs.append(types.SimpleNamespace(request_id=rid, finished=done, num_cached_tokens=0,
+                                              outputs=[types.SimpleNamespace(token_ids=self.tokens[:n], text="")]))
+            if done:
+                del self.live[rid]
+        return outs
+
+
+class _FakeWorker:
+    def __init__(self, root):
+        self.shm = ShmSink(root)
+        self.consumer = RingScoreConsumer([ProbeBinding("p_reply", (3,), (Role.REPLY,))], self.shm)
+        self.released = []
+
+    def safeserve_register_request(self, rid, roles):
+        self.consumer.register(rid, [Role(r) for r in roles])
+
+    def safeserve_extend_roles(self, rid, roles):
+        self.consumer.extend_roles(rid, [Role(r) for r in roles])
+
+    def safeserve_pump(self):
+        return 0
+
+    def safeserve_flush(self, timeout_ms):
+        return 0
+
+    def safeserve_release(self, rid):
+        self.consumer.release(rid)
+        self.shm.retire_prefix(rid)
+        self.released.append(rid)
+
+
+def test_vllm_client_streams_decode_with_roles(tmp_path, monkeypatch):
+    from integrations.vllm.client import VLLMEngineClient
+    from safeserve.probes import ObservationPlan
+    from safeserve.runtime import GenerationRequest
+    from safeserve.testing import ToyTokenizer
+
+    monkeypatch.setitem(sys.modules, "vllm", types.SimpleNamespace(SamplingParams=lambda **kw: kw))
+    tok = ToyTokenizer()
+    prompt = tok.encode("please reply")
+    out_ids = tok.encode("all good here")
+    worker = _FakeWorker(str(tmp_path))
+    engine = _FakeEngine(worker, len(prompt), out_ids)
+    llm = types.SimpleNamespace(llm_engine=engine,
+                                collective_rpc=lambda m, args=(): [getattr(worker, m)(*args)])
+    client = VLLMEngineClient(llm, tok, shm_root=str(tmp_path))
+    plan = ObservationPlan(start=0, decode={Role.REPLY: ("p_reply",)})
+    gen = client.generate(GenerationRequest("s", prompt, [Role.USER] * len(prompt), plan, max_tokens=8))
+    steps = list(gen.steps)
+    plen = len(prompt)
+    assert [s.token_id for s in steps] == out_ids
+    assert steps[0].page_mass is None and all(s.page_mass[0] == plen + i - 1 for i, s in enumerate(steps) if i)
+    # Every generated token except the last was fed back, so its reply-probe score was delivered.
+    assert [s.probe_scores.get("p_reply") for s in steps] == [float(plen + i) for i in range(len(out_ids) - 1)] + [None]
+    assert worker.released == ["s-t1"] and not engine.aborted
+
+
+def test_vllm_client_releases_abandoned_requests(tmp_path, monkeypatch):
+    from integrations.vllm.client import VLLMEngineClient
+    from safeserve.probes import ObservationPlan
+    from safeserve.runtime import GenerationRequest
+    from safeserve.testing import ToyTokenizer
+
+    monkeypatch.setitem(sys.modules, "vllm", types.SimpleNamespace(SamplingParams=lambda **kw: kw))
+    tok = ToyTokenizer()
+    prompt = tok.encode("please reply")
+    worker = _FakeWorker(str(tmp_path))
+    engine = _FakeEngine(worker, len(prompt), tok.encode("one two three four"))
+    llm = types.SimpleNamespace(llm_engine=engine, collective_rpc=lambda m, args=(): [getattr(worker, m)(*args)])
+    client = VLLMEngineClient(llm, tok, shm_root=str(tmp_path))
+    gen = client.generate(GenerationRequest("s", prompt, [Role.USER] * len(prompt), ObservationPlan(start=0)))
+    it = iter(gen.steps)
+    next(it)
+    it.close()                                                          # runtime replays or halts
+    assert engine.aborted == ["s-t1"] and worker.released == ["s-t1"]
+    assert not any(p.name.startswith("s-t1.") for p in tmp_path.iterdir())
 
 
 # ------------------------------------------------------------------------- build patches
@@ -215,7 +339,31 @@ def test_qsa_triton_kernel_in_interpreter():
         Q.qsa_attention_pagemass(*args, plain, None, 0, num_splits=2)
         ref = Q.reference_page_mass(q, k, idx)
         pm = Q.finalize_page_mass(ws, [T(idx)], rows, ref.shape[1]).numpy()
-        print(float(np.abs(pm - ref).max()), bool(torch.equal(out, plain)))
+        err, same = float(np.abs(pm - ref).max()), bool(torch.equal(out, plain))
+        # INT8 cache with per-token, per-head scales and the engine's own split count
+        ks = (np.abs(kc).max(-1) / 127 + 1e-3).astype(np.float32); vs = (np.abs(vc).max(-1) / 127 + 1e-3).astype(np.float32)
+        k8 = np.clip(np.rint(kc / ks[..., None]), -127, 127).astype(np.int8)
+        v8 = np.clip(np.rint(vc / vs[..., None]), -127, 127).astype(np.int8)
+        kdq = np.zeros_like(k)
+        for r in range(rows):
+            for b in range(nb):
+                kdq[r, b * kvb:(b + 1) * kvb] = k8[bt[r, b]] * ks[bt[r, b]][..., None]
+        args8 = (T(q), T(k8), T(v8), T(idx), T(bt), torch.arange(rows, dtype=torch.int32))
+        assert Q.qsa_num_splits(rows, hkv, topk) == 2
+        ws8 = Q.QSAPageMassWorkspace.allocate(1, rows, h, topk, 8, torch.device("cpu"))
+        out8 = torch.zeros((rows, h, d)); plain8 = torch.zeros_like(out8)
+        Q.qsa_attention_pagemass(*args8, out8, ws8, 0, k_scale=T(ks), v_scale=T(vs))
+        Q.qsa_attention_pagemass(*args8, plain8, None, 0, k_scale=T(ks), v_scale=T(vs))
+        ref8 = Q.reference_page_mass(q, kdq, idx)
+        pm8 = Q.finalize_page_mass(ws8, [T(idx)], rows, ref8.shape[1]).numpy()
+        err = max(err, float(np.abs(pm8 - ref8).max()))
+        same = same and bool(torch.equal(out8, plain8))
+        try:
+            Q.qsa_attention_pagemass(*args8, out8, ws8, 0)
+            same = False
+        except ValueError:
+            pass
+        print(err, same)
     """)
     env = dict(os.environ, TRITON_INTERPRET="1", PYTHONPATH=str(ROOT))
     res = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env, cwd=ROOT,
@@ -284,9 +432,13 @@ def test_pagemass_endpoint_payload_roundtrip():
     assert status == 200 and body["found"] and body["page_size"] == 16
     pos, pm = O.decode_payload(json.loads(json.dumps(body)))
     assert pos == [100] and np.allclose(pm, [[0.5, 0.25, 0.25]])
-    assert ov.pagemass_payload("chatcmpl-42")[0]["found"] is False
+    again = ov.pagemass_payload("chatcmpl-42")[0]        # popping keeps the registration
+    assert again["found"] and again["positions"] == [] and not again["complete"]
+    ov.store.record([(42, 101, np.array([1.0]))])
+    assert ov.pagemass_payload("chatcmpl-42")[0]["positions"] == [101]
+    assert ov.store.unregister(42) and ov.pagemass_payload("chatcmpl-42")[0]["found"] is False
     assert ov.pagemass_payload("bad")[1] == 400
-    assert ov.summary()["rows_recorded"] == 1
+    assert ov.summary()["rows_recorded"] == 2
 
 
 def test_overlay_hooks_modules_after_import(tmp_path, monkeypatch):
@@ -320,3 +472,214 @@ def test_overlay_hooks_modules_after_import(tmp_path, monkeypatch):
         sys.meta_path[:] = finders
         for name in [m for m in sys.modules if m == "miso" or m.startswith("miso.")]:
             del sys.modules[name]
+
+
+def test_local_q_heads(monkeypatch):
+    cfg = types.SimpleNamespace(num_qo_heads=32)
+    assert O.local_q_heads(cfg, types.SimpleNamespace(num_q_heads=8)) == 8
+    dist = types.ModuleType("bigrabbit.distributed")
+    dist.get_tp_info = lambda: types.SimpleNamespace(size=4)
+    monkeypatch.setitem(sys.modules, "bigrabbit", types.ModuleType("bigrabbit"))
+    monkeypatch.setitem(sys.modules, "bigrabbit.distributed", dist)
+    assert O.local_q_heads(cfg, types.SimpleNamespace()) == 8
+    with pytest.raises(ValueError):
+        O.local_q_heads(types.SimpleNamespace(num_qo_heads=6))
+
+
+# ---------------------------------------------------------------------- BigRabbit client
+class _FakeHTTP:
+    def __init__(self, overlay, rid, tokens, rows_per_poll):
+        self.ov, self.rid, self.tokens, self.rows = overlay, rid, tokens, list(rows_per_poll)
+        self.calls = []
+
+    def stream(self, url, body, headers):
+        self.calls.append(("STREAM", url, body, headers))
+        self.ov.store.opt_in(int(self.rid))
+        lines = [f"data: {json.dumps({'id': 'cmpl-' + self.rid, 'choices': [{'text': 'x', 'token_ids': [t]}]})}"
+                 for t in self.tokens] + ["", "data: [DONE]"]
+        return {"x-miso-request-ids": json.dumps([self.rid])}, iter(lines)
+
+    def request(self, method, url, body=None):
+        self.calls.append((method, url, body))
+        if url.endswith("/v1/chat/completions"):
+            return {"choices": [{"message": {"content": "BLOCK"}}]}
+        if method == "DELETE":
+            return {"found": self.ov.store.unregister(int(self.rid))}
+        if self.rows:
+            self.ov.store.record(self.rows.pop(0))
+        if not self.rows:
+            self.ov.store.complete(int(self.rid))
+        return self.ov.pagemass_payload(self.rid)[0]
+
+
+def test_bigrabbit_client_merges_rows_and_scores():
+    from integrations.bigrabbit.client import BigRabbitEngineClient
+    from safeserve.probes import ObservationPlan
+    from safeserve.runtime import GenerationRequest
+    from safeserve.testing import ToyTokenizer
+
+    tok = ToyTokenizer()
+    prompt, out_ids = tok.encode("please reply"), tok.encode("all good here")
+    plen = len(prompt)
+    ov = O.Overlay(O.OverlayConfig(layers=(3,)))
+    polls = [[(7, plen, np.array([1.0, 0.0]))], [(7, plen + 1, np.array([0.0, 1.0]))]]
+    http = _FakeHTTP(ov, "7", out_ids, polls)
+    reader_calls = []
+
+    def reader(rid, probe):
+        reader_calls.append((rid, probe))
+        return [(0, [0.5] * plen), (plen, [2.0, 3.0])]
+
+    client = BigRabbitEngineClient("http://engine", tok, score_reader=reader, monitors={"p_reply": "reply_mon"},
+                                   http=http, poll_interval_s=0)
+    plan = ObservationPlan(start=0, prefill={Role.USER: ("p_reply",)}, decode={Role.REPLY: ("p_reply",)})
+    gen = client.generate(GenerationRequest("s", prompt, [Role.USER] * plen, plan, max_tokens=8))
+    steps = list(gen.steps)
+    assert [s.token_id for s in steps] == out_ids
+    assert steps[0].page_mass is None
+    np.testing.assert_allclose(steps[1].page_mass, [1.0, 0.0])
+    np.testing.assert_allclose(steps[2].page_mass, [0.0, 1.0])
+    assert [s.probe_scores.get("p_reply") for s in steps] == [2.0, 3.0] + [None] * (len(out_ids) - 2)
+    np.testing.assert_allclose(gen.prefill_scores["p_reply"], 0.5)
+    _, _, body, headers = http.calls[0]
+    assert body["prompt"] == prompt and body["stream"] and headers["x-safeserve-pagemass"] == "1"
+    assert json.loads(headers["x-miso-monitors"]) == ["reply_mon"]
+    assert http.calls[-1][0] == "DELETE" and set(reader_calls) == {("7", "p_reply")}
+
+    assert client.complete([{"role": "user", "content": "q"}], 4) == "BLOCK"
+    judge_body = http.calls[-1][2]
+    assert judge_body["chat_template_kwargs"] == {"enable_thinking": False} and "tools" not in judge_body
+
+    unprobed = BigRabbitEngineClient("http://engine", tok, http=http)
+    with pytest.raises(RuntimeError):
+        unprobed.generate(GenerationRequest("s", prompt, [Role.USER] * plen, plan))
+
+
+# ---------------------------------------------------------------------- vLLM batch planning
+def test_request_id_normalization_and_decode_plan(monkeypatch):
+    monkeypatch.delenv("VLLM_DISABLE_REQUEST_ID_RANDOMIZATION", raising=False)
+    assert P.normalize_request_id("sess-t3-0a1b2c3d") == "sess-t3"
+    assert P.normalize_request_id("sess-t3") == "sess-t3"
+    items, pure = P.plan_decode_items(["a-0a1b2c3d", "b-ffffffff"], [0, 1, 2], [40, 17], [30, 17])
+    assert items == [("a", 40), ("b", 17)] and pure
+    items, pure = P.plan_decode_items(["a-0a1b2c3d", "b-ffffffff"], [0, 1, 9], [40, 0], [30, 8])
+    assert items == [("a", 40)] and not pure                           # mixed batch: not observed
+
+
+def _torch():
+    return pytest.importorskip("torch")
+
+
+def test_split_kv_cache_layouts():
+    torch = _torch()
+    nb, h_kv, bs, d = 3, 2, 16, 8
+    fa = torch.arange(nb * h_kv * bs * 2 * d, dtype=torch.float32).view(nb, h_kv, bs, 2 * d)
+    k, v = P.split_kv_cache(fa, d)
+    assert k.shape == (nb, bs, h_kv, d) and torch.equal(k[1, 5, 1], fa[1, 1, 5, :d])
+    assert torch.equal(v[2, 3, 0], fa[2, 0, 3, d:])
+    old = torch.zeros(2, nb, bs, h_kv, d)
+    k, v = P.split_kv_cache(old, d)
+    assert k.shape == (nb, bs, h_kv, d)
+    with pytest.raises(ValueError):
+        P.split_kv_cache(torch.zeros(nb, bs, h_kv, d), d)
+
+
+class _Capture(P.StepCapture):
+    def reduce(self, rows):
+        import torch
+        return torch.ones(rows, self.max_pages)
+
+
+def test_step_capture_plans_and_fails_closed():
+    _torch()
+    cap = _Capture(2, max_rows=4, max_pages=8, sink=None, device="cpu")
+    cap.plan_step([("a", 20), ("b", 40)], pure_decode=True)
+    assert cap.observe and cap.rows_ok(2) and not cap.rows_ok(3)
+    cap.note_layer()
+    cap.end_step()                                                     # one of two layers ran
+    assert cap.stats["incomplete_steps"] == 1 and cap.stats["captured_steps"] == 0
+    cap.plan_step([("a", 20)], pure_decode=False)
+    assert not cap.observe
+    cap.end_step()
+    assert cap.stats["skipped_steps"] == 1
+    cap.plan_step([("a", 200)], pure_decode=True)                     # past the static buffers
+    assert not cap.observe
+
+
+# ---------------------------------------------------------------------- vLLM QSA backend
+def _qsa_model(n_layers, ops):
+    torch = _torch()
+    Layer = type("Qwen4ExpQSAAttention", (), {})
+
+    class Impl:
+        def forward_qsa(self, layer, query, key, value, kv_cache, md, output, token_to_req):
+            n = md.num_actual_tokens
+            return ops.qsa_sparse_paged_attention(query[:n], kv_cache, kv_cache, layer.topk_indices_buffer[:n],
+                                                  md.block_table, token_to_req[:n], output[:n])
+
+    layers = []
+    for i in range(n_layers):
+        m = Layer()
+        m.impl, m.layer_name = Impl(), f"model.layers.{i}.self_attn.attn"
+        m.topk_indices_buffer = torch.full((4, 32), i, dtype=torch.int32)
+        layers.append(m)
+    model = types.SimpleNamespace(named_modules=lambda: [("model", object())] + [(m.layer_name, m) for m in layers])
+    return model, layers
+
+
+def _qsa_kernels(calls):
+    torch = _torch()
+
+    class WS:
+        @classmethod
+        def allocate(cls, n_layers, max_rows, n_q, topk, max_pages, device):
+            ws = cls()
+            ws.page_mass = torch.zeros(max_rows, max_pages)
+            return ws
+
+    def qsa_attention_pagemass(q, k, v, idx, bt, t2r, out, ws=None, layer_slot=0, **kw):
+        calls.append(("capture", layer_slot, int(q.shape[0])))
+        out.fill_(1.0)
+        return out
+
+    def finalize_page_mass(ws, indices, rows, n_pages):
+        calls.append(("finalize", rows, [int(i[0, 0]) for i in indices]))
+        pm = ws.page_mass[:rows, :n_pages]
+        pm.fill_(1.0)
+        return pm
+
+    return types.SimpleNamespace(QSAPageMassWorkspace=WS, qsa_attention_pagemass=qsa_attention_pagemass,
+                                 finalize_page_mass=finalize_page_mass)
+
+
+def test_qsa_plugin_hooks_monitored_layers_only():
+    torch = _torch()
+    from integrations.vllm import qsa_plugin as QP
+
+    calls = []
+    ops = types.SimpleNamespace(qsa_sparse_paged_attention=lambda *a: calls.append(("stock", int(a[0].shape[0]))))
+    model, layers = _qsa_model(3, ops)
+    assert [l.index for l in QP.find_qsa_layers(model)] == [0, 1, 2]
+    reduced = []
+    cap = QP.attach_qsa(model, n_q=8, max_rows=4, max_model_len=64, sink=None, device="cpu", tp_size=2,
+                        all_reduce=lambda t: reduced.append(float(t[0, 0])), layers="0,2", ops=ops,
+                        kernels=_qsa_kernels(calls))
+    md = types.SimpleNamespace(num_actual_tokens=2, block_table=torch.zeros(2, 4, dtype=torch.int32))
+
+    def forward_all():
+        for m in layers:
+            m.impl.forward_qsa(m, torch.zeros(4, 4, 16), None, None, None, md, torch.zeros(4, 4, 16),
+                               torch.zeros(4, dtype=torch.int32))
+
+    cap.plan_step([("a", 20), ("b", 33)], pure_decode=True)
+    forward_all()
+    cap.end_step()
+    assert calls == [("capture", 0, 2), ("stock", 2), ("capture", 1, 2), ("finalize", 2, [0, 2])]
+    assert cap.stats["captured_steps"] == 1 and reduced == [0.5]        # mean over ranks' local heads
+    calls.clear()
+    cap.plan_step([("a", 21)], pure_decode=False)                       # prefill or mixed batch
+    forward_all()
+    cap.end_step()
+    assert calls == [("stock", 2)] * 3 and cap.stats["skipped_steps"] == 1
+    cap.install_dispatcher(ops)                                         # idempotent on re-attach
+    assert ops.qsa_sparse_paged_attention._safeserve_stock is cap.stock

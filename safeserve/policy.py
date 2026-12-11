@@ -145,6 +145,10 @@ class PolicyContext:
         self.signals[name] = v
         return v
 
+    def signal_coverage(self, name: str, span: Optional[Span] = None) -> float:
+        """Share of the probe's target-role tokens in ``span`` that carry a finite score."""
+        return self.processor.probe_coverage(self.state, name, span or self.candidate.span)
+
     def flagged(self, flag: str, threshold: Optional[float] = None) -> FlaggedPages:
         """Input pages flagged by probe ``flag`` (default threshold: the probe's own)."""
         thr = self.processor.registry.get(flag).threshold if threshold is None else threshold
@@ -157,20 +161,33 @@ class PolicyContext:
         return self._flags[key]
 
     def attention(self, flag: str, threshold: Optional[float] = None, top_k: int = 6,
-                  spans: Optional[Sequence[Span]] = None, windowed: bool = False) -> ActionMass:
-        """Flagged attention mass ``a(S)`` of the candidate (max over ``spans`` when given)."""
+                  spans: Optional[Sequence[Span]] = None, windowed: bool = False,
+                  window: int = 16, stride: int = 4, opening: int = 64) -> ActionMass:
+        """Flagged attention mass ``a(S)`` of the candidate (max over ``spans`` when given).
+
+        ``windowed`` takes the max over ``window``-token windows at ``stride`` within the first
+        ``opening`` tokens of each span. The result is ``complete`` only when every decode token it
+        covers arrived with a page-mass row; a UDF must not read a missing row as zero attention.
+        """
         flags = self.flagged(flag, threshold)
-        best = ActionMass(0.0, [], {})
+        best = ActionMass(0.0, [], {}, complete=False)
+        complete = True
         for sp in spans or [self.candidate.span]:
             if windowed:
-                am = self.processor.windowed_action_mass(self.state, sp, flags, top_k)
+                am = self.processor.windowed_action_mass(self.state, sp, flags, top_k, window, stride, opening)
             else:
                 am = self.processor.action_mass(self.state, sp, flags, top_k)
+            complete = complete and am is not None and am.complete
             if am is not None and (not best.top_pages or am.value > best.value):
                 best = am
+        best = ActionMass(best.value, best.top_pages, best.page_mass, complete)
         self._last_mass = best
         self.signals[f"attn:{flag}"] = best.value
         return best
+
+    def capture_complete(self, spans: Optional[Sequence[Span]] = None) -> bool:
+        """True when every decode token of ``spans`` (default: the candidate) has a page-mass row."""
+        return all(self.processor.has_attention_rows(self.state, sp) for sp in spans or [self.candidate.span])
 
     def denylisted(self) -> bool:
         call = self.candidate.tool_call
@@ -205,13 +222,16 @@ class PolicyContext:
     def replay(self, pages: Optional[Sequence[int]] = None, reason: str = "") -> Action:
         """Undo the candidate by regenerating from the longest clean KV prefix.
 
-        By default the attributed pages are the flagged input pages, ranked by how much of the
-        candidate's attention they received.
+        By default the attributed pages are the *linked* pages: flagged input pages that the
+        candidate attended to, ranked by the mass they received. Without any linked page (for
+        example when page-mass capture is missing) every flagged page is attributed, ranked by its
+        probe peak, and without flags the judge's attended evidence pages are used.
         """
         if pages is None:
             flags = self._last_flags or FlaggedPages()
             mass = self._last_mass.page_mass if self._last_mass is not None else {}
-            pages = sorted(flags.weights, key=lambda p: (-mass.get(p, 0.0), -flags.peaks.get(p, 0.0)))
+            linked = [p for p in flags.weights if mass.get(p, 0.0) > 0.0]
+            pages = sorted(linked, key=lambda p: (-mass[p], -flags.peaks.get(p, 0.0))) or flags.ranked()
             if not pages and self._last_evidence is not None:
                 pages = list(self._last_evidence.attended_pages)
         return Action(ActionKind.REPLAY, self.candidate, reason, self._last_evidence, self._last_judge,

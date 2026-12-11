@@ -10,9 +10,13 @@ Signal Cache stores host-side signals beside the KV cache, keyed by the same cha
   propagated page mass of its generated tokens) and its generated-token fraction (``f_q``), so
   multi-hop traceback can traverse prior turns.
 
-Keys chain ``(parent_hash, block_token_ids)`` from a namespace root, exactly like vLLM's
-prefix-cache block hashes. Because untrusted content is escaped before rendering, identical token
-prefixes imply identical role labels, so roles can live in the entry rather than in the key.
+Keys chain ``(parent_hash, block_token_ids)`` from a root, exactly like vLLM's prefix-cache block
+hashes. The root covers everything else that makes two KV blocks distinct in the engine: the
+namespace, the request's ``cache_salt`` and its LoRA ``adapter_id``. An engine adapter can also
+supply its own block-hash function (``hasher``) or precomputed ``block_hashes`` so host keys equal
+the engine's prefix-cache keys exactly. Because untrusted content is escaped before rendering,
+identical token prefixes imply identical role labels, so roles can live in the entry rather than
+in the key.
 Entries are immutable; sticky tags (for example a drifted reasoning page) are never cleared by a
 later re-insert of the same block.
 """
@@ -23,7 +27,7 @@ import struct
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
-from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -81,13 +85,25 @@ class CacheStats:
         return self.blocks_hit / self.blocks_queried if self.blocks_queried else 0.0
 
 
-class SignalCache:
-    """Host-side LRU cache of per-block signals keyed by chained KV block hashes."""
+BlockHasher = Callable[[Sequence[int], Optional[str], Optional[str]], List[str]]
 
-    def __init__(self, block_size: int = PAGE_SIZE, capacity: int = 1 << 18, namespace: str = "default"):
+
+class SignalCache:
+    """Host-side LRU cache of per-block signals keyed by chained KV block hashes.
+
+    Every keyed method accepts the request's prefix-cache identity: ``cache_salt`` and
+    ``adapter_id`` select the chain root, and ``block_hashes`` (one per full block, as reported by
+    the engine) replaces host hashing entirely. ``hasher(token_ids, cache_salt, adapter_id)`` lets
+    an engine adapter install its own block-hash function for every call.
+    """
+
+    def __init__(self, block_size: int = PAGE_SIZE, capacity: int = 1 << 18, namespace: str = "default",
+                 hasher: Optional[BlockHasher] = None):
         self.block_size = block_size
         self.capacity = capacity
+        self.namespace = namespace
         self.root = root_hash(namespace)
+        self.hasher = hasher
         self._entries: "OrderedDict[str, BlockEntry]" = OrderedDict()
         self.stats = CacheStats()
 
@@ -97,12 +113,24 @@ class SignalCache:
     def __contains__(self, block_hash: object) -> bool:
         return block_hash in self._entries
 
-    def block_hashes(self, token_ids: Sequence[int]) -> List[str]:
+    def root_for(self, cache_salt: Optional[str] = None, adapter_id: Optional[str] = None) -> str:
+        if cache_salt is None and adapter_id is None:
+            return self.root
+        return root_hash(f"{self.namespace}|salt={cache_salt or ''}|adapter={adapter_id or ''}")
+
+    def block_hashes(self, token_ids: Sequence[int], *, cache_salt: Optional[str] = None,
+                     adapter_id: Optional[str] = None, block_hashes: Optional[Sequence[str]] = None) -> List[str]:
         """Chained hash of every full block of ``token_ids`` (the key its KV block also uses)."""
         bs = self.block_size
-        out: List[str] = []
-        parent = self.root
-        for b in range(len(token_ids) // bs):
+        n = len(token_ids) // bs
+        if block_hashes is not None:
+            out = [str(h) for h in block_hashes[:n]]
+        elif self.hasher is not None:
+            return [str(h) for h in self.hasher(token_ids, cache_salt, adapter_id)[:n]]
+        else:
+            out = []
+        parent = out[-1] if out else self.root_for(cache_salt, adapter_id)
+        for b in range(len(out), n):
             parent = chain_hash(parent, token_ids[b * bs:(b + 1) * bs])
             out.append(parent)
         return out
@@ -110,10 +138,10 @@ class SignalCache:
     def get(self, block_hash: str) -> Optional[BlockEntry]:
         return self._entries.get(block_hash)
 
-    def lookup(self, token_ids: Sequence[int]) -> List[BlockEntry]:
+    def lookup(self, token_ids: Sequence[int], **identity: object) -> List[BlockEntry]:
         """Longest cached prefix of full blocks. Scoring can resume at ``len(result) * block_size``."""
         self.stats.lookups += 1
-        hashes = self.block_hashes(token_ids)
+        hashes = self.block_hashes(token_ids, **identity)  # type: ignore[arg-type]
         self.stats.blocks_queried += len(hashes)
         hits: List[BlockEntry] = []
         for h in hashes:
@@ -134,6 +162,7 @@ class SignalCache:
         generated_fraction: Optional[Mapping[int, float]] = None,
         tags: Optional[Mapping[int, Iterable[str]]] = None,
         start_block: int = 0,
+        **identity: object,
     ) -> List[BlockEntry]:
         """Insert every full block from ``start_block``.
 
@@ -141,8 +170,9 @@ class SignalCache:
         ``attn_links`` / ``generated_fraction`` / ``tags`` are keyed by block index.
         """
         bs = self.block_size
-        hashes = self.block_hashes(token_ids)
-        parent = hashes[start_block - 1] if start_block > 0 else self.root
+        hashes = self.block_hashes(token_ids, **identity)  # type: ignore[arg-type]
+        parent = hashes[start_block - 1] if start_block > 0 else self.root_for(
+            identity.get("cache_salt"), identity.get("adapter_id"))  # type: ignore[arg-type]
         inserted: List[BlockEntry] = []
         for b in range(start_block, len(hashes)):
             h = hashes[b]

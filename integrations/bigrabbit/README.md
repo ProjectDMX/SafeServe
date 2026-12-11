@@ -9,6 +9,7 @@ RTX 4090 at batch size 1.
 | `qsa_pagemass.py` | Triton QSA sparse decode kernel with in-register page-mass capture, the split-K merge, the group-to-page epilogue, and NumPy references |
 | `runtime_overlay.py` | Post-import overlay for the BigRabbit server. Swaps the observing kernel into monitored QSA layers, buffers opted-in rows, and adds the HTTP endpoints |
 | `sitecustomize.py` | Shim that calls `runtime_overlay.activate()` at interpreter start |
+| `client.py` | `BigRabbitEngineClient`, the host `EngineClient`: streamed generation over prompt token IDs, page-mass polling, MISO score reader, isolated judge |
 
 ## Sparse page mass
 
@@ -37,8 +38,27 @@ roles on the same token stream that produced the signals. After a segment ends, 
 
 ```
 GET /v1/safeserve/pagemass?request_id=<id>&pop=1
--> {"positions": [...], "shape": [n, pages], "dtype": "float16", "page_mass_b64": "..."}
+-> {"found": true, "complete": false, "positions": [...], "shape": [n, pages],
+    "dtype": "float16", "page_mass_b64": "..."}
+DELETE /v1/safeserve/pagemass?request_id=<id>
 GET /v1/safeserve/stats
 ```
 
+`pop=1` hands over the buffered rows but keeps the request registered, so rows of later steps are
+still recorded; `complete` turns true once the request finished. `DELETE` drops the registration.
 `runtime_overlay.decode_payload` turns the response into `(positions, page_mass)`.
+
+The capture kernel reads BF16 or INT8 KV caches (with the engine's per-token, per-head scales),
+takes the local query-head count of each tensor-parallel rank from `num_qo_heads`, and uses the
+engine's own split-K rule, so it computes the same attention as the stock QSA path.
+
+```python
+from integrations.bigrabbit.client import BigRabbitEngineClient
+
+client = BigRabbitEngineClient("http://127.0.0.1:8000", tok, score_reader=read_scores,
+                               monitors={"p_tool": "ipi_tool"})
+runtime = SafeServeRuntime(client, tok, [firewall], **cfg["runtime"])
+```
+
+`score_reader(request_id, probe)` returns `[(start, scores)]` from MISO's score store; a plan that
+needs probe scores without a reader raises instead of running unprobed.

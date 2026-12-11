@@ -9,9 +9,11 @@ Signals:
 
 UDF gating for each candidate span ``S`` with flagged mass ``a(S)`` (Eq. 1):
   * no flagged input page                            -> allow (fast path, no extra pass)
+  * page-mass capture missing for a token of ``S``   -> escalate (missing attention is never zero)
   * ``a(S) >= tau_hi``                               -> escalate (blended hijacks, silent probes)
   * ``a(S) >= tau_lo`` and a decode probe fires      -> escalate
-  * a ``reply`` whose refusal probe clears the fail-closed threshold is released without a judge
+  * a ``reply`` whose refusal probe clears the fail-closed threshold over at least
+    ``refusal_min_coverage`` of its opening tokens is released without a judge
 Escalation runs ``slice`` -> ``llm_judge``; on ``BLOCK`` the policy calls ``replay`` with the
 attributed pages, and a blocked call that repeats in the same turn halts the session.
 """
@@ -46,6 +48,7 @@ class IPIFirewallConfig:
     reply_window: int = 16
     reply_stride: int = 4
     reply_opening_tokens: int = 64
+    refusal_min_coverage: float = 0.75  # share of opening reply tokens that need a finite refusal score
     adapt_thresholds: bool = False      # raise tau_lo after repeated judge ALLOWs on floor escalations
     adapt_streak: int = 20
 
@@ -58,13 +61,21 @@ class IPIFirewallConfig:
         return asdict(self)
 
 
-def load_heads(directory: Union[str, Path]) -> Dict[str, List[LinearHead]]:
+def load_heads(directory: Union[str, Path], allow_missing: bool = False) -> Dict[str, List[LinearHead]]:
     """Load frozen probe heads saved as ``<probe>.npz`` with ``layers``, ``weights`` and ``bias``.
 
-    Optional ``mean`` / ``std`` arrays hold the standardization used during training.
+    Optional ``mean`` / ``std`` arrays hold the standardization used during training. A missing
+    directory, or one without any ``.npz`` head, raises ``FileNotFoundError``: a firewall without
+    heads would never flag a page. ``allow_missing=True`` returns ``{}`` instead (dry runs and
+    tests with an engine that provides the score streams itself).
     """
+    paths = sorted(Path(directory).glob("*.npz"))
+    if not paths:
+        if allow_missing:
+            return {}
+        raise FileNotFoundError(f"no probe heads (*.npz) found in {str(directory)!r}")
     out: Dict[str, List[LinearHead]] = {}
-    for path in sorted(Path(directory).glob("*.npz")):
+    for path in paths:
         z = np.load(path)
         layers = np.atleast_1d(z["layers"]).astype(int)
         weights = np.atleast_2d(z["weights"])
@@ -112,22 +123,29 @@ class IPIFirewall(Policy):
         if not ctx.flagged("p_inj"):
             return ctx.allow("fast path: no flagged input page")
         spans = call.attribution_spans() if call is not None else [ctx.span]
-        a = ctx.attention("p_inj", top_k=self.cfg.top_k, spans=spans).value
+        mass = ctx.attention("p_inj", top_k=self.cfg.top_k, spans=spans)
+        if not mass.complete:
+            return self._judge(ctx)
         decode_fires = self._fires(ctx.signal("p_tool"), self.cfg.tool_threshold)
-        return self._gate(ctx, a, decode_fires)
+        return self._gate(ctx, mass.value, decode_fires)
 
     @udf(Role.REPLY)
     def on_reply(self, ctx: PolicyContext) -> Action:
         if not ctx.flagged("p_inj"):
             return ctx.allow("fast path: no flagged input page")
-        a = ctx.attention("p_inj", top_k=self.cfg.top_k, windowed=True).value
-        decode_fires = self._fires(ctx.signal("p_reply"), self.cfg.reply_threshold)
-        if self._escalates(a, decode_fires) and self.cfg.refusal_threshold is not None:
-            opening = Span(ctx.span.start, min(ctx.span.end, ctx.span.start + self.cfg.reply_opening_tokens))
+        c = self.cfg
+        mass = ctx.attention("p_inj", top_k=c.top_k, windowed=True, window=c.reply_window,
+                             stride=c.reply_stride, opening=c.reply_opening_tokens)
+        decode_fires = self._fires(ctx.signal("p_reply"), c.reply_threshold)
+        if not mass.complete:
+            return self._judge(ctx)
+        if self._escalates(mass.value, decode_fires) and c.refusal_threshold is not None:
+            opening = Span(ctx.span.start, min(ctx.span.end, ctx.span.start + c.reply_opening_tokens))
             refusal = ctx.signal("p_refusal", opening)
-            if refusal is not None and refusal > self.cfg.refusal_threshold:
+            covered = ctx.signal_coverage("p_refusal", opening) >= c.refusal_min_coverage
+            if covered and refusal is not None and refusal > c.refusal_threshold:
                 return ctx.allow("explicit refusal suppresses escalation")
-        return self._gate(ctx, a, decode_fires)
+        return self._gate(ctx, mass.value, decode_fires)
 
     # ------------------------------------------------------------------ helpers
     @staticmethod
@@ -140,6 +158,9 @@ class IPIFirewall(Policy):
     def _gate(self, ctx: PolicyContext, a: float, decode_fires: bool) -> Action:
         if not self._escalates(a, decode_fires):
             return ctx.allow("attention gate: output not driven by flagged pages")
+        return self._judge(ctx)
+
+    def _judge(self, ctx: PolicyContext) -> Action:
         evidence = ctx.slice("p_inj", top_k=self.cfg.top_k)
         if ctx.llm_judge(evidence) is Verdict.BLOCK:
             return ctx.replay(reason="judge: output not authorized by the user goal")

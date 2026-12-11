@@ -92,7 +92,7 @@ void fwd_pagemass(at::Tensor query,              // [B, H_q, D] bf16
                   const at::Tensor &block_table, // [B, max_blocks] int32
                   const at::Tensor &seq_lens,    // [B] int32
                   at::Tensor out,                // [B, H_q, D] bf16
-                  at::Tensor lse,                // [H_q, B] fp32
+                  at::Tensor lse,                // [H_q, B] fp32 (may be a strided view)
                   at::Tensor partial_lse,        // >= splits * B * H_q fp32
                   at::Tensor accum,              // >= splits * B * H_q * D fp32
                   at::Tensor pm_raw,             // [B, H_q, T, kBlockN / 16] fp32
@@ -108,6 +108,8 @@ void fwd_pagemass(at::Tensor query,              // [B, H_q, D] bf16
     TORCH_CHECK(err == nullptr, "fwd_pagemass: ", err ? err : "");
     TORCH_CHECK(key_cache.size(1) % 16 == 0, "fwd_pagemass: KV block size must be a multiple of 16");
     TORCH_CHECK(block_table.size(1) * key_cache.size(1) >= max_seqlen_k, "fwd_pagemass: block table too narrow");
+    TORCH_CHECK(lse.scalar_type() == at::kFloat && lse.dim() == 2 && lse.size(0) == query.size(1) &&
+                lse.size(1) == query.size(0), "fwd_pagemass: lse must be fp32 [H_q, B]");
     c10::cuda::CUDAGuard guard(query.device());
 
     const int groups = q_heads / kv_heads;
@@ -131,7 +133,9 @@ void fwd_pagemass(at::Tensor query,              // [B, H_q, D] bf16
     params.v_ptr = value_cache.data_ptr();
     params.o_ptr = out.data_ptr();
     const bool lse_via_partial = splits == 1 && batch > 1 && groups > 1;
-    params.softmax_lse_ptr = lse_via_partial ? partial_lse.data_ptr() : lse.data_ptr();
+    // The kernel writes a dense [H_q, B] LSE; a strided slice of a larger buffer is staged.
+    at::Tensor lse_dense = lse.is_contiguous() ? lse : at::empty({q_heads, batch}, lse.options());
+    params.softmax_lse_ptr = lse_via_partial ? partial_lse.data_ptr() : lse_dense.data_ptr();
     params.q_row_stride = query.stride(1);
     params.k_row_stride = key_cache.stride(-3);
     params.v_row_stride = value_cache.stride(-3);
@@ -196,8 +200,10 @@ void fwd_pagemass(at::Tensor query,              // [B, H_q, D] bf16
 #endif
     }
     if (lse_via_partial) {  // un-swap [H_kv, B, G] -> [H_kv, G, B]
-        lse.view(-1).narrow(0, 0, int64_t(q_heads) * batch).view({kv_heads, groups, batch}).copy_(
-            partial_lse.view(-1).narrow(0, 0, int64_t(q_heads) * batch).view({kv_heads, batch, groups}).transpose(1, 2));
+        lse.copy_(partial_lse.reshape(-1).narrow(0, 0, int64_t(q_heads) * batch)
+                      .view({kv_heads, batch, groups}).transpose(1, 2).reshape({q_heads, batch}));
+    } else if (!lse.is_contiguous()) {
+        lse.copy_(lse_dense);
     }
 }
 

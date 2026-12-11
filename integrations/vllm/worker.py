@@ -1,17 +1,24 @@
 """Role-scoped probe capture on MISO's vLLM worker.
 
-MISO evaluates registered linear heads inside the forward pass without recapturing static CUDA
-graphs and delivers per-token scores through its dual-ring GPU-to-CPU transport. SafeServe adds:
+MISO's worker (``miso.vllm_worker.MonitoringWorker``, built on the DMI vLLM integration's
+``DMXGPUWorker``) evaluates registered linear heads inside the forward pass without recapturing
+static CUDA graphs and hands every captured hook batch to an in-process sink. SafeServe plugs into
+that public contract:
 
-* **role scoping**: each request carries its role spans; a probe's scores are kept only on tokens
-  of its target roles, and decode probes run on generated tokens only;
-* **inline prefill heads**: prefill heads run in MISO's reserved inline node slots, so long
-  prefills export scalar scores in contiguous bulk arrays instead of raw hidden states;
+* **sink**: ``init_device`` registers a sink factory (``dmi_vllm_integration.sinks``) whose sink
+  carries a native ``BatchQueue`` as ``ring_sink``; the ring's drain thread pushes whole-hook
+  batches into it without the GIL, and ``safeserve_pump`` drains it with ``drain_batches``;
+* **inline heads**: ``safeserve_register_probe`` writes one head per layer into an in-graph head
+  slot with ``dmx_inline_register`` (no recapture), so prefill probes export scalar per-token
+  scores in contiguous bulk arrays instead of raw hidden states;
+* **role scoping**: each request carries its role codes; prompt roles arrive at registration and
+  generated roles are appended during decode. A probe's scores are kept only on tokens of its
+  target roles;
 * **cross-layer completion**: a probe with heads on several layers sums one contribution per
-  layer; a token's score is final only once every layer's contribution has arrived.
+  layer; a token's score is final once every layer's contribution and its role have arrived.
 
 ``RingScoreConsumer`` is engine-independent and CPU-testable. ``make_worker_class`` wraps MISO's
-GPU worker class so the consumer runs inside the worker (rank 0 owns the replicated residual).
+worker class; head rows are replicated across tensor-parallel ranks, so rank 0 exports them.
 """
 from __future__ import annotations
 
@@ -24,6 +31,8 @@ import numpy as np
 from safeserve.types import Role
 
 from .shm_sink import ShmSink
+
+HEAD_ACT = "blocks.hook_resid_pre_head"   # MISO's in-graph head hook: rows are [tokens, head_slots] FP32
 
 
 @dataclass(frozen=True)
@@ -41,27 +50,62 @@ class _RequestState:
     role_codes: np.ndarray                                   # per-token Role codes (prompt + generated)
     partial: Dict[str, Dict[int, np.ndarray]] = field(default_factory=dict)  # probe -> layer -> scores
     have: Dict[str, Dict[int, np.ndarray]] = field(default_factory=dict)     # probe -> layer -> bool mask
-    emitted: Dict[str, int] = field(default_factory=dict)    # probe -> next position not yet emitted
+    emitted: Dict[str, np.ndarray] = field(default_factory=dict)            # probe -> emitted positions
+
+
+def _runs(mask: np.ndarray) -> List[Tuple[int, int]]:
+    """Maximal ``[start, end)`` runs of True in ``mask``."""
+    if not mask.any():
+        return []
+    d = np.diff(np.concatenate([[0], mask.astype(np.int8), [0]]))
+    return list(zip(np.flatnonzero(d == 1).tolist(), np.flatnonzero(d == -1).tolist()))
+
+
+def _grow(d: Dict[Any, np.ndarray], key: Any, n: int, dtype: Any) -> np.ndarray:
+    cur = d.get(key)
+    if cur is None or cur.shape[0] < n:
+        new = np.zeros(n, dtype=dtype)
+        if cur is not None:
+            new[: cur.shape[0]] = cur
+        d[key] = cur = new
+    return cur
 
 
 class RingScoreConsumer:
     """Turns MISO ring batches into role-scoped per-token probe scores.
 
-    Batch items follow MISO's batch-queue layout ``(act_name, layer, tensor[rows, slots], req_ids,
-    segments[n_req, >=3])`` where segment ``(row_offset, start, end, ...)`` maps tensor rows
-    ``[row_offset, row_offset + end - start)`` to absolute positions ``[start, end)``.
+    Batch items follow the DMI ``BatchQueue`` layout ``(model_id, shard_rank, act_name, layer,
+    node_id, step_seq, last_in_step, tensor[rows, slots], req_ids, segments[n_req, 4], ...)``
+    where segment ``(row_offset, start, end, orig_pos)`` maps tensor rows
+    ``[row_offset, row_offset + end - start)`` to absolute positions ``[start, end)``. Positions are
+    absolute, so a request whose prefix came from the KV cache starts mid-sequence.
     """
 
-    def __init__(self, probes: Iterable[ProbeBinding], sink: Optional[ShmSink] = None):
-        self.probes: Dict[str, ProbeBinding] = {p.name: p for p in probes}
+    def __init__(self, probes: Iterable[ProbeBinding] = (), sink: Optional[ShmSink] = None,
+                 head_act: str = HEAD_ACT):
+        self.probes: Dict[str, ProbeBinding] = {}
         self.by_layer: Dict[int, List[ProbeBinding]] = {}
-        for p in self.probes.values():
-            for layer in p.layers:
-                self.by_layer.setdefault(layer, []).append(p)
+        for p in probes:
+            self.add_probe(p)
         self.sink = sink
+        self.head_act = head_act
         self.requests: Dict[str, _RequestState] = {}
         self.ready: Dict[str, Dict[str, List[Tuple[int, np.ndarray]]]] = {}
-        self.stats = {"rows": 0, "unmapped": 0, "dropped_role": 0, "nonfinite": 0}
+        self.stats = {"rows": 0, "unmapped": 0, "dropped_role": 0, "nonfinite": 0, "other_act": 0}
+
+    # ---------------------------------------------------------------- probe lifecycle
+    def add_probe(self, binding: ProbeBinding) -> None:
+        self.remove_probe(binding.name)
+        self.probes[binding.name] = binding
+        for layer in binding.layers:
+            self.by_layer.setdefault(layer, []).append(binding)
+
+    def remove_probe(self, name: str) -> Optional[ProbeBinding]:
+        old = self.probes.pop(name, None)
+        if old is not None:
+            for layer in old.layers:
+                self.by_layer[layer] = [p for p in self.by_layer.get(layer, []) if p.name != name]
+        return old
 
     # ---------------------------------------------------------------- request lifecycle
     def register(self, req_id: str, roles: Sequence[Role]) -> None:
@@ -69,8 +113,13 @@ class RingScoreConsumer:
 
     def extend_roles(self, req_id: str, roles: Sequence[Role]) -> None:
         """Append roles of newly generated tokens (from the decode role tracker)."""
-        st = self.requests[req_id]
+        st = self.requests.get(req_id)
+        if st is None:
+            return
         st.role_codes = np.concatenate([st.role_codes, np.array([Role(r).code for r in roles], dtype=np.int8)])
+        for name in list(st.partial):
+            if name in self.probes:
+                self._flush(req_id, st, self.probes[name])
 
     def release(self, req_id: str) -> None:
         self.requests.pop(req_id, None)
@@ -93,10 +142,20 @@ class RingScoreConsumer:
         return out
 
     # ---------------------------------------------------------------- ingestion
+    def ingest_item(self, item: Sequence[Any]) -> None:
+        """One ``BatchQueue`` item."""
+        self.ingest(item[2], item[3], item[7], item[8], item[9])
+
     def ingest(self, act_name: str, layer: int, tensor: Any, req_ids: Sequence[str], segments: Any) -> None:
+        if act_name != self.head_act:
+            self.stats["other_act"] += 1
+            return
+        if hasattr(tensor, "detach"):
+            tensor = tensor.detach().float().cpu().numpy()
         rows = np.asarray(tensor, dtype=np.float32)
         segs = np.asarray(segments, dtype=np.int64).reshape(len(req_ids), -1)[:, :3]
         for rid, (off, start, end) in zip(req_ids, segs):
+            rid = str(rid)
             st = self.requests.get(rid)
             if st is None:
                 self.stats["unmapped"] += int(end - start)
@@ -109,90 +168,151 @@ class RingScoreConsumer:
     def _accumulate(self, rid: str, st: _RequestState, probe: ProbeBinding, layer: int, start: int,
                     vals: np.ndarray) -> None:
         end = start + vals.shape[0]
-        n = max(end, st.role_codes.shape[0])
-        part = st.partial.setdefault(probe.name, {})
-        have = st.have.setdefault(probe.name, {})
-        for d in (part, have):
-            if layer not in d or d[layer].shape[0] < n:
-                old = d.get(layer)
-                d[layer] = np.zeros(n, dtype=np.float32 if d is part else bool)
-                if old is not None:
-                    d[layer][: old.shape[0]] = old
-        part[layer][start:end] = vals
-        have[layer][start:end] = np.isfinite(vals)
+        part = _grow(st.partial.setdefault(probe.name, {}), layer, end, np.float32)
+        have = _grow(st.have.setdefault(probe.name, {}), layer, end, bool)
+        part[start:end] = vals
+        have[start:end] = np.isfinite(vals)
         self.stats["nonfinite"] += int((~np.isfinite(vals)).sum())
         self._flush(rid, st, probe)
 
     def _flush(self, rid: str, st: _RequestState, probe: ProbeBinding) -> None:
+        """Emit every position whose layers and role have all arrived and that was not emitted yet."""
         part = st.partial[probe.name]
         if set(part) != set(probe.layers):
             return
-        n = min(a.shape[0] for a in st.have[probe.name].values())
+        n = min(min(a.shape[0] for a in st.have[probe.name].values()), st.role_codes.shape[0])
         done = np.logical_and.reduce([st.have[probe.name][l][:n] for l in probe.layers])
-        lo = st.emitted.get(probe.name, 0)
-        hi = lo
-        while hi < n and done[hi]:
-            hi += 1
-        if hi == lo:
-            return
-        total = np.sum([part[l][lo:hi] for l in probe.layers], axis=0).astype(np.float64)
-        codes = st.role_codes[lo:hi] if st.role_codes.shape[0] >= hi else \
-            np.pad(st.role_codes[lo:], (0, hi - st.role_codes.shape[0]), constant_values=-1)
-        allowed = np.isin(codes, [r.code for r in probe.roles])
-        self.stats["dropped_role"] += int((~allowed).sum())
-        total[~allowed] = np.nan
-        st.emitted[probe.name] = hi
-        self.ready.setdefault(rid, {}).setdefault(probe.name, []).append((lo, total))
-        if self.sink is not None:
-            self.sink.append_scores(f"{rid}.{probe.name}", lo, hi, total.astype(np.float32))
+        emitted = _grow(st.emitted, probe.name, n, bool)
+        for lo, hi in _runs(done & ~emitted[:n]):
+            total = np.sum([part[l][lo:hi] for l in probe.layers], axis=0).astype(np.float64)
+            allowed = np.isin(st.role_codes[lo:hi], [r.code for r in probe.roles])
+            self.stats["dropped_role"] += int((~allowed).sum())
+            total[~allowed] = np.nan
+            emitted[lo:hi] = True
+            self.ready.setdefault(rid, {}).setdefault(probe.name, []).append((lo, total))
+            if self.sink is not None:
+                self.sink.append_scores(f"{rid}.{probe.name}", lo, hi, total.astype(np.float32))
 
-    def take(self, req_id: str, probe: str) -> Tuple[int, np.ndarray]:
-        """Pop contiguous completed scores ``(start, scores)`` for one request and probe."""
-        chunks = self.ready.get(req_id, {}).pop(probe, [])
-        if not chunks:
-            return 0, np.zeros(0)
-        return chunks[0][0], np.concatenate([c for _, c in chunks])
+    def take(self, req_id: str, probe: str) -> List[Tuple[int, np.ndarray]]:
+        """Pop completed ``(start, scores)`` runs for one request and probe."""
+        return self.ready.get(req_id, {}).pop(probe, [])
 
 
-def make_worker_class(base: type, probes: Sequence[ProbeBinding] = ()) -> type:
-    """Subclass MISO's vLLM GPU worker with a SafeServe score consumer.
+def drain_queue(queue: Any, consumer: RingScoreConsumer, timeout_ms: int = 0, max_items: int = 64) -> int:
+    """Move everything a native ``BatchQueue`` holds into ``consumer`` (non-blocking by default)."""
+    n = 0
+    while True:
+        items = queue.drain_batches(max_items, int(timeout_ms))
+        if not items:
+            return n
+        for item in items:
+            consumer.ingest_item(item)
+        n += len(items)
+        timeout_ms = 0
 
-    The base worker must expose MISO's ring-consumer factory (``_make_ring_consumer``) and inline
-    head registration (``register_inline_head``). Host-side calls arrive via ``collective_rpc``.
+
+class SafeServeSink:
+    """In-process sink for ``dmi_vllm_integration.sinks.register_sink_factory``.
+
+    ``ring_sink`` is the native queue the ring delivers to and ``dmx_batch_submit`` selects the
+    whole-hook batch handoff. ``finalize_request`` runs after a finished request's last rows
+    reached the queue.
     """
 
+    dmx_batch_submit = True
+
+    def __init__(self, queue: Any, consumer: RingScoreConsumer):
+        self.ring_sink = queue
+        self.consumer = consumer
+        self.finalized: List[str] = []
+
+    def finalize_request(self, req_id: str, valid: bool = True) -> None:
+        self.finalized.append(str(req_id))
+
+
+def head_entries(binding: ProbeBinding, weights: Sequence[Sequence[float]] = (), biases: Sequence[float] = (),
+                 retire: bool = False) -> List[Dict[str, Any]]:
+    """``dmx_inline_register`` entries: one single-layer head per layer in the probe's slot."""
+    out = []
+    for i, layer in enumerate(binding.layers):
+        e: Dict[str, Any] = {"hook": [HEAD_ACT, int(layer)], "slot": int(binding.slot)}
+        if retire:
+            e["retire"] = True
+        else:
+            e.update(weight=np.asarray(weights[i], dtype=np.float32).tobytes(), bias=float(biases[i]), mode="single")
+        out.append(e)
+    return out
+
+
+def make_worker_class(base: Optional[type] = None, probes: Sequence[ProbeBinding] = (),
+                      queue_bytes: int = 256 << 20) -> type:
+    """Subclass MISO's vLLM worker (default ``miso.vllm_worker.MonitoringWorker``) with a SafeServe
+    score sink. Host-side calls arrive via ``LLM.collective_rpc``."""
+    if base is None:
+        from miso.vllm_worker import MonitoringWorker as base  # type: ignore[no-redef]
+
     class SafeServeWorker(base):  # type: ignore[misc, valid-type]
-        def _make_ring_consumer(self, *args: Any, **kwargs: Any) -> Any:
-            queue = super()._make_ring_consumer(*args, **kwargs)
+        def init_device(self):
+            from dmi.transport import native  # type: ignore[import-not-found]
+            from dmi_vllm_integration.sinks import clear_sink_factory, register_sink_factory  # type: ignore
+
+            rank0 = int(getattr(self, "rank", 0)) == 0
             root = os.environ.get("SAFESERVE_SHM_ROOT", "/dev/shm/safeserve")
-            self.safeserve_consumer = RingScoreConsumer(probes, ShmSink(root))
-            self.safeserve_queue = queue
-            return queue
+            self.safeserve_shm = ShmSink(root) if rank0 else None
+            self.safeserve_consumer = RingScoreConsumer(probes, self.safeserve_shm)
+
+            def make_sink():
+                self.safeserve_queue = native.BatchQueue(max_bytes=int(queue_bytes))
+                return SafeServeSink(self.safeserve_queue, self.safeserve_consumer)
+
+            register_sink_factory(make_sink)
+            try:
+                return super().init_device()
+            finally:
+                clear_sink_factory()
 
         def safeserve_register_probe(self, name: str, layers: Sequence[int], weights: Sequence[Sequence[float]],
                                      biases: Sequence[float], roles: Sequence[str], slot: int = 0) -> Dict[str, Any]:
-            for layer, w, b in zip(layers, weights, biases):
-                self.register_inline_head(layer=int(layer), weight=list(w), bias=float(b), slot=slot)
-            binding = ProbeBinding(name, tuple(int(x) for x in layers), tuple(Role(r) for r in roles), slot)
-            c = self.safeserve_consumer
-            c.probes[name] = binding
-            for layer in binding.layers:
-                c.by_layer.setdefault(layer, []).append(binding)
-            return {"probe": name, "layers": list(binding.layers)}
+            binding = ProbeBinding(name, tuple(int(x) for x in layers), tuple(Role(r) for r in roles), int(slot))
+            reply = self.dmx_inline_register(head_entries(binding, weights, biases))
+            self.safeserve_consumer.add_probe(binding)
+            return {"probe": name, "layers": list(binding.layers), "slot": binding.slot, "engine": reply}
+
+        def safeserve_unregister_probe(self, name: str) -> Dict[str, Any]:
+            old = self.safeserve_consumer.remove_probe(name)
+            if old is not None:
+                self.dmx_inline_register(head_entries(old, retire=True))
+            return {"probe": name, "retired": old is not None}
 
         def safeserve_register_request(self, req_id: str, roles: Sequence[str]) -> None:
             self.safeserve_consumer.register(req_id, [Role(r) for r in roles])
 
+        def safeserve_extend_roles(self, req_id: str, roles: Sequence[str]) -> None:
+            self.safeserve_consumer.extend_roles(req_id, [Role(r) for r in roles])
+
         def safeserve_pump(self) -> int:
-            n = 0
-            for item in self.safeserve_queue.drain():
-                act, layer, tensor, req_ids, segments = item[2], item[3], item[7], item[8], item[9]
-                self.safeserve_consumer.ingest(act, layer, tensor, req_ids, segments)
-                n += 1
+            return drain_queue(self.safeserve_queue, self.safeserve_consumer)
+
+        def safeserve_flush(self, timeout_ms: int = 5000) -> int:
+            """Delivery barrier: every captured head row and page-mass row reaches the sink."""
+            status = self.dmx_drain_to_sink(int(timeout_ms))
+            n = self.safeserve_pump()
+            capture = getattr(getattr(self, "model_runner", None), "safeserve_capture", None)
+            if capture is not None:
+                capture.flush()
+            if status != 0:
+                raise RuntimeError(f"SafeServe delivery barrier failed (status={status})")
             return n
 
         def safeserve_release(self, req_id: str) -> None:
+            """Request finished: drop consumer state and retire this request's shared-memory files."""
+            self.safeserve_pump()
             self.safeserve_consumer.release(req_id)
+            if self.safeserve_shm is not None:
+                self.safeserve_shm.retire_prefix(req_id)
+            capture = getattr(getattr(self, "model_runner", None), "safeserve_capture", None)
+            if capture is not None:
+                capture.retire(req_id)
 
-    SafeServeWorker.__name__ = f"SafeServe{base.__name__}"
+    SafeServeWorker.__name__ = SafeServeWorker.__qualname__ = f"SafeServe{base.__name__}"
     return SafeServeWorker

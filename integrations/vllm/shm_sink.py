@@ -132,6 +132,24 @@ class ShmSink:
             except FileNotFoundError:
                 pass
 
+    def retire_prefix(self, key: str) -> int:
+        """Close and unlink every file of request ``key`` (its page mass and per-probe scores)."""
+        prefix = f"{safe_key(key)}."
+        names = {n for n in self._fds if n.startswith(prefix)}
+        try:
+            names |= {n for n in os.listdir(self.root) if n.startswith(prefix)}
+        except FileNotFoundError:
+            pass
+        for name in names:
+            fd = self._fds.pop(name, None)
+            if fd is not None:
+                os.close(fd)
+            try:
+                os.unlink(os.path.join(self.root, name))
+            except FileNotFoundError:
+                pass
+        return len(names)
+
     def close(self) -> None:
         for fd in self._fds.values():
             os.close(fd)
@@ -170,3 +188,10 @@ class ShmReader:
         name = f"{safe_key(key)}.sc"
         recs, self._offsets[name] = decode_scores(self._read(name), self._offsets.get(name, 0))
         return recs
+
+    def forget(self, key: str) -> None:
+        """Drop the read offsets of request ``key`` once its files are retired."""
+        prefix = f"{safe_key(key)}."
+        for name in [n for n in self._offsets if n.startswith(prefix)]:
+            del self._offsets[name]
+        self.delivered.pop(key, None)

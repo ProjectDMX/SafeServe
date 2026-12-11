@@ -14,6 +14,11 @@ Attention outputs and LSE are bitwise identical with ``OBSERVE`` on or off: the 
 reads the probabilities already in registers. Unvisited groups contribute zero mass, so capture
 cost scales with the top-``k`` budget rather than with context length.
 
+The kernel reads the same paged caches as the stock QSA kernels of BigRabbit and vLLM
+(``[num_blocks, block_size, H_kv, D]``, BF16 or INT8 with per-(token, head) ``k_scale`` /
+``v_scale`` of shape ``[num_blocks, block_size, H_kv]``) and picks its split-K count with the
+same rule as BigRabbit's dispatcher (``qsa_num_splits``).
+
 ``reference_page_mass`` and ``reference_group_reduce`` are NumPy references used by the CPU tests.
 """
 from __future__ import annotations
@@ -116,16 +121,18 @@ if HAVE_TRITON:
 
     @triton.jit(do_not_specialize=["num_splits"])
     def _qsa_splitk_kernel(
-        q_ptr, k_ptr, v_ptr, indices_ptr, block_table_ptr, token_to_req_ptr,
+        q_ptr, k_ptr, v_ptr, k_scale_ptr, v_scale_ptr, indices_ptr, block_table_ptr, token_to_req_ptr,
         part_out_ptr, part_lse_ptr, group_raw_ptr, tile_max_ptr,
         stride_q_row, stride_q_head,
         stride_k_block, stride_k_token, stride_k_head,
         stride_v_block, stride_v_token, stride_v_head,
+        stride_ks_block, stride_ks_token, stride_vs_block, stride_vs_token,
         stride_idx_row, stride_bt_req,
         num_rows, num_requests, num_cache_blocks, num_splits,
         TOPK: tl.constexpr, KV_BLOCK: tl.constexpr, TABLE_WIDTH: tl.constexpr,
         GROUP_SIZE: tl.constexpr, HEAD_DIM: tl.constexpr, NUM_Q_HEADS: tl.constexpr,
         NUM_TILES: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, OBSERVE: tl.constexpr,
+        INT8: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
         kv_head = tl.program_id(1)
@@ -162,6 +169,13 @@ if HAVE_TRITON:
                         + kv_head * stride_k_head + d_off[:, None], mask=valid[None, :], other=0.0)
             v = tl.load(v_ptr + pp[:, None] * stride_v_block + off[:, None] * stride_v_token
                         + kv_head * stride_v_head + d_off[None, :], mask=valid[:, None], other=0.0)
+            if INT8:  # per-(token, head) dequantization, as in the stock INT8 QSA kernel
+                ks = tl.load(k_scale_ptr + pp * stride_ks_block + off * stride_ks_token + kv_head,
+                             mask=valid, other=0.0).to(tl.float32)
+                vs = tl.load(v_scale_ptr + pp * stride_vs_block + off * stride_vs_token + kv_head,
+                             mask=valid, other=0.0).to(tl.float32)
+                k = (k.to(tl.float32) * ks[None, :]).to(q.dtype)
+                v = (v.to(tl.float32) * vs[:, None]).to(q.dtype)
             s = tl.dot(q, k) * scale_log2
             s = tl.where(valid[None, :], s, -1.0e20)
             m_new = tl.maximum(m_i, tl.max(s, axis=1))
@@ -255,13 +269,24 @@ class QSAPageMassWorkspace:
                    torch.zeros((max_rows, max_pages), **f32))
 
 
+def qsa_num_splits(rows: int, kv_heads: int, topk: int, block_n: int = 16) -> int:
+    """Split-K count of BigRabbit's QSA dispatcher: the power of two that puts about 192 programs
+    on the GPU, capped so no split is empty."""
+    target = 1 << (max(1, 192 // max(1, rows * kv_heads)).bit_length() - 1)
+    tiles = (topk + block_n - 1) // block_n
+    return max(1, min(1 << (tiles.bit_length() - 1), target))
+
+
 def qsa_attention_pagemass(q: "torch.Tensor", k_cache: "torch.Tensor", v_cache: "torch.Tensor",
                            indices: "torch.Tensor", block_table: "torch.Tensor", token_to_req: "torch.Tensor",
                            out: "torch.Tensor", ws: Optional[QSAPageMassWorkspace] = None, layer_slot: int = 0,
-                           num_splits: int = 1) -> "torch.Tensor":
+                           num_splits: Optional[int] = None, k_scale: Optional["torch.Tensor"] = None,
+                           v_scale: Optional["torch.Tensor"] = None) -> "torch.Tensor":
     """Sparse paged GQA decode over QSA ``indices``; with ``ws`` it also captures group sums.
 
-    ``q[rows, H, D]``, ``k_cache/v_cache[num_blocks, kv_block, H_kv, D]``, ``indices[rows, topk]``.
+    ``q[rows, H, D]``, ``k_cache/v_cache[num_blocks, kv_block, H_kv, D]`` (BF16, or INT8 with
+    ``k_scale/v_scale[num_blocks, kv_block, H_kv]``), ``indices[rows, topk]``. ``num_splits``
+    defaults to the engine's own split-K rule.
     """
     if not HAVE_TRITON:
         raise RuntimeError("Triton is required for QSA page-mass capture")
@@ -269,7 +294,17 @@ def qsa_attention_pagemass(q: "torch.Tensor", k_cache: "torch.Tensor", v_cache: 
     h_kv = k_cache.shape[2]
     topk = indices.shape[1]
     tiles = (topk + 15) // 16
+    if num_splits is None:
+        num_splits = qsa_num_splits(rows, h_kv, topk)
     num_splits = max(1, min(num_splits, tiles))
+    int8 = k_cache.dtype == torch.int8
+    if int8:
+        if k_scale is None or v_scale is None or k_scale.shape != k_cache.shape[:3] or v_scale.shape != k_cache.shape[:3]:
+            raise ValueError("an INT8 QSA cache needs k_scale / v_scale of shape [num_blocks, block_size, H_kv]")
+        if k_scale.stride(2) != 1 or v_scale.stride(2) != 1:
+            raise ValueError("QSA scales must be contiguous over heads")
+    else:
+        k_scale = v_scale = q  # unused pointers (INT8 is a compile-time branch)
     part_out = torch.empty((num_splits, rows, h, d), dtype=torch.float32, device=q.device)
     part_lse = torch.empty((num_splits, rows, h), dtype=torch.float32, device=q.device)
     observe = ws is not None
@@ -278,12 +313,16 @@ def qsa_attention_pagemass(q: "torch.Tensor", k_cache: "torch.Tensor", v_cache: 
     lse_out = ws.lse[layer_slot] if observe else torch.empty((rows, h), dtype=torch.float32, device=q.device)
     g = h // h_kv
     _qsa_splitk_kernel[(rows, h_kv, num_splits)](
-        q, k_cache, v_cache, indices, block_table, token_to_req, part_out, part_lse, raw, tmax,
+        q, k_cache, v_cache, k_scale, v_scale, indices, block_table, token_to_req, part_out, part_lse, raw, tmax,
         q.stride(0), q.stride(1), k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
-        v_cache.stride(0), v_cache.stride(1), v_cache.stride(2), indices.stride(0), block_table.stride(0),
+        v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
+        k_scale.stride(0) if int8 else 0, k_scale.stride(1) if int8 else 0,
+        v_scale.stride(0) if int8 else 0, v_scale.stride(1) if int8 else 0,
+        indices.stride(0), block_table.stride(0),
         rows, block_table.shape[0], k_cache.shape[0], num_splits,
         TOPK=topk, KV_BLOCK=k_cache.shape[1], TABLE_WIDTH=block_table.shape[1], GROUP_SIZE=g, HEAD_DIM=d,
         NUM_Q_HEADS=h, NUM_TILES=tiles, BLOCK_M=max(16, triton.next_power_of_2(g)), BLOCK_N=16, OBSERVE=observe,
+        INT8=int8,
     )
     _qsa_merge_kernel[(rows, h)](
         part_out, part_lse, out, lse_out, out.stride(0), out.stride(1), rows,

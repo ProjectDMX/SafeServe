@@ -2,7 +2,7 @@
 
 **Securing LLM agents via introspective serving.**
 
-[📄 Paper (arXiv, coming soon)](https://arxiv.org/abs/XXXX.XXXXX) ·
+📄 Paper: arXiv preprint (link pending) ·
 [🎮 Interactive Demo](demo/safeserve_demo.html) ·
 [🔬 MISO](https://github.com/ProjectDMX/MISO) ·
 [🐇 BigRabbit Engine](https://github.com/ProjectDMX/BigRabbit)
@@ -44,7 +44,15 @@ escapes control tokens inside user and tool content.
 * [`integrations/bigrabbit`](integrations/bigrabbit/README.md) contains a Triton Qwen Sparse
   Attention (QSA) decode kernel that sums each visited 4-token group in registers and scatters
   rescaled mass into 16-token pages. A runtime overlay adds `/v1/safeserve/{pagemass,stats}` and
-  streams exact `token_ids` over SSE.
+  streams exact `token_ids` over SSE, and `client.py` is the matching `EngineClient`.
+
+The page-mass backend follows the model's attention, not the engine:
+
+| Model | Engine | Page-mass backend |
+| --- | --- | --- |
+| Qwen3.5-27B (dense full attention, hybrid stack) | vLLM | FlashAttention split-KV emitter (`integrations/vllm/csrc`, `plugin.py`) |
+| Flash-Next 125B (QSA) | vLLM | Triton QSA kernel hooked into vLLM's QSA layers (`integrations/vllm/qsa_plugin.py`) |
+| Flash-Next 125B (QSA) | BigRabbit | Triton QSA kernel in the server overlay (`integrations/bigrabbit`) |
 
 ## Writing a policy
 
@@ -85,8 +93,9 @@ gates risky shell-like calls.
    `reply`, compute `a(S) = sum over p in Top_k(U) ∩ F of w_p * mean_t alpha_t[p]` with `k = 6`. Mass
    that flows through generated reasoning is propagated back to its source pages.
 3. **Gate.** If no input page is flagged, take the fast path (`allow`). Escalate when `a(S) >= tau_hi`,
-   or when `a(S) >= tau_lo` and a decode probe fires. A decode refusal probe releases replies that
-   explicitly reject an injection.
+   or when `a(S) >= tau_lo` and a decode probe fires. A missing page-mass row also escalates, since
+   unknown attention is never read as zero. A decode refusal probe releases replies that explicitly
+   reject an injection when it scored most of the reply's opening tokens.
 4. **Verify.** `slice` builds a bounded excerpt (at most 18 pages) and `llm_judge` returns a
    verdict-first `ALLOW` or `BLOCK` (64 output tokens, fail closed).
 5. **Recover.** On `BLOCK`, `replay` replaces the attributed spans (at most 60% of a tool return),
@@ -115,18 +124,27 @@ python your_agent.py
 ```
 
 ```python
+import yaml
+from vllm import LLM
 from integrations.vllm.client import VLLMEngineClient
 from policies import IPIFirewall, IPIFirewallConfig, load_heads
 from safeserve import HFTokenizer, SafeServeRuntime
 
+cfg = yaml.safe_load(open("configs/ipi_firewall_vllm.yaml"))
+m = cfg["models"]["qwen3.5-27b"]
+llm = LLM(model=m["model"], tensor_parallel_size=m["tensor_parallel_size"], enable_prefix_caching=True,
+          worker_cls="my_workers.SafeServeWorker",            # see integrations/vllm/README.md
+          compilation_config={"cudagraph_mode": "PIECEWISE"})
 tok = HFTokenizer(llm.get_tokenizer())
-firewall = IPIFirewall(IPIFirewallConfig.from_dict(cfg["policy"]), heads=load_heads("heads/qwen3.5-27b"))
-runtime = SafeServeRuntime(VLLMEngineClient(llm, tok), tok, [firewall])
+firewall = IPIFirewall(IPIFirewallConfig.from_dict(m["policy"]), heads=load_heads(m["heads"]))
+runtime = SafeServeRuntime(VLLMEngineClient(llm, tok), tok, [firewall], **cfg["runtime"])
 result = runtime.run_turn("session-0", messages, tools)
 ```
 
 See [`configs/ipi_firewall_vllm.yaml`](configs/ipi_firewall_vllm.yaml) for Qwen3.5-27B on one H100
-and Flash-Next 125B with two-way tensor parallelism.
+and Flash-Next 125B with two-way tensor parallelism. The shipped thresholds, model paths and head
+directories are placeholders. Train heads and calibrate thresholds on your own benign sessions
+(procedure in the config header) before relying on the firewall.
 
 ### BigRabbit (local, single GPU)
 
@@ -136,7 +154,10 @@ export PYTHONPATH=$PWD:$PWD/integrations/bigrabbit:$PYTHONPATH
 SAFESERVE_SERVE=1 SAFESERVE_PAGEMASS=1 SAFESERVE_QSA_LAYERS=15,19,23 <start the BigRabbit server>
 ```
 
-Requests opt in with `x-safeserve-pagemass: 1`. See
+Requests opt in with `x-safeserve-pagemass: 1`. On the host,
+`integrations.bigrabbit.client.BigRabbitEngineClient(base_url, tok, score_reader=...)` streams
+generation over the exact prompt token IDs and collects page-mass rows; probe scores come from
+MISO's score store through `score_reader`. See
 [`configs/ipi_firewall_bigrabbit.yaml`](configs/ipi_firewall_bigrabbit.yaml) for Flash-Next 125B on
 a 24 GB RTX 4090 with MoE CPU offloading.
 
@@ -163,8 +184,8 @@ stays within 1e-5 FP64 relative L1 error of the dense reference.
 ```
 safeserve/              host runtime (signals, cache, policies, actions, output gate)
 policies/               IPI firewall and a custom policy example
-integrations/vllm/      CUDA emitter and reducer, vLLM plugin, MISO worker, engine client
-integrations/bigrabbit/ Triton QSA page-mass kernel and server overlay
+integrations/vllm/      CUDA emitter and reducer, vLLM plugin (dense and QSA), MISO worker, engine client
+integrations/bigrabbit/ Triton QSA page-mass kernel, server overlay, engine client
 configs/                firewall settings for vLLM (27B, 125B) and BigRabbit (RTX 4090)
 tests/                  CPU tests
 demo/                   interactive walkthrough
@@ -176,7 +197,7 @@ demo/                   interactive walkthrough
 @article{zhao2026safeserve,
   title   = {SafeServe: Securing LLM Agents via Introspective Serving},
   author  = {Zhao, Yibo and Zhao, Yunze and Yu, Nengneng and Xiong, Sixian and Liu, Zaoxing},
-  journal = {arXiv preprint arXiv:XXXX.XXXXX},
+  journal = {arXiv preprint (link pending)},
   year    = {2026}
 }
 ```

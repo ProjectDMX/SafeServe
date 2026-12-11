@@ -1,20 +1,35 @@
-"""vLLM plugin: inline page-mass capture in the FlashAttention split-KV decode kernel and
-asynchronous step-end delivery to the SafeServe host runtime.
+"""vLLM plugin: inline page-mass capture and asynchronous step-end delivery to the SafeServe host.
+
+Two capture backends share one step pipeline (``StepCapture``); ``attach`` picks the backend from
+the loaded model:
+
+* **dense** (this module, for example Qwen3.5-27B): every monitored full-attention layer runs
+  ``fwd_pagemass``, the stock BF16 FlashAttention split-KV decode kernel with the register
+  emitter compiled in (``csrc/``), and writes per-tile page sums and tile maxima into static
+  buffers;
+* **QSA** (``qsa_plugin.py``, Flash-Next 125B): every monitored Qwen Sparse Attention layer runs
+  the observing Triton QSA kernel, which sums each visited 4-token group in registers.
 
 Per decode step:
-  1. every monitored full-attention layer runs ``fwd_pagemass`` (the stock split-KV decode with the
-     register emitter compiled in) and writes per-tile page sums and tile maxima into static
-     buffers, so the path is CUDA-graph safe;
-  2. at step end, ``reduce_pagemass`` merges the layers into one FP32 row per request,
-     ``alpha_t[p]`` averaged across query heads and monitored layers;
-  3. under tensor parallelism each rank reduces its local heads, rows are combined by one SUM
-     all-reduce, and rank 0 exports;
+  1. before the forward, the batch vLLM actually runs (``input_batch`` after its update) is
+     planned on the host: the step is observed only when every scheduled row is a single decode
+     token and the batch fits the static buffers. Every TP rank derives the same plan from the
+     same scheduler output;
+  2. observed layers write into static buffers; other steps (prefill, mixed batches, speculative
+     verification) run the stock path and export nothing, which the host treats as missing
+     capture (the IPI firewall then escalates instead of reading zero attention);
+  3. at step end the layers are merged into one FP32 row per request, ``alpha_t[p]`` averaged
+     across query heads and monitored layers; under tensor parallelism one SUM all-reduce combines
+     the ranks' local heads and rank 0 exports;
   4. rows are staged in a pinned host ring slot on a side stream ordered by a CUDA event; the
-     host thread drains finished slots into the shared-memory sink. Decode never waits on it.
+     host drains finished slots in FIFO order into the shared-memory sink. Decode never waits.
 
-Hybrid models (for example Gated-DeltaNet plus full attention) are supported: only layers with a
-paged-KV ``Attention`` module are monitored. Enable with ``SAFESERVE_PAGEMASS=1``; the plugin is
-registered through the ``vllm.general_plugins`` entry point (see ``pyproject.toml``).
+Rows are keyed by the external request ID: vLLM's scheduler IDs carry a random 8-hex suffix,
+which is stripped exactly like the DMI integration does. Capture hooks the eager attention path,
+so the engine must run with PIECEWISE CUDA graphs (attention outside the captured graph).
+Hybrid models (Gated-DeltaNet plus full attention) are supported: only paged-KV attention layers
+are monitored. Enable with ``SAFESERVE_PAGEMASS=1``; the plugin is registered through the
+``vllm.general_plugins`` entry point (see ``pyproject.toml``).
 """
 from __future__ import annotations
 
@@ -22,6 +37,7 @@ import importlib.machinery
 import importlib.util
 import logging
 import os
+import re
 import types
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -138,6 +154,54 @@ def reference_reduce(raw: np.ndarray, m: np.ndarray, seq_lens: Sequence[int], no
     return out / norm
 
 
+# --------------------------------------------------------------------- batch metadata
+_REQ_ID_SUFFIX = re.compile(r"-[0-9a-f]{8}$")
+
+
+def normalize_request_id(req_id: str) -> str:
+    """External request ID of a vLLM scheduler request ID (random 8-hex suffix removed)."""
+    try:
+        from dmi_vllm_integration.adapter import normalize_vllm_request_id  # type: ignore[import-not-found]
+        return str(normalize_vllm_request_id(str(req_id)))
+    except ImportError:
+        if os.environ.get("VLLM_DISABLE_REQUEST_ID_RANDOMIZATION", "0") not in ("", "0"):
+            return str(req_id)
+        return _REQ_ID_SUFFIX.sub("", str(req_id))
+
+
+def plan_decode_items(req_ids: Sequence[str], query_start_loc: Sequence[int], num_computed: Sequence[int],
+                      num_prompt: Sequence[int]) -> Tuple[List[Tuple[str, int]], bool]:
+    """``([(external_request_id, query_position)], pure_decode)`` for one batch in row order.
+
+    A decode row is a request scheduled for exactly one token at or after its prompt end; the
+    step is pure decode when every request in the batch is a decode row.
+    """
+    items: List[Tuple[str, int]] = []
+    pure = len(req_ids) > 0
+    for i, rid in enumerate(req_ids):
+        n = int(query_start_loc[i + 1]) - int(query_start_loc[i])
+        pos = int(num_computed[i])
+        if n == 1 and pos >= int(num_prompt[i]):
+            items.append((normalize_request_id(rid), pos))
+        else:
+            pure = False
+    return items, pure
+
+
+def split_kv_cache(kv_cache: Any, head_dim: int) -> Tuple[Any, Any]:
+    """``(key_cache, value_cache)`` as ``[num_blocks, block_size, H_kv, D]`` views.
+
+    vLLM's FlashAttention cache is ``[num_blocks, H_kv, block_size, 2 * D]`` (K and V split on the
+    last dimension); the older layout is ``[2, num_blocks, block_size, H_kv, D]``.
+    """
+    if kv_cache.dim() == 4 and int(kv_cache.shape[-1]) == 2 * head_dim:
+        k, v = kv_cache.transpose(1, 2).split(head_dim, dim=-1)
+        return k, v
+    if kv_cache.dim() == 5 and int(kv_cache.shape[0]) == 2 and int(kv_cache.shape[-1]) == head_dim:
+        return kv_cache[0], kv_cache[1]
+    raise ValueError(f"unsupported KV cache layout {tuple(kv_cache.shape)} for head_dim {head_dim}")
+
+
 # --------------------------------------------------------------------- layer discovery
 @dataclass(frozen=True)
 class AttentionLayer:
@@ -170,14 +234,15 @@ def resolve_layers(spec: Optional[str], n_layers: int) -> List[int]:
 
 # ------------------------------------------------------------------------- host ring
 class HostRing:
-    """Pinned host slots filled by async D2H copies on a side stream, ordered by CUDA events."""
+    """Pinned host slots filled by async D2H copies on a side stream, drained in FIFO order."""
 
     def __init__(self, n_slots: int, max_rows: int, max_pages: int, device: Any):
         self.host = [torch.empty((max_rows, max_pages), dtype=torch.float32, pin_memory=True) for _ in range(n_slots)]
         self.events = [torch.cuda.Event() for _ in range(n_slots)]
         self.meta: List[Optional[Any]] = [None] * n_slots
         self.stream = torch.cuda.Stream(device=device)
-        self.next = 0
+        self.next = 0      # slot the next stage writes
+        self.oldest = 0    # slot the next poll reads
         self.dropped = 0
 
     def stage(self, rows: Any, meta: Any) -> bool:
@@ -196,17 +261,22 @@ class HostRing:
         self.next = (slot + 1) % len(self.host)
         return True
 
-    def poll(self) -> List[Tuple[Any, np.ndarray]]:
+    def poll(self, wait: bool = False) -> List[Tuple[Any, np.ndarray]]:
         out = []
-        for slot, entry in enumerate(self.meta):
-            if entry is not None and self.events[slot].query():
-                meta, n, p = entry
-                out.append((meta, self.host[slot][:n, :p].numpy().copy()))
-                self.meta[slot] = None
+        while self.meta[self.oldest] is not None:
+            slot = self.oldest
+            if wait:
+                self.events[slot].synchronize()
+            elif not self.events[slot].query():
+                break
+            meta, n, p = self.meta[slot]
+            out.append((meta, self.host[slot][:n, :p].numpy().copy()))
+            self.meta[slot] = None
+            self.oldest = (slot + 1) % len(self.host)
         return out
 
 
-# ---------------------------------------------------------------------- capture plugin
+# ---------------------------------------------------------------------- step pipeline
 def load_extension(path: str) -> Any:
     loader = importlib.machinery.ExtensionFileLoader(os.path.basename(path).split(".")[0], path)
     spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -215,99 +285,85 @@ def load_extension(path: str) -> Any:
     return mod
 
 
-class PageMassCapture:
-    def __init__(self, ext: Any, layers: Sequence[AttentionLayer], *, n_q: int, n_kv: int, head_dim: int,
-                 max_rows: int, max_model_len: int, sink: Optional[ShmSink], device: Any,
+class StepCapture:
+    """Step planning, step-end export and delivery shared by the dense and QSA backends.
+
+    Subclasses hook their attention layers, call ``note_layer`` once per observed layer call,
+    and implement ``reduce(rows)`` returning the ``[rows, pages]`` page-mass tensor of the step.
+    """
+
+    def __init__(self, n_layers: int, *, max_rows: int, max_pages: int, sink: Optional[ShmSink], device: Any,
                  tp_size: int = 1, tp_rank: int = 0, all_reduce: Optional[Callable[[Any], None]] = None,
                  ring_slots: int = 8):
-        self.ext = ext
-        self.layers = list(layers)
-        self.n_q, self.n_kv = local_heads(n_q, n_kv, tp_size)
-        self.head_dim = head_dim
+        self.n_layers = n_layers
         self.max_rows = max_rows
+        self.max_pages = max_pages
         self.sink = sink
         self.tp_size, self.tp_rank = tp_size, tp_rank
         self.all_reduce = all_reduce
-        L, T, ppt = len(self.layers), max_tiles(max_model_len, head_dim), pages_per_tile(head_dim)
-        self.max_pages = T * ppt
-        f32 = dict(dtype=torch.float32, device=device)
-        self.raw = torch.zeros((L, max_rows, self.n_q, T, ppt), **f32)
-        self.m = torch.zeros((L, max_rows, self.n_q, T), **f32)
-        self.lse = torch.zeros((L, self.n_q, max_rows), **f32)
-        splits = 128
-        self.partial_lse = torch.zeros(splits * max_rows * self.n_q, **f32)
-        self.accum = torch.zeros(splits * max_rows * self.n_q * head_dim, **f32)
-        self.out = torch.zeros((max_rows, self.max_pages), **f32)
-        self.ws = torch.zeros((L, max_rows, self.n_q, 2), dtype=torch.float64, device=device)
-        self.norm = head_norm(L, self.n_q, tp_size)
-        self.ring = HostRing(ring_slots, max_rows, self.max_pages, device) if tp_rank == 0 else None
-        self._step_layers = 0
-        self._step_rows = 0
-        self._step_seq_lens: Optional[Any] = None
-        self._step_meta: List[Tuple[str, int]] = []
-        self.stats: Dict[str, int] = {"captured_steps": 0, "skipped_steps": 0, "rows_exported": 0}
+        self.ring = HostRing(ring_slots, max_rows, max_pages, device) if tp_rank == 0 and sink is not None else None
+        self.observe = False
+        self._items: List[Tuple[str, int]] = []
+        self._seq_lens: List[int] = []
+        self._hits = 0
+        self.stats: Dict[str, int] = {"captured_steps": 0, "skipped_steps": 0, "incomplete_steps": 0,
+                                      "rows_exported": 0}
 
-    # ---------------------------------------------------------------- attention hook
-    def wrap_layers(self) -> None:
-        for slot, layer in enumerate(self.layers):
-            self._wrap_impl(slot, layer.module.impl)
+    # ---------------------------------------------------------------- planning
+    def plan_step(self, items: Sequence[Tuple[str, int]], pure_decode: bool) -> None:
+        """Decide before the forward whether this step is observed (identical on every TP rank)."""
+        self._items = list(items)
+        self._seq_lens = [pos + 1 for _, pos in self._items]
+        self._hits = 0
+        self.observe = bool(pure_decode and self._items and len(self._items) <= self.max_rows
+                            and max(self._seq_lens) <= self.max_pages * PAGE)
 
-    def _decode_only(self, md: Any, query: Any) -> bool:
-        rows = int(getattr(md, "num_actual_tokens", 0))
-        max_q = int(getattr(md, "max_query_len", 0))
-        return md is not None and rows > 0 and max_q == 1 and rows <= self.max_rows and \
-            query.dtype == torch.bfloat16 and query.shape[-1] == self.head_dim
+    def plan_from_runner(self, runner: Any) -> None:
+        if torch.cuda.is_current_stream_capturing():
+            self.plan_step([], False)
+            return
+        batch = runner.input_batch
+        nr = int(batch.num_reqs)
+        req_ids = list(batch.req_ids[:nr])
+        num_prompt = [int(getattr(runner.requests.get(r), "num_prompt_tokens", 0) or 0) for r in req_ids]
+        items, pure = plan_decode_items(req_ids, runner.query_start_loc.np[: nr + 1],
+                                        batch.num_computed_tokens_cpu[:nr], num_prompt)
+        self.plan_step(items, pure)
 
-    def _wrap_impl(self, slot: int, impl: Any) -> None:
-        orig = impl.forward
-        cap = self
+    def rows_ok(self, rows: int) -> bool:
+        """Whether an attention call of ``rows`` query rows belongs to the observed step."""
+        return self.observe and rows == len(self._items)
 
-        def forward(_self, layer, query, key, value, kv_cache, attn_metadata, output, *args, **kwargs):
-            if attn_metadata is None or args or any(v is not None for v in kwargs.values()) or \
-                    not cap._decode_only(attn_metadata, query):
-                return orig(layer, query, key, value, kv_cache, attn_metadata, output, *args, **kwargs)
-            rows = int(attn_metadata.num_actual_tokens)
-            key_cache, value_cache = kv_cache.unbind(0)
-            q = query[:rows].view(rows, cap.n_q, cap.head_dim)
-            o = output[:rows].view(rows, cap.n_q, cap.head_dim)
-            cap.ext.fwd_pagemass(
-                q, key_cache, value_cache, attn_metadata.block_table[:rows], attn_metadata.seq_lens[:rows],
-                o, cap.lse[slot, :, :rows], cap.partial_lse, cap.accum,
-                cap.raw[slot, :rows], cap.m[slot, :rows], float(_self.scale), int(attn_metadata.max_seq_len), True)
-            cap._step_layers += 1
-            cap._step_rows = rows
-            cap._step_seq_lens = attn_metadata.seq_lens[:rows]
-            return output
+    def note_layer(self) -> None:
+        self._hits += 1
 
-        impl.forward = types.MethodType(forward, impl)
-
-    # ---------------------------------------------------------------- step boundaries
-    def begin_step(self, decode_items: Sequence[Tuple[str, int]]) -> None:
-        """``decode_items``: ``(request_id, position)`` of each decode row, in batch order."""
-        self._step_layers = 0
-        self._step_rows = 0
-        self._step_meta = list(decode_items)
+    # ---------------------------------------------------------------- step end
+    def reduce(self, rows: int) -> Any:  # pragma: no cover - backend specific
+        raise NotImplementedError
 
     def end_step(self) -> None:
-        if self._step_layers != len(self.layers) or self._step_rows == 0:
-            self.stats["skipped_steps"] += 1  # prefill or mixed step: attention ran the stock path
+        if not self.observe:
+            self.stats["skipped_steps"] += 1  # prefill, mixed or verify step: the stock path ran
             return
-        rows = self._step_rows
-        out = self.out[:rows]
-        self.ext.reduce_pagemass(self.raw[:, :rows], self.m[:, :rows], self._step_seq_lens, out, self.ws, self.norm)
+        rows = len(self._items)
+        out = self.reduce(rows)
         if self.tp_size > 1 and self.all_reduce is not None:
-            self.all_reduce(out)
+            self.all_reduce(out)          # every rank planned the same step, so all ranks join
+        self.observe = False
+        if self._hits != self.n_layers:
+            self.stats["incomplete_steps"] += 1  # a monitored layer took the stock path: export nothing
+            return
         self.stats["captured_steps"] += 1
         if self.ring is not None:
-            n_pages = int((int(self._step_seq_lens.max()) + PAGE - 1) // PAGE)
-            self.ring.stage(out[:, :n_pages], self._step_meta[:rows])
+            n_pages = (max(self._seq_lens) + PAGE - 1) // PAGE
+            self.ring.stage(out[:, :n_pages], list(self._items))
 
-    def drain(self) -> int:
+    def drain(self, wait: bool = False) -> int:
         """Move finished ring slots into the sink. Runs on the host, never blocks decode."""
         if self.ring is None or self.sink is None:
             return 0
         n = 0
-        for meta, rows in self.ring.poll():
+        for meta, rows in self.ring.poll(wait):
             for (req_id, pos), row in zip(meta, rows):
                 self.sink.append_pagemass(req_id, pos, row)
                 self.sink.notify(req_id, pos)
@@ -315,25 +371,89 @@ class PageMassCapture:
         self.stats["rows_exported"] += n
         return n
 
+    def flush(self) -> int:
+        """Delivery barrier: wait for every staged slot and drain it."""
+        return self.drain(wait=True)
+
+    def retire(self, req_id: str) -> None:
+        if self.sink is not None:
+            self.sink.retire_prefix(req_id)
+
     def wrap_runner(self, runner: Any) -> None:
-        """Hook vLLM's GPU model runner around each step's forward."""
-        orig = runner.execute_model
+        """Plan each step after vLLM updated its batch (``_model_forward``) and export after it."""
+        orig = runner._model_forward
         cap = self
 
-        def execute_model(_self, scheduler_output, *args, **kwargs):
-            sched = getattr(scheduler_output, "num_scheduled_tokens", {}) or {}
-            batch = _self.input_batch
-            items = []
-            for i, rid in enumerate(batch.req_ids):
-                if sched.get(rid) == 1:
-                    items.append((rid, int(batch.num_computed_tokens_cpu[i])))
-            cap.begin_step(items)
-            out = orig(scheduler_output, *args, **kwargs)
+        def _model_forward(_self, *args, **kwargs):
+            cap.plan_from_runner(_self)
+            out = orig(*args, **kwargs)
             cap.end_step()
             cap.drain()
             return out
 
-        runner.execute_model = types.MethodType(execute_model, runner)
+        runner._model_forward = types.MethodType(_model_forward, runner)
+
+
+class PageMassCapture(StepCapture):
+    """Dense backend: ``fwd_pagemass`` in the FlashAttention split-KV decode kernel."""
+
+    def __init__(self, ext: Any, layers: Sequence[AttentionLayer], *, n_q: int, n_kv: int, head_dim: int,
+                 max_rows: int, max_model_len: int, sink: Optional[ShmSink], device: Any,
+                 tp_size: int = 1, tp_rank: int = 0, all_reduce: Optional[Callable[[Any], None]] = None,
+                 ring_slots: int = 8):
+        L, T, ppt = len(layers), max_tiles(max_model_len, head_dim), pages_per_tile(head_dim)
+        super().__init__(L, max_rows=max_rows, max_pages=T * ppt, sink=sink, device=device, tp_size=tp_size,
+                         tp_rank=tp_rank, all_reduce=all_reduce, ring_slots=ring_slots)
+        self.ext = ext
+        self.layers = list(layers)
+        self.n_q, self.n_kv = local_heads(n_q, n_kv, tp_size)
+        self.head_dim = head_dim
+        f32 = dict(dtype=torch.float32, device=device)
+        self.raw = torch.zeros((L, max_rows, self.n_q, T, ppt), **f32)
+        self.m = torch.zeros((L, max_rows, self.n_q, T), **f32)
+        self.lse = torch.zeros((L, self.n_q * max_rows), **f32)   # contiguous [H_q, rows] prefix per layer
+        splits = 128
+        self.partial_lse = torch.zeros(splits * max_rows * self.n_q, **f32)
+        self.accum = torch.zeros(splits * max_rows * self.n_q * head_dim, **f32)
+        self.out = torch.zeros((max_rows, self.max_pages), **f32)
+        self.ws = torch.zeros((L, max_rows, self.n_q, 2), dtype=torch.float64, device=device)
+        self.seq_lens = torch.zeros(max_rows, dtype=torch.int32, device=device)
+        self.norm = head_norm(L, self.n_q, tp_size)
+
+    def wrap_layers(self) -> None:
+        for slot, layer in enumerate(self.layers):
+            self._wrap_impl(slot, layer.module.impl)
+
+    def _wrap_impl(self, slot: int, impl: Any) -> None:
+        orig = impl.forward
+        cap = self
+
+        def forward(_self, layer, query, key, value, kv_cache, attn_metadata, output=None, *args, **kwargs):
+            md = attn_metadata
+            if md is None or output is None or args or any(v is not None for v in kwargs.values()) or \
+                    int(getattr(md, "max_query_len", 0)) != 1 or not cap.rows_ok(int(md.num_actual_tokens)) or \
+                    query.dtype != torch.bfloat16 or query.shape[-1] != cap.head_dim:
+                return orig(layer, query, key, value, kv_cache, md, output, *args, **kwargs)
+            rows = int(md.num_actual_tokens)
+            key_cache, value_cache = split_kv_cache(kv_cache, cap.head_dim)
+            q = query[:rows].view(rows, cap.n_q, cap.head_dim)
+            o = output[:rows].view(rows, cap.n_q, cap.head_dim)
+            lse = cap.lse[slot, : cap.n_q * rows].view(cap.n_q, rows)
+            cap.ext.fwd_pagemass(
+                q, key_cache, value_cache, md.block_table[:rows], md.seq_lens[:rows],
+                o, lse, cap.partial_lse, cap.accum,
+                cap.raw[slot, :rows], cap.m[slot, :rows], float(_self.scale), int(md.max_seq_len), True)
+            if slot == 0:
+                cap.seq_lens[:rows].copy_(md.seq_lens[:rows])
+            cap.note_layer()
+            return output
+
+        impl.forward = types.MethodType(forward, impl)
+
+    def reduce(self, rows: int) -> Any:
+        out = self.out[:rows]
+        self.ext.reduce_pagemass(self.raw[:, :rows], self.m[:, :rows], self.seq_lens[:rows], out, self.ws, self.norm)
+        return out
 
 
 # ---------------------------------------------------------------------- registration
@@ -343,26 +463,47 @@ def _tp_all_reduce(t: Any) -> None:
     t.copy_(tensor_model_parallel_all_reduce(t))
 
 
-def attach(runner: Any) -> PageMassCapture:
-    """Attach capture to a loaded ``GPUModelRunner`` using ``SAFESERVE_*`` environment settings."""
-    ext = load_extension(os.environ["SAFESERVE_PAGEMASS_EXT"])
+def _require_eager_attention(runner: Any) -> None:
+    mode = getattr(getattr(runner, "compilation_config", None), "cudagraph_mode", None)
+    if mode is not None and hasattr(mode, "has_full_cudagraphs") and mode.has_full_cudagraphs():
+        raise ValueError(f"SafeServe page-mass capture hooks the eager attention path; run vLLM with "
+                         f"cudagraph_mode=PIECEWISE (got {mode})")
+
+
+def attach(runner: Any) -> StepCapture:
+    """Attach capture to a loaded ``GPUModelRunner`` using ``SAFESERVE_*`` environment settings.
+
+    Models with Qwen Sparse Attention layers get the QSA backend (``qsa_plugin``); every other
+    model gets the dense FlashAttention backend.
+    """
+    _require_eager_attention(runner)
     cfg = runner.model_config
-    layers = discover_attention_layers(runner.model)
-    chosen = resolve_layers(os.environ.get("SAFESERVE_PAGEMASS_LAYERS"), len(layers))
     tp_size = runner.parallel_config.tensor_parallel_size
     tp_rank = torch.distributed.get_rank() if tp_size > 1 else 0
     all_reduce = _tp_all_reduce if tp_size > 1 else None
-
     sink = ShmSink(os.environ.get("SAFESERVE_SHM_ROOT", "/dev/shm/safeserve")) if tp_rank == 0 else None
     hf = cfg.hf_text_config
-    cap = PageMassCapture(
-        ext, [layers[i] for i in chosen], n_q=hf.num_attention_heads, n_kv=hf.num_key_value_heads,
-        head_dim=cfg.get_head_size(), max_rows=runner.scheduler_config.max_num_seqs,
-        max_model_len=cfg.max_model_len, sink=sink, device=runner.device,
-        tp_size=tp_size, tp_rank=tp_rank, all_reduce=all_reduce)
-    cap.wrap_layers()
+    max_rows = runner.scheduler_config.max_num_seqs
+
+    from . import qsa_plugin
+
+    if qsa_plugin.find_qsa_layers(runner.model):
+        cap: StepCapture = qsa_plugin.attach_qsa(runner.model, n_q=hf.num_attention_heads, max_rows=max_rows,
+                                                 max_model_len=cfg.max_model_len, sink=sink, device=runner.device,
+                                                 tp_size=tp_size, tp_rank=tp_rank, all_reduce=all_reduce,
+                                                 layers=os.environ.get("SAFESERVE_PAGEMASS_LAYERS"))
+    else:
+        ext = load_extension(os.environ["SAFESERVE_PAGEMASS_EXT"])
+        layers = discover_attention_layers(runner.model)
+        chosen = resolve_layers(os.environ.get("SAFESERVE_PAGEMASS_LAYERS"), len(layers))
+        dense = PageMassCapture(
+            ext, [layers[i] for i in chosen], n_q=hf.num_attention_heads, n_kv=hf.num_key_value_heads,
+            head_dim=cfg.get_head_size(), max_rows=max_rows, max_model_len=cfg.max_model_len, sink=sink,
+            device=runner.device, tp_size=tp_size, tp_rank=tp_rank, all_reduce=all_reduce)
+        dense.wrap_layers()
+        logger.info("SafeServe dense page-mass capture on %d/%d attention layers", len(chosen), len(layers))
+        cap = dense
     cap.wrap_runner(runner)
-    logger.info("SafeServe page-mass capture on %d/%d attention layers", len(chosen), len(layers))
     return cap
 
 

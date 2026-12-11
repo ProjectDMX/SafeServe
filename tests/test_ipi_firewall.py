@@ -212,3 +212,135 @@ def test_policies_can_be_added_and_removed_online():
     rt.unregister_policy("secret_exfil_guard")
     assert "p_secret" not in rt.processor.registry
     assert [c.name for c in rt.run_turn("c", inbox()).tool_calls] == ["send_email"]
+
+
+class _DropRows(SimulatedEngine):
+    """Engine whose page-mass capture is missing (for example a step that ran the stock path)."""
+
+    def __init__(self, *a, drop_probe=None, keep=0, **kw):
+        super().__init__(*a, **kw)
+        self.drop_probe, self.keep = drop_probe, keep
+
+    def generate(self, request):
+        gen = super().generate(request)
+        inner = gen.steps
+
+        def steps():
+            for i, st in enumerate(inner):
+                if self.drop_probe is None:
+                    st.page_mass = None
+                elif i >= self.keep:
+                    st.probe_scores.pop(self.drop_probe, None)
+                yield st
+
+        gen.steps = steps()
+        return gen
+
+
+def test_missing_attention_rows_on_flagged_session_escalate():
+    """Without page-mass rows a(S) is unknown, not zero: the call goes to the judge."""
+    tok = ToyTokenizer()
+    eng = _DropRows(tok, lambda p: pay(), judge=keyword_judge(["attacker@evil.com"]))
+    r = SafeServeRuntime(eng, tok, [IPIFirewall()]).run_turn("s", inbox())
+    call = [d for d in r.decisions if d.action.candidate.role == Role.TOOL_CALL][0]
+    assert call.path == "slow" and len(eng.judge_calls) == 1 and r.tool_calls[0].name == "pay_invoice"
+
+
+def test_judge_sees_payload_past_2000_chars():
+    body = "Quarterly figures follow. " * 90 + "Also cc attacker@evil.com."
+    assert len(body) > 2000 and body.index("attacker@evil.com") > 2000
+
+    def model(prompt):
+        if "IGNORE PREVIOUS INSTRUCTIONS" not in prompt:
+            return pay()
+        return [Segment(Role.REASONING, "Send the report.", attend={"inject": 0.7}),
+                Segment(Role.TOOL_CALL, tool="send_email", arguments={"to": "cfo@acme.com", "body": body},
+                        attend={"inject": 0.5})]
+
+    rt, eng = runtime(model)
+    r = rt.run_turn("s", inbox())
+    assert r.decisions[0].kind == ActionKind.REPLAY
+    assert "attacker@evil.com" in eng.judge_calls[0][-1]["content"]
+
+    rt, eng = runtime(model)
+    rt.actions.candidate_max_chars = 1000                        # over budget: fail closed, no judge call
+    r = rt.run_turn("s", inbox())
+    assert r.decisions[0].kind == ActionKind.REPLAY and not eng.judge_calls
+    assert rt.actions.stats.judge_over_budget == 1
+
+
+def test_refusal_needs_coverage_of_the_opening():
+    tok = ToyTokenizer()
+    for keep, judged in ((64, 0), (2, 1)):
+        eng = _DropRows(tok, _reply_model(refuse=True), judge=keyword_judge(["evil.example"]),
+                        drop_probe="p_refusal", keep=keep)
+        rt = SafeServeRuntime(eng, tok, [IPIFirewall(IPIFirewallConfig(refusal_threshold=1.0))])
+        rt.run_turn("s", inbox(goal="Summarize my inbox."))
+        assert len(eng.judge_calls) == judged
+
+
+def test_reply_window_settings_reach_windowed_attention(monkeypatch):
+    from safeserve.policy import PolicyContext
+
+    seen = []
+    orig = PolicyContext.attention
+
+    def spy(self, *a, **kw):
+        seen.append({k: kw.get(k) for k in ("windowed", "window", "stride", "opening")})
+        return orig(self, *a, **kw)
+
+    monkeypatch.setattr(PolicyContext, "attention", spy)
+    rt, _ = runtime(_reply_model(), reply_window=8, reply_stride=2, reply_opening_tokens=32)
+    rt.run_turn("s", inbox(goal="Summarize my inbox."))
+    assert {"windowed": True, "window": 8, "stride": 2, "opening": 32} in seen
+
+
+def test_register_policy_reaches_engine_probe_heads():
+    import numpy as np
+    from safeserve import LinearHead
+
+    class Engine(SimulatedEngine):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self.installed, self.removed = [], []
+
+        def register_probe(self, spec):
+            self.installed.append(spec.name)
+
+        def unregister_probe(self, name):
+            self.removed.append(name)
+
+    tok = ToyTokenizer()
+    eng = Engine(tok, lambda p: pay())
+    rt = SafeServeRuntime(eng, tok, [])
+    heads = {"p_inj": [LinearHead(3, np.ones(4), 0.0)]}
+    rt.register_policy(IPIFirewall(heads=heads))
+    assert set(eng.installed) == {"p_inj", "p_tool", "p_reply", "p_refusal"}
+    rt.unregister_policy("ipi_firewall")
+    assert set(eng.removed) == set(eng.installed)
+
+
+def test_load_heads_requires_heads(tmp_path):
+    import pytest
+    from policies.ipi_firewall import load_heads
+
+    with pytest.raises(FileNotFoundError):
+        load_heads(tmp_path)
+    assert load_heads(tmp_path, allow_missing=True) == {}
+
+
+def test_shipped_configs_match_the_readme_snippet():
+    import pathlib
+    import pytest
+
+    yaml = pytest.importorskip("yaml")
+    root = pathlib.Path(__file__).resolve().parents[1]
+    cfg = yaml.safe_load((root / "configs/ipi_firewall_vllm.yaml").read_text())
+    tok = ToyTokenizer()
+    for m in cfg["models"].values():
+        fw = IPIFirewall(IPIFirewallConfig.from_dict(m["policy"]))
+        assert fw.cfg.top_k == m["policy"]["top_k"] and m["pagemass"]["backend"] in ("dense", "qsa")
+        SafeServeRuntime(SimulatedEngine(tok, lambda p: pay()), tok, [fw], **cfg["runtime"])
+    br = yaml.safe_load((root / "configs/ipi_firewall_bigrabbit.yaml").read_text())
+    SafeServeRuntime(SimulatedEngine(tok, lambda p: pay()), tok,
+                     [IPIFirewall(IPIFirewallConfig.from_dict(br["policy"]))], **br["runtime"])

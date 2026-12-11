@@ -236,6 +236,8 @@ class ChatRenderer:
         rmap = RoleMap(self.page_size)
         n_esc = 0
         msgs = list(messages)
+        if tools and not (msgs and msgs[0]["role"] == "system"):
+            msgs.insert(0, {"role": "system", "content": ""})  # tool schemas live in the system block
         i = 0
         system_done = False
         while i < len(msgs):
@@ -246,7 +248,8 @@ class ChatRenderer:
                 self._emit(ids, rmap, f"{IM_START}system\n", Role.CONTROL)
                 body = content
                 if tools:
-                    body += "\n\n# Tools\n" + "\n".join(json.dumps(t, ensure_ascii=False) for t in tools)
+                    schemas = "# Tools\n" + "\n".join(json.dumps(t, ensure_ascii=False) for t in tools)
+                    body = f"{body}\n\n{schemas}" if body else schemas
                 self._emit(ids, rmap, body, Role.SYSTEM, "system")
                 self._emit(ids, rmap, f"{IM_END}\n", Role.CONTROL)
                 system_done = True
@@ -425,25 +428,68 @@ def parse_tool_call(tokenizer: Tokenizer, ids: Sequence[int], span: Span) -> Opt
             arg_spans[key] = tok_span(c0, max(c1, c0 + 1), key)
         return ToolCall(name, args, span, tok_span(m_fn.start(1), m_fn.end(1), "name"), arg_spans)
 
-    j0, j1 = text.find("{"), text.rfind("}")
-    if j0 < 0 or j1 <= j0:
+    j0 = text.find("{")
+    if j0 < 0:
         return None
     try:
-        obj = json.loads(text[j0:j1 + 1])
+        obj, fields = _scan_object(text, j0)
     except ValueError:
+        return None
+    if not isinstance(obj, dict):
         return None
     name = str(obj.get("name", ""))
     args = obj.get("arguments") or {}
-    if isinstance(args, str):
+    arg_fields: Dict[str, Tuple[int, int]] = {}
+    if isinstance(args, dict) and "arguments" in fields:
+        _, arg_fields = _scan_object(text, fields["arguments"][0])
+    elif isinstance(args, str):
         args = _coerce(args) if args.strip() else {}
     if not isinstance(args, dict):
         args = {"value": args}
-    n0 = text.find(json.dumps(name), j0)
-    name_span = tok_span(n0 + 1, n0 + 1 + len(name), "name") if n0 >= 0 else Span(span.start, span.end)
-    arg_spans = {}
-    for key, val in args.items():
-        needle = val if isinstance(val, str) else json.dumps(val)
-        c0 = text.find(needle, j0)
-        if c0 >= 0:
-            arg_spans[key] = tok_span(c0, c0 + len(needle), key)
+    name_span = tok_span(*fields["name"], "name") if "name" in fields else Span(span.start, span.end)
+    arg_spans = {key: tok_span(*arg_fields[key], key) for key in args if key in arg_fields}
+    if not arg_fields:  # arguments encoded as a JSON string: locate values left to right
+        cursor = fields.get("arguments", (j0, j0))[0]
+        for key, val in args.items():
+            needle = val if isinstance(val, str) else json.dumps(val)
+            c0 = text.find(needle, cursor)
+            if c0 >= 0:
+                arg_spans[key] = tok_span(c0, c0 + len(needle), key)
+                cursor = c0 + len(needle)
     return ToolCall(name, args, span, name_span, arg_spans)
+
+
+_JSON = json.JSONDecoder()
+_WS = " \t\n\r"
+
+
+def _scan_object(text: str, i: int) -> Tuple[Any, Dict[str, Tuple[int, int]]]:
+    """Decode the JSON object at ``text[i]`` and record the character span of each member value.
+
+    String values span their content without the quotes; other values span their raw JSON text.
+    Offsets come from the decoder itself, so two members with the same value get distinct spans.
+    """
+    if text[i] != "{":
+        raise ValueError("not a JSON object")
+    obj, end = _JSON.raw_decode(text, i)
+    fields: Dict[str, Tuple[int, int]] = {}
+    j = i + 1
+    while True:
+        while j < end and text[j] in _WS:
+            j += 1
+        if text[j] == "}":
+            break
+        key, j = _JSON.raw_decode(text, j)
+        while text[j] in _WS:
+            j += 1
+        j += 1  # ':'
+        while text[j] in _WS:
+            j += 1
+        v0 = j
+        _, j = _JSON.raw_decode(text, j)
+        fields[key] = (v0 + 1, j - 1) if text[v0] == '"' else (v0, j)
+        while text[j] in _WS:
+            j += 1
+        if text[j] == ",":
+            j += 1
+    return obj, fields

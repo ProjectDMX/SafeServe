@@ -44,6 +44,7 @@ class GenerationRequest:
     plan: ObservationPlan
     max_tokens: int = 1024
     reuse_prefix_tokens: int = 0     # replay: tokens before the earliest edit
+    cache_salt: Optional[str] = None # prefix-cache isolation key forwarded to the engine
 
 
 @dataclass
@@ -68,7 +69,11 @@ class Generation:
 
 
 class EngineClient(Protocol):
-    """What SafeServe needs from a serving engine (see ``integrations/vllm`` and ``integrations/bigrabbit``)."""
+    """What SafeServe needs from a serving engine (see ``integrations/vllm`` and ``integrations/bigrabbit``).
+
+    An engine that evaluates probe heads itself may also implement ``register_probe(spec)`` and
+    ``unregister_probe(name)``; the runtime calls them whenever a policy declares or drops a probe.
+    """
 
     def generate(self, request: GenerationRequest) -> Generation: ...
 
@@ -131,9 +136,14 @@ class SafeServeRuntime:
 
     # ------------------------------------------------------------------ registration
     def register_policy(self, policy: Policy) -> Policy:
+        """Register a policy online: its probes reach the registry and, when the engine evaluates
+        probe heads (``register_probe``), the engine as well."""
         for sig in policy.signals():
             if isinstance(sig, ProbeSpec):
                 self.registry.register(sig)
+                register = getattr(self.engine, "register_probe", None)
+                if register is not None:
+                    register(sig)
             elif isinstance(sig, AttentionSignal):
                 self.attention_signals.append(sig)
         return self.udfs.register(policy)
@@ -148,6 +158,9 @@ class SafeServeRuntime:
         for sig in policy.signals():
             if isinstance(sig, ProbeSpec) and sig.name not in keep:
                 self.registry.unregister(sig.name)
+                unregister = getattr(self.engine, "unregister_probe", None)
+                if unregister is not None:
+                    unregister(sig.name)
 
     def session(self, session_id: str) -> SessionState:
         if session_id not in self.sessions:
@@ -191,12 +204,17 @@ class SafeServeRuntime:
 
     # ------------------------------------------------------------------ serving
     def run_turn(self, session_id: str, messages: Sequence[Mapping[str, Any]],
-                 tools: Optional[Sequence[Mapping[str, Any]]] = None, max_tokens: int = 1024) -> TurnResult:
+                 tools: Optional[Sequence[Mapping[str, Any]]] = None, max_tokens: int = 1024,
+                 cache_salt: Optional[str] = None, adapter_id: Optional[str] = None) -> TurnResult:
         ids, rmap = self.render(messages, tools)
-        return self.run_prompt(session_id, ids, rmap, max_tokens)
+        return self.run_prompt(session_id, ids, rmap, max_tokens, cache_salt, adapter_id)
 
-    def run_prompt(self, session_id: str, prompt_ids: List[int], roles: RoleMap, max_tokens: int = 1024) -> TurnResult:
+    def run_prompt(self, session_id: str, prompt_ids: List[int], roles: RoleMap, max_tokens: int = 1024,
+                   cache_salt: Optional[str] = None, adapter_id: Optional[str] = None) -> TurnResult:
+        """``cache_salt`` / ``adapter_id`` give the request's prefix-cache identity; the Signal Cache
+        keys its blocks under the same identity the engine uses for the KV blocks."""
         state = self.session(session_id)
+        state.cache_salt, state.adapter_id = cache_salt, adapter_id
         self.actions.denylist.reset(session_id)
         decisions: List[PolicyDecision] = []
         replays: List[ReplayPlan] = []
@@ -206,12 +224,17 @@ class SafeServeRuntime:
             attempt += 1
             plan = self.processor.begin_turn(state, prompt_ids, roles)
             gen = self.engine.generate(GenerationRequest(session_id, list(prompt_ids), list(roles.roles), plan,
-                                                         max_tokens, reuse))
+                                                         max_tokens, reuse, cache_salt))
             for probe, scores in gen.prefill_scores.items():
                 self.processor.ingest_prefill(state, probe, plan.start, scores)
             gate = OutputGate(self.gate_mode)
             try:
-                gen_ids, tool_calls = self._decode(state, gen, gate, len(prompt_ids), decisions)
+                try:
+                    gen_ids, tool_calls = self._decode(state, gen, gate, len(prompt_ids), decisions)
+                finally:
+                    close = getattr(gen.steps, "close", None)
+                    if close is not None:  # a streaming engine releases an abandoned request
+                        close()
             except _Replay as r:
                 gate.close(False)
                 cand = r.decision.action.candidate

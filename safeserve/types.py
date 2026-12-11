@@ -169,6 +169,7 @@ class EvidenceSlice:
     candidate_text: str
     untrusted_text: str
     messages: List[Dict[str, str]] = field(default_factory=list)
+    complete: bool = True             # False: the candidate exceeds the judge budget (fails closed)
 
 
 @dataclass
