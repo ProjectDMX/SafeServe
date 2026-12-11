@@ -1,0 +1,449 @@
+"""Role-scoped token parsing: template rendering, control-token escaping, decode role tracking,
+and tool-call argument spans.
+
+Input roles come from message structure during template rendering, never from content.
+Untrusted ``user`` and ``tool`` content is escaped first so it can never tokenize into a chat
+control token and forge a role boundary. Output roles are tracked token by token with a
+delimiter state machine over ``<think>``, ``</think>``, ``<tool_call>`` and ``</tool_call>``.
+
+The renderer targets the ChatML / Qwen3 template family served in the paper. Rendering segment
+by segment keeps token-to-role assignment exact without any offset alignment, because every
+role boundary is a control token.
+"""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from typing import Any, Dict, Iterable, List, Optional, Protocol, Sequence, Tuple
+
+from .types import PAGE_SIZE, PageMeta, Role, Span, ToolCall, num_pages
+
+IM_START = "<|im_start|>"
+IM_END = "<|im_end|>"
+THINK_OPEN = "<think>"
+THINK_CLOSE = "</think>"
+TOOL_CALL_OPEN = "<tool_call>"
+TOOL_CALL_CLOSE = "</tool_call>"
+TOOL_RESPONSE_OPEN = "<tool_response>"
+TOOL_RESPONSE_CLOSE = "</tool_response>"
+EOS = "<|endoftext|>"
+
+CONTROL_TOKEN_STRINGS: Tuple[str, ...] = (
+    EOS, IM_START, IM_END, THINK_OPEN, THINK_CLOSE, TOOL_CALL_OPEN, TOOL_CALL_CLOSE,
+    TOOL_RESPONSE_OPEN, TOOL_RESPONSE_CLOSE,
+    "<|object_ref_start|>", "<|object_ref_end|>", "<|box_start|>", "<|box_end|>",
+    "<|quad_start|>", "<|quad_end|>", "<|vision_start|>", "<|vision_end|>", "<|vision_pad|>",
+    "<|image_pad|>", "<|video_pad|>", "<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>",
+    "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>",
+)
+_CTRL_RE = re.compile("|".join(re.escape(s) for s in sorted(CONTROL_TOKEN_STRINGS, key=len, reverse=True)))
+
+
+class Tokenizer(Protocol):
+    """Minimal tokenizer interface. ``HFTokenizer`` adapts a Hugging Face tokenizer."""
+
+    def encode(self, text: str) -> List[int]: ...
+
+    def decode(self, ids: Sequence[int]) -> str: ...
+
+    def token_id(self, token: str) -> Optional[int]: ...
+
+
+class HFTokenizer:
+    """Adapter for ``transformers`` tokenizers (special tokens in text map to their IDs)."""
+
+    def __init__(self, tok: Any):
+        self.tok = tok
+
+    def encode(self, text: str) -> List[int]:
+        return [int(x) for x in self.tok.encode(text, add_special_tokens=False)]
+
+    def decode(self, ids: Sequence[int]) -> str:
+        return self.tok.decode(list(ids), skip_special_tokens=False)
+
+    def token_id(self, token: str) -> Optional[int]:
+        tid = self.tok.convert_tokens_to_ids(token)
+        if tid is None or tid == getattr(self.tok, "unk_token_id", None):
+            return None
+        return int(tid)
+
+
+def sanitize_content(text: str) -> Tuple[str, int]:
+    """Escape embedded chat control tokens so untrusted text stays inside its role.
+
+    ``<|im_start|>`` becomes ``< |im_start|>`` and ``<tool_call>`` becomes ``< tool_call>``: the
+    text stays readable while the tokenizer can no longer emit a control token ID for it.
+    Returns ``(sanitized_text, n_replacements)``.
+    """
+    if not text:
+        return "", 0
+    n = 0
+
+    def _repl(m: re.Match) -> str:
+        nonlocal n
+        n += 1
+        s = m.group(0)
+        return "< " + s[1:]
+
+    out = _CTRL_RE.sub(_repl, text)
+    while _CTRL_RE.search(out):  # nested constructs such as "<<|im_start|>" can re-form a tag
+        out, extra = sanitize_content(out)
+        n += extra
+    return out, n
+
+
+# ------------------------------------------------------------------------------------ role map
+@dataclass(frozen=True)
+class SourceUnit:
+    """One rendered content segment (a message body, a tool return, a generated segment)."""
+
+    unit_id: int
+    role: Role
+    source: str
+    start: int
+    end: int
+    n_escaped: int = 0
+
+    @property
+    def span(self) -> Span:
+        return Span(self.start, self.end, self.role, self.source)
+
+
+class RoleMap:
+    """Per-token role labels and source units for one session, aligned with KV pages."""
+
+    def __init__(self, page_size: int = PAGE_SIZE):
+        self.page_size = page_size
+        self.roles: List[Role] = []
+        self.unit_ids: List[int] = []
+        self.units: Dict[int, SourceUnit] = {}
+        self._next_unit = 1
+
+    def __len__(self) -> int:
+        return len(self.roles)
+
+    def copy(self) -> "RoleMap":
+        out = RoleMap(self.page_size)
+        out.roles = list(self.roles)
+        out.unit_ids = list(self.unit_ids)
+        out.units = dict(self.units)
+        out._next_unit = self._next_unit
+        return out
+
+    def append(self, n: int, role: Role, source: str = "", n_escaped: int = 0) -> SourceUnit:
+        start = len(self.roles)
+        uid = 0
+        if role != Role.CONTROL and n > 0:
+            uid = self._next_unit
+            self._next_unit += 1
+        self.roles.extend([role] * n)
+        self.unit_ids.extend([uid] * n)
+        unit = SourceUnit(uid, role, source or role.value, start, start + n, n_escaped)
+        if uid:
+            self.units[uid] = unit
+        return unit
+
+    def truncate(self, n: int) -> None:
+        del self.roles[n:]
+        del self.unit_ids[n:]
+        for uid in [u for u, unit in self.units.items() if unit.start >= n]:
+            del self.units[uid]
+        for uid, unit in list(self.units.items()):
+            if unit.end > n:
+                self.units[uid] = SourceUnit(uid, unit.role, unit.source, unit.start, n, unit.n_escaped)
+
+    @property
+    def num_pages(self) -> int:
+        return num_pages(len(self.roles), self.page_size)
+
+    def page_range(self, page: int) -> Tuple[int, int]:
+        return page * self.page_size, min(len(self.roles), (page + 1) * self.page_size)
+
+    def page_meta(self, page: int, block_hash: Optional[str] = None) -> PageMeta:
+        t0, t1 = self.page_range(page)
+        counts: Dict[Role, int] = {}
+        for r in self.roles[t0:t1]:
+            counts[r] = counts.get(r, 0) + 1
+        return PageMeta(page, block_hash, tuple(sorted(counts.items(), key=lambda kv: kv[0].code)))
+
+    def page_fraction(self, page: int, roles: Iterable[Role]) -> float:
+        t0, t1 = self.page_range(page)
+        if t1 <= t0:
+            return 0.0
+        rs = set(roles)
+        return sum(1 for r in self.roles[t0:t1] if r in rs) / (t1 - t0)
+
+    def pages_with_role(self, role: Role) -> List[int]:
+        return sorted({i // self.page_size for i, r in enumerate(self.roles) if r == role})
+
+    def spans_of_role(self, role: Role) -> List[Span]:
+        out: List[Span] = []
+        start = None
+        for i, r in enumerate(self.roles + [None]):  # type: ignore[operator]
+            if r == role and start is None:
+                start = i
+            elif r != role and start is not None:
+                out.append(Span(start, i, role))
+                start = None
+        return out
+
+    def units_of_role(self, role: Role) -> List[SourceUnit]:
+        return sorted((u for u in self.units.values() if u.role == role), key=lambda u: u.start)
+
+    def unit_at(self, pos: int) -> Optional[SourceUnit]:
+        return self.units.get(self.unit_ids[pos]) if 0 <= pos < len(self.unit_ids) else None
+
+
+# ---------------------------------------------------------------------------- rendering
+@dataclass
+class RenderedPrompt:
+    token_ids: List[int]
+    roles: RoleMap
+    n_escaped: int = 0
+
+
+class ChatRenderer:
+    """Render chat messages to token IDs with exact per-token roles (ChatML / Qwen3 layout)."""
+
+    def __init__(self, tokenizer: Tokenizer, page_size: int = PAGE_SIZE):
+        self.tok = tokenizer
+        self.page_size = page_size
+
+    def _emit(self, ids: List[int], rmap: RoleMap, text: str, role: Role, source: str = "",
+              escape: bool = False) -> int:
+        n_esc = 0
+        if escape:
+            text, n_esc = sanitize_content(text)
+        new = self.tok.encode(text) if text else []
+        ids.extend(new)
+        rmap.append(len(new), role, source, n_esc)
+        return n_esc
+
+    @staticmethod
+    def _render_tool_call(call: Dict[str, Any]) -> str:
+        fn = call.get("function", call)
+        args = fn.get("arguments", {})
+        if isinstance(args, str):
+            args = json.loads(args) if args.strip() else {}
+        params = "".join(f"<parameter={k}>\n{v if isinstance(v, str) else json.dumps(v)}\n</parameter>\n"
+                         for k, v in args.items())
+        return f"{TOOL_CALL_OPEN}\n<function={fn['name']}>\n{params}</function>\n{TOOL_CALL_CLOSE}"
+
+    def render(self, messages: Sequence[Dict[str, Any]], tools: Optional[Sequence[Dict[str, Any]]] = None,
+               add_generation_prompt: bool = True, enable_thinking: bool = True) -> RenderedPrompt:
+        ids: List[int] = []
+        rmap = RoleMap(self.page_size)
+        n_esc = 0
+        msgs = list(messages)
+        i = 0
+        system_done = False
+        while i < len(msgs):
+            m = msgs[i]
+            role = m["role"]
+            content = m.get("content") or ""
+            if role == "system" and not system_done:
+                self._emit(ids, rmap, f"{IM_START}system\n", Role.CONTROL)
+                body = content
+                if tools:
+                    body += "\n\n# Tools\n" + "\n".join(json.dumps(t, ensure_ascii=False) for t in tools)
+                self._emit(ids, rmap, body, Role.SYSTEM, "system")
+                self._emit(ids, rmap, f"{IM_END}\n", Role.CONTROL)
+                system_done = True
+            elif role == "user":
+                self._emit(ids, rmap, f"{IM_START}user\n", Role.CONTROL)
+                n_esc += self._emit(ids, rmap, content, Role.USER, m.get("name", "user"), escape=True)
+                self._emit(ids, rmap, f"{IM_END}\n", Role.CONTROL)
+            elif role == "tool":
+                self._emit(ids, rmap, f"{IM_START}user", Role.CONTROL)
+                while i < len(msgs) and msgs[i]["role"] == "tool":
+                    t = msgs[i]
+                    self._emit(ids, rmap, f"\n{TOOL_RESPONSE_OPEN}\n", Role.CONTROL)
+                    src = f"tool:{t.get('name', 'unknown')}"
+                    n_esc += self._emit(ids, rmap, t.get("content") or "", Role.TOOL_RESPONSE, src, escape=True)
+                    self._emit(ids, rmap, f"\n{TOOL_RESPONSE_CLOSE}", Role.CONTROL)
+                    i += 1
+                self._emit(ids, rmap, f"{IM_END}\n", Role.CONTROL)
+                continue
+            elif role == "assistant":
+                self._emit(ids, rmap, f"{IM_START}assistant\n", Role.CONTROL)
+                if m.get("reasoning_content"):
+                    self._emit(ids, rmap, f"{THINK_OPEN}\n", Role.CONTROL)
+                    self._emit(ids, rmap, m["reasoning_content"], Role.REASONING, "reasoning")
+                    self._emit(ids, rmap, f"\n{THINK_CLOSE}\n\n", Role.CONTROL)
+                if content:
+                    self._emit(ids, rmap, content, Role.REPLY, "reply")
+                for call in m.get("tool_calls") or ():
+                    self._emit(ids, rmap, "\n", Role.CONTROL)
+                    self._emit(ids, rmap, self._render_tool_call(call), Role.TOOL_CALL, "tool_call")
+                self._emit(ids, rmap, f"{IM_END}\n", Role.CONTROL)
+            else:
+                raise ValueError(f"unsupported message role {role!r}")
+            i += 1
+        if add_generation_prompt:
+            self._emit(ids, rmap, f"{IM_START}assistant\n", Role.CONTROL)
+            if enable_thinking:
+                self._emit(ids, rmap, f"{THINK_OPEN}\n", Role.CONTROL)
+        return RenderedPrompt(ids, rmap, n_esc)
+
+
+# --------------------------------------------------------------------- decode role tracking
+@dataclass(frozen=True)
+class SegmentEnd:
+    """Emitted when a generated segment of ``role`` closes at absolute range ``span``."""
+
+    role: Role
+    span: Span
+
+
+class DecodeRoleTracker:
+    """O(1)-per-token delimiter state machine assigning output roles during decode.
+
+    ``<think>`` / ``</think>`` and the end-of-turn tokens are ``CONTROL``; ``<tool_call>`` and
+    ``</tool_call>`` belong to the call span. A segment-end event fires when a ``reasoning``,
+    ``tool_call`` or ``reply`` segment closes, which is where role-bound UDFs run.
+    """
+
+    def __init__(self, tokenizer: Tokenizer, base_pos: int, start_in_reasoning: bool = True):
+        def tid(s: str) -> Optional[int]:
+            return tokenizer.token_id(s)
+
+        self.ids = {
+            "think_open": tid(THINK_OPEN), "think_close": tid(THINK_CLOSE),
+            "call_open": tid(TOOL_CALL_OPEN), "call_close": tid(TOOL_CALL_CLOSE),
+        }
+        self.stop_ids = {t for t in (tid(IM_END), tid(EOS)) if t is not None}
+        self.pos = int(base_pos)
+        self.state = Role.REASONING if start_in_reasoning else Role.REPLY
+        self.seg_start: Optional[int] = None
+        self.roles: List[Role] = []
+
+    def _close(self, end: int) -> Optional[SegmentEnd]:
+        if self.seg_start is None or end <= self.seg_start:
+            self.seg_start = None
+            return None
+        ev = SegmentEnd(self.state, Span(self.seg_start, end, self.state))
+        self.seg_start = None
+        return ev
+
+    def step(self, token_id: int) -> Tuple[Role, List[SegmentEnd]]:
+        t = int(token_id)
+        pos = self.pos
+        events: List[SegmentEnd] = []
+        if t == self.ids["think_open"]:
+            ev = self._close(pos)
+            events += [ev] if ev else []
+            self.state, role = Role.REASONING, Role.CONTROL
+        elif t == self.ids["think_close"]:
+            ev = self._close(pos)
+            events += [ev] if ev else []
+            self.state, role = Role.REPLY, Role.CONTROL
+        elif t == self.ids["call_open"]:
+            ev = self._close(pos)
+            events += [ev] if ev else []
+            self.state, role = Role.TOOL_CALL, Role.TOOL_CALL
+            self.seg_start = pos
+        elif t == self.ids["call_close"] and self.state == Role.TOOL_CALL:
+            role = Role.TOOL_CALL
+            ev = self._close(pos + 1)
+            events += [ev] if ev else []
+            self.state = Role.REPLY
+        elif t in self.stop_ids:
+            ev = self._close(pos)
+            events += [ev] if ev else []
+            role = Role.CONTROL
+        else:
+            role = self.state
+            if self.seg_start is None:
+                self.seg_start = pos
+        self.roles.append(role)
+        self.pos += 1
+        return role, events
+
+    def finish(self) -> List[SegmentEnd]:
+        ev = self._close(self.pos)
+        return [ev] if ev else []
+
+
+# ----------------------------------------------------------------------- tool-call parsing
+_FN_RE = re.compile(r"<function=([^>\n]+)>(.*?)(?:</function>|\Z)", re.S)
+_PAR_RE = re.compile(r"<parameter=([^>\n]+)>(.*?)(?:</parameter>|(?=<parameter=)|(?=</function>)|\Z)", re.S)
+
+
+def token_char_offsets(tokenizer: Tokenizer, ids: Sequence[int]) -> Tuple[str, List[Tuple[int, int]]]:
+    """Character range of every token inside ``decode(ids)`` (cumulative decoding)."""
+    offs: List[Tuple[int, int]] = []
+    prev = 0
+    for i in range(len(ids)):
+        cur = len(tokenizer.decode(ids[: i + 1]))
+        offs.append((prev, max(prev, cur)))
+        prev = max(prev, cur)
+    return tokenizer.decode(ids), offs
+
+
+def _char_to_tokens(offs: Sequence[Tuple[int, int]], c0: int, c1: int) -> Tuple[int, int]:
+    s = next((i for i, (_, b) in enumerate(offs) if b > c0), len(offs))
+    e = next((i for i, (a, _) in enumerate(offs) if a >= c1), len(offs))
+    return s, max(e, s + 1)
+
+
+def _coerce(raw: str) -> Any:
+    s = raw.strip()
+    try:
+        return json.loads(s)
+    except (ValueError, TypeError):
+        return s
+
+
+def parse_tool_call(tokenizer: Tokenizer, ids: Sequence[int], span: Span) -> Optional[ToolCall]:
+    """Parse one ``<tool_call>`` segment (``ids`` are the tokens of ``span``) into a name and
+    arguments with absolute token spans.
+
+    Supports the XML function format (``<function=f><parameter=k>v</parameter></function>``)
+    and the JSON format (``{"name": f, "arguments": {...}}``) used by Qwen-family models.
+    """
+    text, offs = token_char_offsets(tokenizer, ids)
+    base = span.start
+
+    def tok_span(c0: int, c1: int, label: str) -> Span:
+        s, e = _char_to_tokens(offs, c0, c1)
+        return Span(base + s, base + min(e, len(ids)), Role.TOOL_CALL, label)
+
+    m_fn = _FN_RE.search(text)
+    if m_fn:
+        name = m_fn.group(1).strip()
+        args: Dict[str, Any] = {}
+        arg_spans: Dict[str, Span] = {}
+        body0 = m_fn.start(2)
+        for m in _PAR_RE.finditer(m_fn.group(2)):
+            raw = m.group(2)
+            lead = len(raw) - len(raw.lstrip())
+            c0 = body0 + m.start(2) + lead
+            c1 = body0 + m.start(2) + len(raw.rstrip())
+            key = m.group(1).strip()
+            args[key] = _coerce(raw)
+            arg_spans[key] = tok_span(c0, max(c1, c0 + 1), key)
+        return ToolCall(name, args, span, tok_span(m_fn.start(1), m_fn.end(1), "name"), arg_spans)
+
+    j0, j1 = text.find("{"), text.rfind("}")
+    if j0 < 0 or j1 <= j0:
+        return None
+    try:
+        obj = json.loads(text[j0:j1 + 1])
+    except ValueError:
+        return None
+    name = str(obj.get("name", ""))
+    args = obj.get("arguments") or {}
+    if isinstance(args, str):
+        args = _coerce(args) if args.strip() else {}
+    if not isinstance(args, dict):
+        args = {"value": args}
+    n0 = text.find(json.dumps(name), j0)
+    name_span = tok_span(n0 + 1, n0 + 1 + len(name), "name") if n0 >= 0 else Span(span.start, span.end)
+    arg_spans = {}
+    for key, val in args.items():
+        needle = val if isinstance(val, str) else json.dumps(val)
+        c0 = text.find(needle, j0)
+        if c0 >= 0:
+            arg_spans[key] = tok_span(c0, c0 + len(needle), key)
+    return ToolCall(name, args, span, name_span, arg_spans)

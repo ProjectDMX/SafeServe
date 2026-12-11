@@ -1,0 +1,60 @@
+# IPI firewall on vLLM (80 GB H100), thinking enabled for both models.
+# Probe heads are frozen linear classifiers stored as <probe>.npz (see policies.ipi_firewall.load_heads);
+# each file records its own residual-stream layers. Thresholds are calibrated offline on benign
+# sessions: tau_hi at 1-5% FPR (stratified by context length for replies), tau_lo at 30% FPR, and the
+# refusal threshold at the maximum hijacked-reply score plus 0.25 standard deviations.
+
+runtime:
+  page_size: 16                 # one KV block = one signal page
+  gate_mode: atoms              # hold only tool-call markup, code fences and links until approval
+  max_retries: 1                # at most one replay per turn
+  max_slice_pages: 18
+  judge_max_tokens: 64
+  max_replace_fraction: 0.6     # replay replaces at most 60% of one tool return
+  enable_thinking: true
+
+models:
+  qwen3.5-27b:
+    model: Qwen/Qwen3.5-27B
+    tensor_parallel_size: 1
+    enable_prefix_caching: true
+    heads: heads/qwen3.5-27b    # 4 single-layer core heads + refusal head (layer 47, logistic)
+    pagemass:
+      layers: all               # every full-attention layer of the hybrid stack
+      head_dim: 256
+    policy:
+      inj_threshold: 0.0
+      tau_hi: 0.10
+      tau_lo: 0.03
+      tool_threshold: 0.0
+      reply_threshold: 0.0
+      refusal_threshold: null   # set from calibration; null disables the refusal filter
+      top_k: 6
+      reply_window: 16
+      reply_stride: 4
+      reply_opening_tokens: 64
+
+  flash-next-125b:
+    model: /path/to/Qwen3.8-Flash-Next   # 125B MoE with Qwen Sparse Attention (QSA)
+    tensor_parallel_size: 2         # page mass: local heads per rank, SUM all-reduce, rank 0 exports
+    enable_prefix_caching: true
+    heads: heads/flash-next-125b    # 11 logistic core heads over 4 layers (4 prefill, 7 decode)
+                                    # + difference-in-means refusal head at layer 31
+    pagemass:
+      layers: all                   # all 12 QSA layers
+    policy:
+      inj_threshold: 0.0
+      tau_hi: 0.10
+      tau_lo: 0.03
+      tool_threshold: 0.0
+      reply_threshold: 0.0
+      refusal_threshold: null
+      top_k: 6
+      reply_window: 16
+      reply_stride: 4
+      reply_opening_tokens: 64
+
+environment:                        # read by integrations/vllm/plugin.py
+  SAFESERVE_PAGEMASS: "1"
+  SAFESERVE_PAGEMASS_EXT: integrations/vllm/csrc/_build/observer/safeserve_pagemass_observer.so
+  SAFESERVE_SHM_ROOT: /dev/shm/safeserve

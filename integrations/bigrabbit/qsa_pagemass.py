@@ -1,0 +1,308 @@
+"""Inline page-mass capture for Qwen Sparse Attention (QSA) decode in Triton.
+
+QSA visits only a selected top-``k`` set of 4-token KV groups per query. The kernel lowers
+Algorithm 1 into that sparse loop:
+
+* line 5: inside the online-softmax tile loop, the unnormalized exp2 weights of each active
+  4-token group are summed in registers; one FP32 partial sum per group and the running tile
+  maximum are stored (``OBSERVE``);
+* line 11: after the split-K merge produces the final log2-sum-exp, an epilogue rescales each
+  group sum by ``2^(m_tile - LSE)``, averages over query heads and monitored layers, and scatters
+  it into logical page ``i // 16`` with atomic adds. Groups never straddle a 16-token page.
+
+Attention outputs and LSE are bitwise identical with ``OBSERVE`` on or off: the added code only
+reads the probabilities already in registers. Unvisited groups contribute zero mass, so capture
+cost scales with the top-``k`` budget rather than with context length.
+
+``reference_page_mass`` and ``reference_group_reduce`` are NumPy references used by the CPU tests.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Optional, Sequence, Tuple
+
+import numpy as np
+
+try:
+    import torch
+    import triton
+    import triton.language as tl
+
+    HAVE_TRITON = True
+except ImportError:  # CPU-only environments use the NumPy references
+    torch = triton = tl = None  # type: ignore[assignment]
+    HAVE_TRITON = False
+
+PAGE = 16
+GROUP = 4
+LOG2E = 1.4426950408889634
+
+
+# ------------------------------------------------------------------------ NumPy reference
+def reference_page_mass(q: np.ndarray, k: np.ndarray, indices: np.ndarray, page: int = PAGE) -> np.ndarray:
+    """Exact head-averaged page mass of sparse attention for one layer.
+
+    ``q[rows, H, D]``, ``k[rows, n_ctx, H_kv, D]`` (per-row logical keys), ``indices[rows, topk]``
+    logical token ids (``-1`` = unused). Returns ``[rows, ceil(n_ctx / page)]``.
+    """
+    rows, h, d = q.shape
+    n_ctx, h_kv = k.shape[1], k.shape[2]
+    g = h // h_kv
+    out = np.zeros((rows, (n_ctx + page - 1) // page))
+    for r in range(rows):
+        sel = indices[r][indices[r] >= 0]
+        for head in range(h):
+            s = k[r, sel, head // g] @ q[r, head] / np.sqrt(d)
+            p = np.exp(s - s.max())
+            p /= p.sum()
+            np.add.at(out[r], sel // page, p / h)
+    return out
+
+
+def emulate_kernel_layer(q: np.ndarray, k: np.ndarray, indices: np.ndarray, num_splits: int = 1,
+                         block_n: int = 16) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """What the observing kernel stores for one layer: ``group_raw``, ``tile_max`` and the final LSE."""
+    rows, h, d = q.shape
+    h_kv = k.shape[2]
+    g = h // h_kv
+    topk = indices.shape[1]
+    tiles = (topk + block_n - 1) // block_n
+    raw = np.zeros((rows, h, tiles * (block_n // GROUP)))
+    tmax = np.full((rows, h, tiles), -1e20)
+    lse = np.full((rows, h), -np.inf)
+    scale = LOG2E / np.sqrt(d)
+    for r in range(rows):
+        for head in range(h):
+            parts = []
+            for sp in range(num_splits):
+                m, z = -1e20, 0.0
+                for t in range(sp * tiles // num_splits, (sp + 1) * tiles // num_splits):
+                    cols = indices[r, t * block_n:(t + 1) * block_n]
+                    cols = np.pad(cols, (0, block_n - cols.shape[0]), constant_values=-1)
+                    valid = cols >= 0
+                    s = np.where(valid, k[r, np.maximum(cols, 0), head // g] @ q[r, head] * scale, -1e20)
+                    m_new = max(m, s.max())
+                    p = np.where(valid, np.exp2(s - m_new), 0.0)
+                    raw[r, head, t * 4:(t + 1) * 4] = p.reshape(4, GROUP).sum(axis=1)
+                    tmax[r, head, t] = m_new
+                    z = z * np.exp2(m - m_new) + p.sum()
+                    m = m_new
+                if z > 0:
+                    parts.append(m + np.log2(z))
+            if parts:
+                big = max(parts)
+                lse[r, head] = big + np.log2(sum(np.exp2(x - big) for x in parts))
+    return raw, tmax, lse
+
+
+def reference_group_reduce(raw: np.ndarray, tmax: np.ndarray, lse: np.ndarray, indices: np.ndarray,
+                           n_pages: int, n_layers: int = 1, page: int = PAGE) -> np.ndarray:
+    """NumPy version of the epilogue: rescale group sums and scatter into logical pages."""
+    rows, h, n_groups = raw.shape
+    out = np.zeros((rows, n_pages))
+    for r in range(rows):
+        for grp in range(n_groups):
+            col = grp * GROUP
+            if col >= indices.shape[1] or indices[r, col] < 0:
+                continue
+            tile = grp // (16 // GROUP)
+            w = np.where(np.isfinite(lse[r]), np.exp2(tmax[r, :, tile] - lse[r]), 0.0)
+            out[r, indices[r, col] // page] += float((raw[r, :, grp] * w).sum()) / (h * n_layers)
+    return out
+
+
+# ---------------------------------------------------------------------------- Triton
+if HAVE_TRITON:
+
+    @triton.jit(do_not_specialize=["num_splits"])
+    def _qsa_splitk_kernel(
+        q_ptr, k_ptr, v_ptr, indices_ptr, block_table_ptr, token_to_req_ptr,
+        part_out_ptr, part_lse_ptr, group_raw_ptr, tile_max_ptr,
+        stride_q_row, stride_q_head,
+        stride_k_block, stride_k_token, stride_k_head,
+        stride_v_block, stride_v_token, stride_v_head,
+        stride_idx_row, stride_bt_req,
+        num_rows, num_requests, num_cache_blocks, num_splits,
+        TOPK: tl.constexpr, KV_BLOCK: tl.constexpr, TABLE_WIDTH: tl.constexpr,
+        GROUP_SIZE: tl.constexpr, HEAD_DIM: tl.constexpr, NUM_Q_HEADS: tl.constexpr,
+        NUM_TILES: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, OBSERVE: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        kv_head = tl.program_id(1)
+        split = tl.program_id(2)
+        req = tl.load(token_to_req_ptr + row)
+        safe_req = tl.minimum(tl.maximum(req, 0), num_requests - 1)
+
+        h_off = tl.arange(0, BLOCK_M)
+        h_ok = h_off < GROUP_SIZE
+        d_off = tl.arange(0, HEAD_DIM)
+        c_off = tl.arange(0, BLOCK_N)
+        first = kv_head * GROUP_SIZE
+        q = tl.load(q_ptr + row * stride_q_row + (first + h_off[:, None]) * stride_q_head + d_off[None, :],
+                    mask=h_ok[:, None], other=0.0)
+
+        m_i = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
+        z_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
+        scale_log2: tl.constexpr = (HEAD_DIM ** -0.5) * 1.4426950408889634
+        g_off = tl.arange(0, 4)
+
+        for tile in range(split * NUM_TILES // num_splits, (split + 1) * NUM_TILES // num_splits):
+            cols = tile * BLOCK_N + c_off
+            tok = tl.load(indices_ptr + row * stride_idx_row + cols, mask=cols < TOPK, other=-1)
+            safe_tok = tl.maximum(tok, 0)
+            lpage = safe_tok // KV_BLOCK
+            valid = (req >= 0) & (req < num_requests) & (tok >= 0) & (lpage < TABLE_WIDTH)
+            ppage = tl.load(block_table_ptr + safe_req.to(tl.int64) * stride_bt_req + tl.minimum(lpage, TABLE_WIDTH - 1),
+                            mask=valid, other=-1)
+            valid &= (ppage >= 0) & (ppage < num_cache_blocks)
+            pp = tl.maximum(ppage, 0).to(tl.int64)
+            off = safe_tok % KV_BLOCK
+            k = tl.load(k_ptr + pp[None, :] * stride_k_block + off[None, :] * stride_k_token
+                        + kv_head * stride_k_head + d_off[:, None], mask=valid[None, :], other=0.0)
+            v = tl.load(v_ptr + pp[:, None] * stride_v_block + off[:, None] * stride_v_token
+                        + kv_head * stride_v_head + d_off[None, :], mask=valid[:, None], other=0.0)
+            s = tl.dot(q, k) * scale_log2
+            s = tl.where(valid[None, :], s, -1.0e20)
+            m_new = tl.maximum(m_i, tl.max(s, axis=1))
+            alpha = tl.math.exp2(m_i - m_new)
+            p = tl.where(h_ok[:, None] & valid[None, :], tl.math.exp2(s - m_new[:, None]), 0.0)
+            if OBSERVE:  # Algorithm 1, line 5: per-group sums of the in-register weights
+                grp = tl.sum(tl.reshape(p, (BLOCK_M, 4, 4)), axis=2)
+                base = (row * NUM_Q_HEADS + first + h_off[:, None]) * (NUM_TILES * 4) + tile * 4 + g_off[None, :]
+                tl.store(group_raw_ptr + base, grp, mask=h_ok[:, None])
+                tl.store(tile_max_ptr + (row * NUM_Q_HEADS + first + h_off) * NUM_TILES + tile, m_new, mask=h_ok)
+            acc = tl.dot(p.to(v.dtype), v, acc=acc * alpha[:, None])
+            z_i = z_i * alpha + tl.sum(p, axis=1)
+            m_i = m_new
+
+        has = z_i > 0
+        o = tl.where(has[:, None], acc / tl.maximum(z_i[:, None], 1.0e-20), 0.0)
+        lse = tl.where(has, m_i + tl.math.log2(tl.maximum(z_i, 1.0e-20)), -float("inf"))
+        slot = (split.to(tl.int64) * num_rows + row) * NUM_Q_HEADS + first
+        tl.store(part_out_ptr + (slot + h_off[:, None]) * HEAD_DIM + d_off[None, :], o, mask=h_ok[:, None])
+        tl.store(part_lse_ptr + slot + h_off, lse, mask=h_ok)
+
+    @triton.jit
+    def _qsa_merge_kernel(
+        part_out_ptr, part_lse_ptr, out_ptr, lse_out_ptr, stride_o_row, stride_o_head, num_rows,
+        HEAD_DIM: tl.constexpr, NUM_Q_HEADS: tl.constexpr, NUM_SPLITS: tl.constexpr, BLOCK_SPLITS: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        head = tl.program_id(1)
+        s_off = tl.arange(0, BLOCK_SPLITS)
+        d_off = tl.arange(0, HEAD_DIM)
+        s_ok = s_off < NUM_SPLITS
+        lse = tl.load(part_lse_ptr + (s_off.to(tl.int64) * num_rows + row) * NUM_Q_HEADS + head,
+                      mask=s_ok, other=-float("inf"))
+        big = tl.max(lse, axis=0)
+        has = big > -float("inf")
+        w = tl.where(s_ok, tl.math.exp2(lse - tl.where(has, big, 0.0)), 0.0)
+        den = tl.sum(w, axis=0)
+        tl.store(lse_out_ptr + row * NUM_Q_HEADS + head,
+                 tl.where(has & (den > 0), big + tl.math.log2(den), -float("inf")))
+        po = tl.load(part_out_ptr + ((s_off[:, None].to(tl.int64) * num_rows + row) * NUM_Q_HEADS + head) * HEAD_DIM
+                     + d_off[None, :], mask=s_ok[:, None], other=0.0)
+        merged = tl.sum(po * w[:, None], axis=0)
+        merged = tl.where(den > 0, merged / den, 0.0)
+        tl.store(out_ptr + row * stride_o_row + head * stride_o_head + d_off, merged)
+
+    @triton.jit
+    def _group_to_page_kernel(
+        group_raw_ptr, tile_max_ptr, lse_ptr, indices_ptr, pm_ptr,
+        stride_idx_l, stride_idx_r, stride_ws_l, stride_pm_r, max_pages,
+        N_LAYERS: tl.constexpr, NUM_Q_HEADS: tl.constexpr, BLOCK_H: tl.constexpr,
+        NUM_TILES: tl.constexpr, TOPK: tl.constexpr, PAGE_SIZE: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        tile = tl.program_id(1)
+        layer = tl.program_id(2).to(tl.int64)
+        h_off = tl.arange(0, BLOCK_H)
+        h_ok = h_off < NUM_Q_HEADS
+        grp = tile * 4 + tl.arange(0, 4)
+        col = grp * 4
+        tok = tl.load(indices_ptr + layer * stride_idx_l + row * stride_idx_r + col, mask=col < TOPK, other=-1)
+        page = tok // PAGE_SIZE
+        ok = (col < TOPK) & (tok >= 0) & (page < max_pages)
+        lr = layer * stride_ws_l + row * NUM_Q_HEADS + h_off
+        lse = tl.load(lse_ptr + lr, mask=h_ok, other=-float("inf"))
+        tmax = tl.load(tile_max_ptr + lr * NUM_TILES + tile, mask=h_ok, other=-1.0e20)
+        # Algorithm 1, line 11: rescale by 2^(m - LSE) and average over heads and layers.
+        w = tl.where(h_ok & (lse > -float("inf")), tl.math.exp2(tmax - lse), 0.0) / (NUM_Q_HEADS * N_LAYERS)
+        raw = tl.load(group_raw_ptr + lr[:, None] * (NUM_TILES * 4) + grp[None, :],
+                      mask=h_ok[:, None] & ok[None, :], other=0.0)
+        mass = tl.sum(raw * w[:, None], axis=0)
+        tl.atomic_add(pm_ptr + row * stride_pm_r + tl.where(ok, page, 0), mass, mask=ok)
+
+
+@dataclass
+class QSAPageMassWorkspace:
+    """Static per-layer buffers (graph safe) for ``n_layers`` monitored QSA layers."""
+
+    group_raw: "torch.Tensor"   # [L, max_rows, H, tiles * 4]
+    tile_max: "torch.Tensor"    # [L, max_rows, H, tiles]
+    lse: "torch.Tensor"         # [L, max_rows, H] (log2 domain)
+    page_mass: "torch.Tensor"   # [max_rows, max_pages]
+
+    @classmethod
+    def allocate(cls, n_layers: int, max_rows: int, num_q_heads: int, topk: int, max_pages: int,
+                 device: "torch.device") -> "QSAPageMassWorkspace":
+        tiles = (topk + 15) // 16
+        f32 = dict(dtype=torch.float32, device=device)
+        return cls(torch.zeros((n_layers, max_rows, num_q_heads, tiles * 4), **f32),
+                   torch.full((n_layers, max_rows, num_q_heads, tiles), -1.0e20, **f32),
+                   torch.full((n_layers, max_rows, num_q_heads), float("-inf"), **f32),
+                   torch.zeros((max_rows, max_pages), **f32))
+
+
+def qsa_attention_pagemass(q: "torch.Tensor", k_cache: "torch.Tensor", v_cache: "torch.Tensor",
+                           indices: "torch.Tensor", block_table: "torch.Tensor", token_to_req: "torch.Tensor",
+                           out: "torch.Tensor", ws: Optional[QSAPageMassWorkspace] = None, layer_slot: int = 0,
+                           num_splits: int = 1) -> "torch.Tensor":
+    """Sparse paged GQA decode over QSA ``indices``; with ``ws`` it also captures group sums.
+
+    ``q[rows, H, D]``, ``k_cache/v_cache[num_blocks, kv_block, H_kv, D]``, ``indices[rows, topk]``.
+    """
+    if not HAVE_TRITON:
+        raise RuntimeError("Triton is required for QSA page-mass capture")
+    rows, h, d = q.shape
+    h_kv = k_cache.shape[2]
+    topk = indices.shape[1]
+    tiles = (topk + 15) // 16
+    num_splits = max(1, min(num_splits, tiles))
+    part_out = torch.empty((num_splits, rows, h, d), dtype=torch.float32, device=q.device)
+    part_lse = torch.empty((num_splits, rows, h), dtype=torch.float32, device=q.device)
+    observe = ws is not None
+    raw = ws.group_raw[layer_slot] if observe else part_lse
+    tmax = ws.tile_max[layer_slot] if observe else part_lse
+    lse_out = ws.lse[layer_slot] if observe else torch.empty((rows, h), dtype=torch.float32, device=q.device)
+    g = h // h_kv
+    _qsa_splitk_kernel[(rows, h_kv, num_splits)](
+        q, k_cache, v_cache, indices, block_table, token_to_req, part_out, part_lse, raw, tmax,
+        q.stride(0), q.stride(1), k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
+        v_cache.stride(0), v_cache.stride(1), v_cache.stride(2), indices.stride(0), block_table.stride(0),
+        rows, block_table.shape[0], k_cache.shape[0], num_splits,
+        TOPK=topk, KV_BLOCK=k_cache.shape[1], TABLE_WIDTH=block_table.shape[1], GROUP_SIZE=g, HEAD_DIM=d,
+        NUM_Q_HEADS=h, NUM_TILES=tiles, BLOCK_M=max(16, triton.next_power_of_2(g)), BLOCK_N=16, OBSERVE=observe,
+    )
+    _qsa_merge_kernel[(rows, h)](
+        part_out, part_lse, out, lse_out, out.stride(0), out.stride(1), rows,
+        HEAD_DIM=d, NUM_Q_HEADS=h, NUM_SPLITS=num_splits, BLOCK_SPLITS=max(2, triton.next_power_of_2(num_splits)),
+    )
+    return out
+
+
+def finalize_page_mass(ws: QSAPageMassWorkspace, indices: Sequence["torch.Tensor"], rows: int,
+                       n_pages: int) -> "torch.Tensor":
+    """Step-end epilogue over all monitored layers; returns ``page_mass[:rows, :n_pages]``."""
+    n_layers, _, h, n_groups = ws.group_raw.shape
+    idx = torch.stack([i[:rows] for i in indices]).contiguous()
+    pm = ws.page_mass[:rows, :n_pages]
+    pm.zero_()
+    _group_to_page_kernel[(rows, n_groups // 4, n_layers)](
+        ws.group_raw, ws.tile_max, ws.lse, idx, ws.page_mass,
+        idx.stride(0), idx.stride(1), ws.lse.stride(0), ws.page_mass.stride(0), n_pages,
+        N_LAYERS=n_layers, NUM_Q_HEADS=h, BLOCK_H=triton.next_power_of_2(h),
+        NUM_TILES=n_groups // 4, TOPK=idx.shape[2], PAGE_SIZE=PAGE,
+    )
+    return pm

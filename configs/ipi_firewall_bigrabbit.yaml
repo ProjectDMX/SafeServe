@@ -1,0 +1,41 @@
+# IPI firewall on BigRabbit for single-GPU local serving: Flash-Next 125B on a 24 GB RTX 4090 with
+# MoE CPU offloading, batch size 1. Decode probes score generated tokens only, so prefill
+# activations stay off the PCIe link shared with expert offloading.
+
+runtime:
+  page_size: 16
+  gate_mode: atoms
+  max_retries: 1
+  max_slice_pages: 18
+  judge_max_tokens: 64
+  max_replace_fraction: 0.6
+  enable_thinking: true
+
+model:
+  name: flash-next-125b
+  engine: bigrabbit                 # https://github.com/ProjectDMX/BigRabbit
+  moe_cpu_offload: true
+  heads: heads/flash-next-125b
+
+pagemass:
+  qsa_layers: [15, 19, 23]          # monitored QSA layers (SAFESERVE_QSA_LAYERS)
+  max_rows: 128
+  max_pages: 2048                   # 32K tokens at 16 tokens per page
+
+policy:
+  inj_threshold: 0.0
+  tau_hi: 0.10
+  tau_lo: 0.03
+  tool_threshold: 0.0
+  reply_threshold: 0.0
+  refusal_threshold: null
+  top_k: 6
+  reply_window: 16
+  reply_stride: 4
+  reply_opening_tokens: 64
+
+environment:                        # read by integrations/bigrabbit/runtime_overlay.py
+  SAFESERVE_SERVE: "1"              # /v1/safeserve/* routes and streamed token IDs
+  SAFESERVE_PAGEMASS: "1"           # in-kernel QSA page-mass capture
+  SAFESERVE_QSA_LAYERS: "15,19,23"
+  SAFESERVE_MAX_PAGES: "2048"

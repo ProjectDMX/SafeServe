@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "safeserve"
+version = "0.1.0"
+description = "SafeServe: securing LLM agents via introspective serving"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+yaml = ["pyyaml>=6"]
+hf = ["transformers>=4.45"]
+vllm = ["vllm", "torch"]
+bigrabbit = ["triton>=3.0", "torch", "starlette"]
+dev = ["pytest>=7", "pyyaml>=6"]
+
+[project.entry-points."vllm.general_plugins"]
+safeserve_pagemass = "integrations.vllm.plugin:register"
+
+[project.urls]
+BigRabbit = "https://github.com/ProjectDMX/BigRabbit"
+MISO = "https://github.com/ProjectDMX/MISO"
+
+[tool.setuptools.packages.find]
+include = ["safeserve*", "policies*", "integrations*"]
+
+[tool.setuptools.package-data]
+"integrations.vllm" = ["csrc/*.cuh", "csrc/*.cu", "csrc/*.h", "csrc/*.cpp", "csrc/*.py", "README.md"]
+"integrations.bigrabbit" = ["README.md"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
