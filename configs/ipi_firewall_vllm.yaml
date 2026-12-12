@@ -14,7 +14,7 @@
 # Both need cudagraph_mode PIECEWISE (attention stays outside the captured graphs).
 
 runtime:
-  page_size: 16                 # one KV block = one signal page
+  page_size: 16                 # logical signal page, independent of physical KV geometry
   gate_mode: atoms              # hold only tool-call markup, code fences and links until approval
   max_retries: 1                # at most one replay per turn
   max_slice_pages: 18

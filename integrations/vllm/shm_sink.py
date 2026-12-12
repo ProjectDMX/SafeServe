@@ -1,21 +1,19 @@
 """Shared-memory transport between vLLM workers and the SafeServe host runtime.
 
 Workers append fixed-format records to per-request files under a tmpfs root (``/dev/shm`` by
-default); the host runtime tails them. One completion log carries compact ``(key, position)``
-notifications so the reader polls a single file instead of every pending request.
+default); the host runtime tails them.
 
 Record formats (little endian):
   page mass  ``<IiI`` (magic, position, n_pages)  + float32[n_pages]
   scores     ``<IiiI`` (magic, start, end, n_cols) + float32[(end - start) * n_cols]
-  completion ``<HiQ`` (key length, position, t_ns) + key bytes
 """
 from __future__ import annotations
 
+import hashlib
 import os
-import re
 import struct
-import time
-from typing import Dict, List, Optional, Tuple
+import tempfile
+from typing import Dict, List, Tuple
 
 import numpy as np
 
@@ -23,11 +21,30 @@ PM_MAGIC = 0x4D505353   # "SSPM"
 SC_MAGIC = 0x43535353   # "SSSC"
 _PM_HDR = struct.Struct("<IiI")
 _SC_HDR = struct.Struct("<IiiI")
-_DONE_HDR = struct.Struct("<HiQ")
+
+
+def instance_root(base: str = "/dev/shm/safeserve") -> str:
+    """Call before constructing the engine so subprocesses inherit the same private directory."""
+    os.makedirs(base, mode=0o700, exist_ok=True)
+    root = tempfile.mkdtemp(prefix="engine-", dir=base)
+    os.environ["SAFESERVE_SHM_ROOT"] = root
+    return root
 
 
 def safe_key(key: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_.-]", "_", str(key))[:200]
+    return hashlib.sha256(str(key).encode()).hexdigest()
+
+
+def score_key(rid: str, probe: str) -> str:
+    # Keep the request boundary unambiguous even for namespaced probes.
+    return rid + "." + probe.replace("%", "%25").replace(".", "%2E")
+
+
+def _score_file(key: str) -> str:
+    rid, sep, probe = key.rpartition(".")
+    if not sep or not probe:
+        raise ValueError("expected request.probe")
+    return f"{safe_key(rid)}.{safe_key(probe)}.sc"
 
 
 def encode_pagemass(pos: int, row: np.ndarray) -> bytes:
@@ -63,6 +80,8 @@ def decode_scores(buf: bytes, offset: int = 0) -> Tuple[List[Tuple[int, int, np.
         magic, s, e, nc = _SC_HDR.unpack_from(buf, offset)
         if magic != SC_MAGIC:
             raise ValueError(f"bad score record at offset {offset}")
+        if s < 0 or e <= s or nc != 1:
+            raise ValueError("invalid scalar score range")
         n = (e - s) * nc
         end = offset + _SC_HDR.size + 4 * n
         if end > len(buf):
@@ -72,37 +91,18 @@ def decode_scores(buf: bytes, offset: int = 0) -> Tuple[List[Tuple[int, int, np.
     return out, offset
 
 
-def encode_completion(key: str, pos: int, t_ns: Optional[int] = None) -> bytes:
-    k = key.encode()
-    return _DONE_HDR.pack(len(k), int(pos), int(t_ns if t_ns is not None else time.monotonic_ns())) + k
-
-
-def decode_completions(buf: bytes, offset: int = 0) -> Tuple[List[Tuple[str, int, int]], int]:
-    out: List[Tuple[str, int, int]] = []
-    while offset + _DONE_HDR.size <= len(buf):
-        n, pos, t = _DONE_HDR.unpack_from(buf, offset)
-        end = offset + _DONE_HDR.size + n
-        if end > len(buf):
-            break
-        out.append((buf[offset + _DONE_HDR.size:end].decode(), pos, t))
-        offset = end
-    return out, offset
-
-
 class ShmSink:
     """Worker-side writer (TP rank 0). Append-only, one file per request and stream."""
 
-    COMPLETIONS = "_completions.bin"
-
     def __init__(self, root: str):
         self.root = root
-        os.makedirs(root, exist_ok=True)
+        os.makedirs(root, mode=0o700, exist_ok=True)
         self._fds: Dict[str, int] = {}
 
     def _fd(self, name: str) -> int:
         fd = self._fds.get(name)
         if fd is None:
-            fd = os.open(os.path.join(self.root, name), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            fd = os.open(os.path.join(self.root, name), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
             self._fds[name] = fd
         return fd
 
@@ -116,30 +116,12 @@ class ShmSink:
         self._write(f"{safe_key(key)}.pm", encode_pagemass(pos, row))
 
     def append_scores(self, key: str, start: int, end: int, rows: np.ndarray) -> None:
-        self._write(f"{safe_key(key)}.sc", encode_scores(start, end, rows))
-
-    def notify(self, key: str, pos: int) -> None:
-        self._write(self.COMPLETIONS, encode_completion(key, pos))
-
-    def retire(self, key: str) -> None:
-        for suffix in (".pm", ".sc"):
-            name = f"{safe_key(key)}{suffix}"
-            fd = self._fds.pop(name, None)
-            if fd is not None:
-                os.close(fd)
-            try:
-                os.unlink(os.path.join(self.root, name))
-            except FileNotFoundError:
-                pass
+        self._write(_score_file(key), encode_scores(start, end, rows))
 
     def retire_prefix(self, key: str) -> int:
         """Close and unlink every file of request ``key`` (its page mass and per-probe scores)."""
         prefix = f"{safe_key(key)}."
         names = {n for n in self._fds if n.startswith(prefix)}
-        try:
-            names |= {n for n in os.listdir(self.root) if n.startswith(prefix)}
-        except FileNotFoundError:
-            pass
         for name in names:
             fd = self._fds.pop(name, None)
             if fd is not None:
@@ -162,8 +144,6 @@ class ShmReader:
     def __init__(self, root: str):
         self.root = root
         self._offsets: Dict[str, int] = {}
-        self._done_offset = 0
-        self.delivered: Dict[str, int] = {}
 
     def _read_from(self, name: str, offset: int) -> bytes:
         try:
@@ -174,15 +154,6 @@ class ShmReader:
         except FileNotFoundError:
             return b""
 
-    def poll_completions(self) -> Dict[str, int]:
-        """Highest delivered position per request since the last poll."""
-        chunk = self._read_from(ShmSink.COMPLETIONS, self._done_offset)
-        recs, consumed = decode_completions(chunk, 0)
-        self._done_offset += consumed
-        for key, pos, _ in recs:
-            self.delivered[key] = max(self.delivered.get(key, -1), pos)
-        return dict(self.delivered)
-
     def pagemass(self, key: str) -> Tuple[List[int], List[np.ndarray]]:
         name = f"{safe_key(key)}.pm"
         off = self._offsets.get(name, 0)
@@ -191,7 +162,7 @@ class ShmReader:
         return pos, rows
 
     def scores(self, key: str) -> List[Tuple[int, int, np.ndarray]]:
-        name = f"{safe_key(key)}.sc"
+        name = _score_file(key)
         off = self._offsets.get(name, 0)
         recs, consumed = decode_scores(self._read_from(name, off), 0)
         self._offsets[name] = off + consumed
@@ -202,4 +173,3 @@ class ShmReader:
         prefix = f"{safe_key(key)}."
         for name in [n for n in self._offsets if n.startswith(prefix)]:
             del self._offsets[name]
-        self.delivered.pop(key, None)

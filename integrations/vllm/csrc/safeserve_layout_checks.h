@@ -9,6 +9,10 @@ namespace safeserve {
 
 constexpr int64_t kPageTokens = 16;
 
+inline bool float4_aligned(const void *ptr) {
+    return reinterpret_cast<uintptr_t>(ptr) % 16 == 0;
+}
+
 // kBlockN of the stock FlashAttention split-KV dispatch for a head dimension.
 inline int kblock_n_for_head_dim(int64_t head_dim) {
     return head_dim <= 64 ? 256 : (head_dim <= 128 ? 128 : 64);
@@ -34,6 +38,20 @@ inline const char *reducer_dims_error(int64_t L, int64_t B, int64_t H, int64_t T
     if (!fits_int32(T)) { return "max_tiles must be positive"; }
     if (PPT != 4 && PPT != 8) { return "pages per tile must be 4 (head_dim 256) or 8 (head_dim 128)"; }
     return nullptr;
+}
+
+// Shape checks take 64-bit tensor extents before any launch parameter narrowing.
+inline bool emitter_shape_ok(int64_t batch, int64_t heads, int64_t tiles, int64_t ppt,
+                             int64_t raw_b, int64_t raw_h, int64_t raw_t, int64_t raw_ppt,
+                             int64_t max_b, int64_t max_h, int64_t max_t) {
+    return raw_b == batch && raw_h == heads && raw_ppt == ppt && raw_t >= tiles &&
+           fits_int32(raw_t) && raw_b == max_b && raw_h == max_h && raw_t == max_t;
+}
+
+inline bool reducer_output_ok(int64_t rows, int64_t tiles, int64_t ppt, int64_t out_rows,
+                              int64_t out_pages, int64_t lengths) {
+    return rows == out_rows && rows == lengths && fits_int32(out_pages) &&
+           fits_int32(tiles) && (ppt == 4 || ppt == 8) && out_pages == tiles * ppt;
 }
 
 }  // namespace safeserve

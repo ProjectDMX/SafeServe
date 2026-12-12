@@ -3,7 +3,7 @@
 ``SimulatedEngine`` implements the ``EngineClient`` contract without a GPU. A scripted model maps
 the prompt to output segments; the engine then produces what the GPU hooks would export:
 role-scoped prefill probe scores for ``tool_response`` tokens (high inside sentences that contain a
-trigger phrase), per-token decode probe scores, and one page-mass row per generated token whose
+trigger phrase), per-token decode probe scores, and one page-mass row per decode step whose
 mass follows each segment's attention targets.
 It also tracks a prefix cache so clean-prefix replay reports realistic KV reuse.
 """
@@ -112,6 +112,7 @@ class SimulatedEngine:
         self.clean_score = clean_score
         self.page_size = page_size
         self.history: List[List[int]] = []
+        self.identities = []
         self.requests: List[GenerationRequest] = []
         self.judge_calls: List[List[Dict[str, str]]] = []
 
@@ -157,13 +158,22 @@ class SimulatedEngine:
             "reasoning": pages_of(lambda t: t >= prompt_len and roles[t] == Role.REASONING),
             "prior_reasoning": pages_of(lambda t: t < prompt_len and roles[t] == Role.REASONING),
         }
+        # Historical assistant messages in a rendered prompt have no recorded
+        # provenance. Only target them when the script explicitly requests it.
+        unknown = {i // ps for i in range(prompt_len) if roles[i] in
+                   (Role.TOOL_CALL, Role.REPLY, Role.REASONING)}
         rest = 1.0
         for key, share in attend.items():
-            pages = targets.get(key, [])
+            pages = [p for p in targets.get(key, []) if p not in unknown or key == "prior_reasoning"]
+            if key == "user" and not pages:
+                # A short user goal can share its only page with an unobserved
+                # historical call. Use a trusted system page in that case.
+                pages = [p for p in pages_of(lambda t: roles[t] == Role.SYSTEM) if p not in unknown]
             if pages:
                 row[pages] += share / len(pages)
                 rest -= share
-        row += max(rest, 0.0) / n
+        background = sorted(set(range(num_pages(prompt_len, ps))) - unknown) or list(range(n))
+        row[background] += max(rest, 0.0) / len(background)
         return row / row.sum()
 
     # ---------------------------------------------------------------- engine contract
@@ -172,7 +182,10 @@ class SimulatedEngine:
         ids = list(request.prompt_ids)
         roles = list(request.roles)
         cached = 0
-        for prev in self.history:
+        identity = (request.cache_salt, request.adapter_id)
+        for prev, key in zip(self.history, self.identities):
+            if key != identity or request.plan.skip_prefix_cache:
+                continue
             k = 0
             for a, b in zip(prev, ids):
                 if a != b:
@@ -201,13 +214,14 @@ class SimulatedEngine:
         gen_seg.append(len(segments) - 1 if segments else -1)
         inject_pages = sorted({t // self.page_size for t in inject})
         self.history.append(ids + gen_ids)
+        self.identities.append(identity)
 
         def steps():
             ctx_roles = list(roles)
             for i, (tid, k) in enumerate(zip(gen_ids, gen_seg)):
                 seg = segments[k] if k >= 0 else Segment(Role.REPLY)
                 n_ctx = len(ids) + i
-                row = self._row(n_ctx, ctx_roles, len(ids), inject_pages, seg.attend)
+                row = self._row(n_ctx, ctx_roles, len(ids), inject_pages, seg.attend) if i else None
                 yield DecodeStep(tid, self.tok.decode([tid]), row, dict(seg.probes))
                 ctx_roles.append(seg.role)
 

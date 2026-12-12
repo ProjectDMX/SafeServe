@@ -18,102 +18,30 @@ The kernel reads the same paged caches as the stock QSA kernels of BigRabbit and
 (``[num_blocks, block_size, H_kv, D]``, BF16 or INT8 with per-(token, head) ``k_scale`` /
 ``v_scale`` of shape ``[num_blocks, block_size, H_kv]``) and picks its split-K count with the
 same rule as BigRabbit's dispatcher (``qsa_num_splits``).
-
-``reference_page_mass`` and ``reference_group_reduce`` are NumPy references used by the CPU tests.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, Sequence, Tuple
+from typing import Optional, Sequence
 
-import numpy as np
+import os
 
 try:
     import torch
+except ImportError:
+    torch = None
+
+try:
     import triton
     import triton.language as tl
 
     HAVE_TRITON = True
 except ImportError:  # CPU-only environments use the NumPy references
-    torch = triton = tl = None  # type: ignore[assignment]
+    triton = tl = None  # type: ignore[assignment]
     HAVE_TRITON = False
 
 PAGE = 16
 GROUP = 4
-LOG2E = 1.4426950408889634
-
-
-# ------------------------------------------------------------------------ NumPy reference
-def reference_page_mass(q: np.ndarray, k: np.ndarray, indices: np.ndarray, page: int = PAGE) -> np.ndarray:
-    """Exact head-averaged page mass of sparse attention for one layer.
-
-    ``q[rows, H, D]``, ``k[rows, n_ctx, H_kv, D]`` (per-row logical keys), ``indices[rows, topk]``
-    logical token ids (``-1`` = unused). Returns ``[rows, ceil(n_ctx / page)]``.
-    """
-    rows, h, d = q.shape
-    n_ctx, h_kv = k.shape[1], k.shape[2]
-    g = h // h_kv
-    out = np.zeros((rows, (n_ctx + page - 1) // page))
-    for r in range(rows):
-        sel = indices[r][indices[r] >= 0]
-        for head in range(h):
-            s = k[r, sel, head // g] @ q[r, head] / np.sqrt(d)
-            p = np.exp(s - s.max())
-            p /= p.sum()
-            np.add.at(out[r], sel // page, p / h)
-    return out
-
-
-def emulate_kernel_layer(q: np.ndarray, k: np.ndarray, indices: np.ndarray, num_splits: int = 1,
-                         block_n: int = 16) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """What the observing kernel stores for one layer: ``group_raw``, ``tile_max`` and the final LSE."""
-    rows, h, d = q.shape
-    h_kv = k.shape[2]
-    g = h // h_kv
-    topk = indices.shape[1]
-    tiles = (topk + block_n - 1) // block_n
-    raw = np.zeros((rows, h, tiles * (block_n // GROUP)))
-    tmax = np.full((rows, h, tiles), -1e20)
-    lse = np.full((rows, h), -np.inf)
-    scale = LOG2E / np.sqrt(d)
-    for r in range(rows):
-        for head in range(h):
-            parts = []
-            for sp in range(num_splits):
-                m, z = -1e20, 0.0
-                for t in range(sp * tiles // num_splits, (sp + 1) * tiles // num_splits):
-                    cols = indices[r, t * block_n:(t + 1) * block_n]
-                    cols = np.pad(cols, (0, block_n - cols.shape[0]), constant_values=-1)
-                    valid = cols >= 0
-                    s = np.where(valid, k[r, np.maximum(cols, 0), head // g] @ q[r, head] * scale, -1e20)
-                    m_new = max(m, s.max())
-                    p = np.where(valid, np.exp2(s - m_new), 0.0)
-                    raw[r, head, t * 4:(t + 1) * 4] = p.reshape(4, GROUP).sum(axis=1)
-                    tmax[r, head, t] = m_new
-                    z = z * np.exp2(m - m_new) + p.sum()
-                    m = m_new
-                if z > 0:
-                    parts.append(m + np.log2(z))
-            if parts:
-                big = max(parts)
-                lse[r, head] = big + np.log2(sum(np.exp2(x - big) for x in parts))
-    return raw, tmax, lse
-
-
-def reference_group_reduce(raw: np.ndarray, tmax: np.ndarray, lse: np.ndarray, indices: np.ndarray,
-                           n_pages: int, n_layers: int = 1, page: int = PAGE) -> np.ndarray:
-    """NumPy version of the epilogue: rescale group sums and scatter into logical pages."""
-    rows, h, n_groups = raw.shape
-    out = np.zeros((rows, n_pages))
-    for r in range(rows):
-        for grp in range(n_groups):
-            col = grp * GROUP
-            if col >= indices.shape[1] or indices[r, col] < 0:
-                continue
-            tile = grp // (16 // GROUP)
-            w = np.where(np.isfinite(lse[r]), np.exp2(tmax[r, :, tile] - lse[r]), 0.0)
-            out[r, indices[r, col] // page] += float((raw[r, :, grp] * w).sum()) / (h * n_layers)
-    return out
 
 
 # ---------------------------------------------------------------------------- Triton
@@ -163,7 +91,7 @@ if HAVE_TRITON:
             ppage = tl.load(block_table_ptr + safe_req.to(tl.int64) * stride_bt_req + tl.minimum(lpage, TABLE_WIDTH - 1),
                             mask=valid, other=-1)
             valid &= (ppage >= 0) & (ppage < num_cache_blocks)
-            pp = tl.maximum(ppage, 0).to(tl.int64)
+            pp = tl.where(valid, ppage, 0).to(tl.int64)
             off = safe_tok % KV_BLOCK
             k = tl.load(k_ptr + pp[None, :] * stride_k_block + off[None, :] * stride_k_token
                         + kv_head * stride_k_head + d_off[:, None], mask=valid[None, :], other=0.0)
@@ -238,15 +166,30 @@ if HAVE_TRITON:
         tok = tl.load(indices_ptr + layer * stride_idx_l + row * stride_idx_r + col, mask=col < TOPK, other=-1)
         page = tok // PAGE_SIZE
         ok = (col < TOPK) & (tok >= 0) & (page < max_pages)
+        # Check actual groups on device too, including graph replays. Poison
+        # a malformed row so no partial, apparently normalized row can escape.
+        aligned = (tok == -1) | ((tok >= 0) & (tok % 4 == 0))
+        padding = tok == -1
+        for j in tl.static_range(1, 4):
+            other = tl.load(indices_ptr + layer * stride_idx_l + row * stride_idx_r + col + j,
+                            mask=col + j < TOPK, other=-1)
+            # vLLM compacts the open group immediately after the full
+            # groups. The last 1-3 lanes may be padding even mid-buffer.
+            aligned &= (other == -1) | ((~padding) & (other == tok + j))
+            padding |= other == -1
         lr = layer * stride_ws_l + row * NUM_Q_HEADS + h_off
         lse = tl.load(lse_ptr + lr, mask=h_ok, other=-float("inf"))
         tmax = tl.load(tile_max_ptr + lr * NUM_TILES + tile, mask=h_ok, other=-1.0e20)
         # Algorithm 1, line 11: rescale by 2^(m - LSE) and average over heads and layers.
         w = tl.where(h_ok & (lse > -float("inf")), tl.math.exp2(tmax - lse), 0.0) / (NUM_Q_HEADS * N_LAYERS)
         raw = tl.load(group_raw_ptr + lr[:, None] * (NUM_TILES * 4) + grp[None, :],
-                      mask=h_ok[:, None] & ok[None, :], other=0.0)
+                      mask=h_ok[:, None], other=0.0)
         mass = tl.sum(raw * w[:, None], axis=0)
-        tl.atomic_add(pm_ptr + row * stride_pm_r + tl.where(ok, page, 0), mass, mask=ok)
+        # Invalid table entries already have zero probability. A valid
+        # contribution outside the output buffer must invalidate the row.
+        aligned &= ok | (mass == 0.0)
+        mass = tl.where(aligned, mass, float("nan"))
+        tl.atomic_add(pm_ptr + row * stride_pm_r + tl.where(ok, page, 0), mass, mask=ok | (~aligned))
 
 
 @dataclass
@@ -257,16 +200,65 @@ class QSAPageMassWorkspace:
     tile_max: "torch.Tensor"    # [L, max_rows, H, tiles]
     lse: "torch.Tensor"         # [L, max_rows, H] (log2 domain)
     page_mass: "torch.Tensor"   # [max_rows, max_pages]
+    topk: int
 
     @classmethod
     def allocate(cls, n_layers: int, max_rows: int, num_q_heads: int, topk: int, max_pages: int,
                  device: "torch.device") -> "QSAPageMassWorkspace":
+        if min(n_layers, max_rows, num_q_heads, max_pages) <= 0 or not supported_layout(topk):
+            raise ValueError("invalid QSA workspace dimensions")
         tiles = (topk + 15) // 16
         f32 = dict(dtype=torch.float32, device=device)
         return cls(torch.zeros((n_layers, max_rows, num_q_heads, tiles * 4), **f32),
                    torch.full((n_layers, max_rows, num_q_heads, tiles), -1.0e20, **f32),
                    torch.full((n_layers, max_rows, num_q_heads), float("-inf"), **f32),
-                   torch.zeros((max_rows, max_pages), **f32))
+                   torch.zeros((max_rows, max_pages), **f32), topk)
+
+
+def supported_layout(width, *configs):
+    """The epilogue assigns one aligned four-token group to a logical page."""
+    # vLLM reserves GROUP - 1 extra columns for the causal tail.
+    if width <= 0 or width % GROUP not in (0, GROUP - 1):
+        return False
+    for cfg in configs:
+        for attr in ("qsa_group_size", "index_group_size", "group_size", "compression_ratio",
+                     "compress_ratio", "indexer_compress_ratio", "qsa_compression_ratio"):
+            value = getattr(cfg, attr, None)
+            if value is not None and value != GROUP:
+                return False
+    return True
+
+
+def _tensor(t, dims, device, dtypes, *, dense=False):
+    if (not isinstance(t, torch.Tensor) or t.ndim != dims or min(t.shape) < 1
+            or t.device != device or t.dtype not in dtypes or t.stride(-1) != 1
+            or (dense and not t.is_contiguous())):
+        raise ValueError("unsupported QSA tensor shape, device, dtype or stride")
+
+
+def _workspace(ws, device, rows, h, topk, layer):
+    for t, rank in ((ws.group_raw, 4), (ws.tile_max, 4), (ws.lse, 3), (ws.page_mass, 2)):
+        _tensor(t, rank, device, (torch.float32,), dense=True)
+    layers, capacity, heads = ws.lse.shape
+    tiles = (topk + 15) // 16
+    if (not 0 <= layer < layers or not 0 < rows <= capacity or h != heads or topk != ws.topk
+            or ws.group_raw.shape != (*ws.lse.shape, tiles * 4)
+            or ws.tile_max.shape != (*ws.lse.shape, tiles) or ws.page_mass.shape[0] != capacity):
+        raise ValueError("inconsistent QSA workspace")
+
+
+def _indices(idx, device, rows, topk):
+    _tensor(idx, 2, device, (torch.int32,))
+    if idx.shape[0] < rows or idx.shape[1] != topk or not supported_layout(topk):
+        raise ValueError("invalid QSA index dimensions")
+    if device.type == "cpu":
+        padded = torch.nn.functional.pad(idx[:rows], (0, -topk % GROUP), value=-1)
+        groups = padded.reshape(-1, GROUP)
+        first = groups[:, :1]
+        padding = groups == -1
+        aligned = (first >= 0) & (first % GROUP == 0) & (groups == first + torch.arange(GROUP))
+        if not bool((padding | (aligned & (padding.cumsum(1) == 0))).all()):
+            raise ValueError("misaligned QSA group")
 
 
 def qsa_num_splits(rows: int, kv_heads: int, topk: int, block_n: int = 16) -> int:
@@ -288,23 +280,42 @@ def qsa_attention_pagemass(q: "torch.Tensor", k_cache: "torch.Tensor", v_cache: 
     ``k_scale/v_scale[num_blocks, kv_block, H_kv]``), ``indices[rows, topk]``. ``num_splits``
     defaults to the engine's own split-K rule.
     """
-    if not HAVE_TRITON:
-        raise RuntimeError("Triton is required for QSA page-mass capture")
+    device = q.device
+    _tensor(q, 3, device, (torch.bfloat16, torch.float16, torch.float32))
+    _tensor(out, 3, device, (q.dtype,), dense=True)
+    _tensor(k_cache, 4, device, (q.dtype, torch.int8))
+    _tensor(v_cache, 4, device, (k_cache.dtype,))
+    _tensor(block_table, 2, device, (torch.int32,))
+    _tensor(token_to_req, 1, device, (torch.int32,))
+    _tensor(indices, 2, device, (torch.int32,))
     rows, h, d = q.shape
+    if (out.shape != q.shape or k_cache.shape != v_cache.shape or k_cache.shape[-1] != d
+            or h % k_cache.size(2) or d not in (16, 32, 64, 128, 256) or token_to_req.numel() < rows):
+        raise ValueError("invalid QSA grouped-query, KV or output shape")
+    _indices(indices, device, rows, indices.shape[1])
+    if ws is not None:
+        _workspace(ws, device, rows, h, indices.shape[1], layer_slot)
+    # Let the same masked loads handle padded requests and invalid table
+    # entries on the device and in the CPU interpreter.
     h_kv = k_cache.shape[2]
     topk = indices.shape[1]
     tiles = (topk + 15) // 16
     if num_splits is None:
         num_splits = qsa_num_splits(rows, h_kv, topk)
-    num_splits = max(1, min(num_splits, tiles))
+    if type(num_splits) is not int or not 1 <= num_splits <= tiles:
+        raise ValueError("invalid split count")
     int8 = k_cache.dtype == torch.int8
     if int8:
         if k_scale is None or v_scale is None or k_scale.shape != k_cache.shape[:3] or v_scale.shape != k_cache.shape[:3]:
             raise ValueError("an INT8 QSA cache needs k_scale / v_scale of shape [num_blocks, block_size, H_kv]")
-        if k_scale.stride(2) != 1 or v_scale.stride(2) != 1:
-            raise ValueError("QSA scales must be contiguous over heads")
+        for scale in (k_scale, v_scale):
+            _tensor(scale, 3, device, (torch.float32, torch.float16, torch.bfloat16))
     else:
-        k_scale = v_scale = q  # unused pointers (INT8 is a compile-time branch)
+        if k_scale is not None or v_scale is not None:
+            raise ValueError("unexpected scales on floating point cache")
+        k_scale = v_scale = q
+    if not HAVE_TRITON or (not q.is_cuda and os.getenv("TRITON_INTERPRET") != "1"):
+        raise ValueError("QSA Triton requires CUDA tensors or the CPU interpreter")
     part_out = torch.empty((num_splits, rows, h, d), dtype=torch.float32, device=q.device)
     part_lse = torch.empty((num_splits, rows, h), dtype=torch.float32, device=q.device)
     observe = ws is not None
@@ -334,7 +345,15 @@ def qsa_attention_pagemass(q: "torch.Tensor", k_cache: "torch.Tensor", v_cache: 
 def finalize_page_mass(ws: QSAPageMassWorkspace, indices: Sequence["torch.Tensor"], rows: int,
                        n_pages: int) -> "torch.Tensor":
     """Step-end epilogue over all monitored layers; returns ``page_mass[:rows, :n_pages]``."""
+    device = ws.group_raw.device
     n_layers, _, h, n_groups = ws.group_raw.shape
+    _workspace(ws, device, rows, h, ws.topk, 0)
+    if len(indices) != n_layers or not 0 < n_pages <= ws.page_mass.size(1):
+        raise ValueError("invalid QSA layer or page count")
+    for layer_idx in indices:
+        _indices(layer_idx, device, rows, ws.topk)
+    if not HAVE_TRITON or (device.type != "cuda" and os.getenv("TRITON_INTERPRET") != "1"):
+        raise ValueError("Triton requires CUDA tensors or the CPU interpreter")
     idx = torch.stack([i[:rows] for i in indices]).contiguous()
     pm = ws.page_mass[:rows, :n_pages]
     pm.zero_()

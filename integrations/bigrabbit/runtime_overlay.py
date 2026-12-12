@@ -25,6 +25,7 @@ import contextvars
 import importlib.abc
 import os
 import re
+import secrets
 import sys
 import threading
 import time
@@ -60,13 +61,15 @@ class OverlayConfig:
 
 
 def uid_from_rid(rid) -> Optional[int]:
-    m = re.search(r"(\d+)$", str(rid))
+    m = re.fullmatch(r"(?:(?:chat)?cmpl-)?(0|[1-9][0-9]{0,18})", str(rid))
     return int(m.group(1)) if m else None
 
 
 # ---------------------------------------------------------------------------- host store
 @dataclass
 class _Entry:
+    owner: str = ""
+    failed: bool = False
     rows: Dict[int, np.ndarray] = field(default_factory=dict)
     nbytes: int = 0
     opted: bool = False
@@ -95,9 +98,11 @@ class PageMassStore:
             self._drop(next(iter(self._e)))
             self.stats["evicted"] += 1
 
-    def opt_in(self, uid: int) -> None:
+    def opt_in(self, uid: int, owner: str = "") -> None:
         with self._lock:
-            e = self._e.setdefault(uid, _Entry(updated=self.clock()))
+            if uid in self._e:
+                raise ValueError("duplicate BigRabbit request id")
+            e = self._e[uid] = _Entry(owner=owner, updated=self.clock())
             e.opted = True
             self._e.move_to_end(uid)
             self._enforce_caps()
@@ -132,11 +137,12 @@ class PageMassStore:
             self.stats["rows_recorded"] += n
         return n
 
-    def complete(self, uid: int) -> None:
+    def complete(self, uid: int, failed: bool = False) -> None:
         with self._lock:
             e = self._e.get(uid)
             if e is not None:
                 e.completed_at = self.clock()
+                e.failed = failed
         self.sweep()
 
     def sweep(self) -> None:
@@ -146,14 +152,16 @@ class PageMassStore:
                 self._drop(uid)
                 self.stats["expired"] += 1
 
-    def unregister(self, uid: int) -> bool:
+    def unregister(self, uid: int, owner: str = "") -> bool:
         """Drop a request's registration and buffered rows."""
         with self._lock:
-            found = uid in self._e
+            entry = self._e.get(uid)
+            if entry is None or not secrets.compare_digest(entry.owner, owner):
+                return False
             self._drop(uid)
-            return found
+            return True
 
-    def snapshot(self, uid: int, pop: bool = True) -> Tuple[List[int], Optional[np.ndarray], bool, bool]:
+    def snapshot(self, uid: int, pop: bool = True, owner: str = "") -> Tuple[List[int], Optional[np.ndarray], bool, bool]:
         """``(positions, page_mass[n, max_pages] fp16, found, complete)``.
 
         ``pop`` hands the buffered rows to the caller. A request still decoding keeps its opt-in
@@ -162,7 +170,7 @@ class PageMassStore:
         with self._lock:
             self.stats["fetches"] += 1
             e = self._e.get(uid)
-            if e is None:
+            if e is None or e.failed or not secrets.compare_digest(e.owner, owner):
                 return [], None, False, False
             rows = e.rows
             if pop:
@@ -234,21 +242,15 @@ def map_rows(n_rows: int, positions: Sequence[int], query_requests: Optional[Seq
 
 
 class EpochTracker:
-    """Accept a host read only when the device-side producer epoch advanced since the last read.
-
-    The finalize kernel bumps a device counter on every observing step, including CUDA-graph replays,
-    so a step that skipped capture can never republish an older step's buffer.
-    """
+    """Validate a device counter and layer records reset for this forward."""
 
     def __init__(self):
-        self.last = 0
         self.stale = 0
 
-    def consume(self, epoch: int) -> bool:
-        if int(epoch) <= self.last:
+    def complete(self, epoch, hits, rows, layers, n):
+        if n <= 0 or epoch != layers or hits != [1] * layers or rows != [n] * layers:
             self.stale += 1
             return False
-        self.last = int(epoch)
         return True
 
 
@@ -303,11 +305,12 @@ class Overlay:
     def __init__(self, cfg: Optional[OverlayConfig] = None):
         self.cfg = cfg or OverlayConfig.from_env()
         self.slots = {layer: i for i, layer in enumerate(self.cfg.layers)}
-        self.last_layer = max(self.cfg.layers)
+        if not self.slots or len(self.slots) != len(self.cfg.layers):
+            raise ValueError("expected distinct monitored layers")
         self.store = PageMassStore(self.cfg.max_requests, self.cfg.max_bytes, self.cfg.ttl_s)
         self.epoch = EpochTracker()
         self.backend = None
-        self.pending_optin: "contextvars.ContextVar[bool]" = contextvars.ContextVar("safeserve_optin", default=False)
+        self.pending_optin = contextvars.ContextVar("safeserve_optin", default=None)
         self.stats: Dict[str, float] = {"steps_observed": 0, "steps_skipped": 0, "rows_dropped": 0, "copy_ms": 0.0}
 
     # --- bigrabbit.attention.qsa_sparse
@@ -322,6 +325,9 @@ class Overlay:
 
         def __init__(self, config):
             orig_init(self, config)
+            ov.backend = None
+            if not Q.supported_layout(self.select_width, self, config):
+                return
             ov.backend = self
             n_heads = local_q_heads(config, self)
             n_layers = len(ov.cfg.layers)
@@ -330,10 +336,13 @@ class Overlay:
             self._ss_indices = torch.full((n_layers, ov.cfg.max_rows, self.select_width), -1,
                                           dtype=torch.int32, device=self.device)
             self._ss_epoch = torch.zeros(1, dtype=torch.int64, device=self.device)
-            self._ss_rows = torch.zeros(1, dtype=torch.int64, device=self.device)
+            self._ss_hits = torch.zeros(n_layers, dtype=torch.int32, device=self.device)
+            self._ss_rows = torch.zeros(n_layers, dtype=torch.int32, device=self.device)
             self._ss_active, self._ss_kind = False, "prefill"
 
         def attend(self, q, indices, md, layer_id, *, shared=False):
+            if not hasattr(self, "_ss_ws") or shared:
+                return orig_attend(self, q, indices, md, layer_id, shared=shared)
             slot = ov.slots.get(layer_id)
             capturing = torch.cuda.is_current_stream_capturing()
             kind = "decode" if capturing else self._ss_kind
@@ -341,16 +350,18 @@ class Overlay:
             if (slot is None or not (capturing or self._ss_active) or kind not in ("decode", "verify")
                     or rows > ov.cfg.max_rows or self.kvcache.residency is not None):
                 return orig_attend(self, q, indices, md, layer_id, shared=shared)
+            try:
+                out = Q.qsa_attention_pagemass(q, self.kvcache.k_cache(layer_id), self.kvcache.v_cache(layer_id),
+                                               indices, md.block_table, md.token_to_req, torch.empty_like(q),
+                                               ws=self._ss_ws, layer_slot=slot,
+                                               k_scale=self.kvcache.k_scale(layer_id),
+                                               v_scale=self.kvcache.v_scale(layer_id))
+            except ValueError:
+                return orig_attend(self, q, indices, md, layer_id, shared=shared)
             self._ss_indices[slot, :rows].copy_(indices[:rows])
-            out = Q.qsa_attention_pagemass(q, self.kvcache.k_cache(layer_id), self.kvcache.v_cache(layer_id),
-                                           indices, md.block_table, md.token_to_req, torch.empty_like(q),
-                                           ws=self._ss_ws, layer_slot=slot,
-                                           k_scale=self.kvcache.k_scale(layer_id),
-                                           v_scale=self.kvcache.v_scale(layer_id))
-            if layer_id == ov.last_layer:
-                Q.finalize_page_mass(self._ss_ws, list(self._ss_indices), rows, ov.cfg.max_pages)
-                self._ss_rows.fill_(rows)
-                self._ss_epoch.add_(1)
+            self._ss_hits[slot].add_(1)
+            self._ss_rows[slot].fill_(rows)
+            self._ss_epoch.add_(1)
             return out
 
         B.__init__, B.attend, B._safeserve_patched = __init__, attend, True
@@ -378,14 +389,26 @@ class Overlay:
             kind = kind_of(batch)
             be._ss_kind = kind
             be._ss_active = any(ov.store.is_opted(int(getattr(r, "uid", -1))) for r in getattr(batch, "reqs", ()))
-            logits = orig(self, batch)
-            if not be._ss_active or kind not in ("decode", "verify") or torch.cuda.is_current_stream_capturing():
+            active = be._ss_active and kind == "decode" and not torch.cuda.is_current_stream_capturing()
+            if active:
+                # Reset on the same stream immediately before this eager/graph forward.
+                be._ss_hits.zero_()
+                be._ss_rows.zero_()
+                be._ss_epoch.zero_()
+            try:
+                logits = orig(self, batch)
+            finally:
+                be._ss_active = False
+            if not active:
                 ov.stats["steps_skipped"] += 1
                 return logits
             t0 = time.perf_counter()
-            if not ov.epoch.consume(int(be._ss_epoch.item())):
+            from . import qsa_pagemass as Q
+            n = int(batch.positions.shape[0])
+            if not ov.epoch.complete(int(be._ss_epoch.item()), be._ss_hits.tolist(), be._ss_rows.tolist(),
+                                     len(ov.slots), n):
                 return logits
-            n = min(int(be._ss_rows.item()), int(batch.positions.shape[0]))
+            Q.finalize_page_mass(be._ss_ws, list(be._ss_indices), n, ov.cfg.max_pages)
             qr = getattr(batch, "query_requests_device", None)
             res = map_rows(n, batch.positions[:n].tolist(), qr[:n].tolist() if qr is not None else None,
                            len(batch.reqs), kind, int(getattr(batch, "decode_size", 0)))
@@ -411,16 +434,25 @@ class Overlay:
         orig = E.submit
 
         def submit(self, input_ids, sampling_params, on_event, *, prepare=None):
-            if ov.pending_optin.get():
+            owner = ov.pending_optin.get()
+            registered = []
+            if owner:
                 inner = prepare
 
                 def prepare(request_id, _inner=inner):
                     uid = uid_from_rid(request_id)
-                    if uid is not None:
-                        ov.store.opt_in(uid)
+                    if uid is None:
+                        raise ValueError("unsupported BigRabbit request id")
+                    ov.store.opt_in(uid, owner)
+                    registered.append(uid)
                     if _inner is not None:
                         _inner(request_id)
-            return orig(self, input_ids, sampling_params, on_event, prepare=prepare)
+            try:
+                return orig(self, input_ids, sampling_params, on_event, prepare=prepare)
+            except BaseException:
+                for uid in registered:
+                    ov.store.unregister(uid, owner)
+                raise
 
         E.submit, E._safeserve_patched = submit, True
 
@@ -432,7 +464,12 @@ class Overlay:
         orig_generate, orig_complete = D.generate, D._complete
 
         async def generate(self, request, body, *, chat):
-            token = ov.pending_optin.set(request.headers.get("x-safeserve-pagemass") == "1")
+            owner = None
+            if request.headers.get("x-safeserve-pagemass") == "1":
+                owner = request.headers.get("x-safeserve-owner", "")
+                if not re.fullmatch("[a-f0-9]{64}", owner):
+                    raise ValueError("missing SafeServe request owner")
+            token = ov.pending_optin.set(owner)
             try:
                 return await orig_generate(self, request, body, chat=chat)
             finally:
@@ -441,7 +478,7 @@ class Overlay:
         def _complete(self, rid, failed=False):
             uid = uid_from_rid(rid)
             if uid is not None:
-                ov.store.complete(uid)
+                ov.store.complete(uid, failed)
             return orig_complete(self, rid, failed=failed)
 
         D.generate, D._complete, D._safeserve_patched = generate, _complete, True
@@ -451,12 +488,12 @@ class Overlay:
         return {**self.stats, **self.store.summary(), "stale_epochs": self.epoch.stale,
                 "layers": list(self.cfg.layers), "page_size": PAGE}
 
-    def pagemass_payload(self, rid: str, pop: bool = True) -> Tuple[Dict[str, object], int]:
+    def pagemass_payload(self, rid: str, pop: bool = True, owner: str = "") -> Tuple[Dict[str, object], int]:
         uid = uid_from_rid(rid)
         if uid is None:
             return {"error": f"bad request_id {rid!r}"}, 400
         self.store.sweep()
-        positions, mat, found, complete = self.store.snapshot(uid, pop=pop)
+        positions, mat, found, complete = self.store.snapshot(uid, pop=pop, owner=owner)
         return {
             "request_id": rid, "found": found, "complete": complete, "page_size": PAGE,
             "positions": positions, "shape": list(mat.shape) if mat is not None else [0, 0], "dtype": "float16",
@@ -468,14 +505,15 @@ class Overlay:
 
         async def get_pagemass(request):
             body, status = self.pagemass_payload(request.query_params.get("request_id", ""),
-                                                 request.query_params.get("pop", "1") != "0")
+                                                 request.query_params.get("pop", "1") != "0",
+                                                 request.headers.get("x-safeserve-owner", ""))
             return JSONResponse(body, status_code=status)
 
         async def delete_pagemass(request):
             uid = uid_from_rid(request.query_params.get("request_id", ""))
             if uid is None:
                 return JSONResponse({"error": "bad request_id"}, status_code=400)
-            return JSONResponse({"found": self.store.unregister(uid)})
+            return JSONResponse({"found": self.store.unregister(uid, request.headers.get("x-safeserve-owner", ""))})
 
         async def get_stats(request):
             return JSONResponse(self.summary())
@@ -510,7 +548,9 @@ class Overlay:
 def decode_payload(payload: Dict[str, object]) -> Tuple[List[int], np.ndarray]:
     """Client side: turn a ``/v1/safeserve/pagemass`` response into ``(positions, page_mass)``."""
     shape = tuple(payload["shape"])
-    raw = base64.b64decode(payload["page_mass_b64"]) if payload["page_mass_b64"] else b""
+    if len(shape) != 2 or shape[0] != len(payload["positions"]) or payload["dtype"] != "float16":
+        raise ValueError("invalid page-mass payload")
+    raw = base64.b64decode(payload["page_mass_b64"], validate=True) if payload["page_mass_b64"] else b""
     return list(payload["positions"]), np.frombuffer(raw, dtype=np.float16).reshape(shape).astype(np.float32)
 
 

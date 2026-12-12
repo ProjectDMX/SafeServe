@@ -75,7 +75,7 @@ class OutputGate:
         return self._release()
 
     def approve(self, upto: int) -> str:
-        """Release everything up to buffer offset ``upto`` (a segment's verdict was ALLOW)."""
+        """Approve the prefix through buffer offset ``upto`` (a segment's verdict was ALLOW)."""
         self._approved = max(self._approved, min(upto, len(self._text)))
         if self._hold_from is not None and self._hold_from < self._approved:
             self._hold_from = None
@@ -83,7 +83,7 @@ class OutputGate:
 
     def _release(self) -> str:
         if self.mode == "turn":
-            limit = self._approved
+            return ""
         else:
             if self._hold_from is None:
                 m = ATOM_START_RE.search(self._text, max(self._approved, self._released))

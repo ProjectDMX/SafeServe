@@ -72,40 +72,58 @@ def apply_upstream_fixes(src: Path) -> None:
         path = src / name
         text = path.read_text()
         start = text.find(FIX_SCOPE[name]) if name in FIX_SCOPE else 0
-        at = text.find(old, max(start, 0)) if start >= 0 else -1
-        if at >= 0:
+        if start < 0 or (name in FIX_SCOPE and text.count(FIX_SCOPE[name]) != 1):
+            raise RuntimeError(f"{name}: missing or ambiguous patch scope")
+        end = text.find("\n}", start) if name in FIX_SCOPE else -1
+        scope = text[start:end if end >= 0 else None]
+        if scope.count(new) + scope.count(old) != 1:
+            raise RuntimeError(f"{name}: unsupported or ambiguous upstream revision")
+        if old in scope:
+            at = start + scope.index(old)
             path.write_text(text[:at] + new + text[at + len(old):])
             print(f"[safeserve] applied split-KV fix to {name}")
 
 
 def patch_flash_h(text: str) -> str:
     m = PARAMS_ANCHOR.search(text)
-    if m is None or "safeserve_pm_raw_ptr" in text:
+    if len(PARAMS_ANCHOR.findall(text)) != 1 or "safeserve_pm_raw_ptr" in text:
         raise RuntimeError("flash.h: Flash_fwd_params anchor not found (or already patched)")
     return text[: m.end() + 1] + PARAMS_FIELDS.format(indent=m.group(1)) + text[m.end() + 1:]
 
 
 def patch_flash_fwd_kernel(text: str, emitter: str) -> str:
     m = SPLITKV_FN.search(text)
-    if m is None or "safeserve_emit_pagemass" in text:
+    if len(SPLITKV_FN.findall(text)) != 1 or "safeserve_emit_pagemass" in text:
         raise RuntimeError("flash_fwd_kernel.h: split-KV kernel not found (or already patched)")
     decl = text.rfind("template", 0, m.start())
-    body = text[m.start():]
+    end = text.find("\n}", m.end())
+    if decl < 0 or end < 0:
+        raise RuntimeError("unsupported split-KV definition")
+    body = text[m.start():end + 1]
     sites = list(RESCALE_SITE.finditer(body))
     if len(sites) != 2:
         raise RuntimeError(f"expected 2 softmax_rescale_o sites in the split-KV kernel, found {len(sites)}")
     for s in reversed(sites):
         body = body[: s.end()] + EMIT_CALL + body[s.end():]
     head = text[:decl] + emitter + "\n" + text[decl:m.start()]
-    return head + body
+    return head + body + text[end + 1:]
 
 
 def stage(flash_src: Path, stage_dir: Path) -> Path:
     if not (flash_src / "src" / "flash_fwd_kernel.h").is_file():
         raise FileNotFoundError(f"{flash_src} is not a FlashAttention csrc/flash_attn tree")
-    if stage_dir.exists():
+    source, target = flash_src.resolve(), stage_dir.resolve()
+    if (stage_dir.name in ("", ".", "..") or stage_dir.is_symlink() or source == target or target in source.parents or source in target.parents
+            or target == CSRC or target in CSRC.parents):
+        raise ValueError("unsafe staging directory")
+    marker = stage_dir / ".safeserve-stage"
+    if stage_dir.exists() and any(stage_dir.iterdir()):
+        if marker.is_symlink() or not marker.is_file() or marker.read_text() != str(target):
+            raise ValueError("refusing to replace an unowned directory")
         shutil.rmtree(stage_dir)
-    shutil.copytree(flash_src, stage_dir)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    marker.write_text(str(target))
+    shutil.copytree(flash_src, stage_dir, dirs_exist_ok=True)
     src = stage_dir / "src"
     (src / "flash.h").write_text(patch_flash_h((src / "flash.h").read_text()))
     kernel = src / "flash_fwd_kernel.h"

@@ -10,7 +10,7 @@
   failing closed on malformed output.
 * ``replay`` replaces the attributed ``tool_response`` spans and derived ``reasoning`` spans with a
   short placeholder, leaving trusted tokens and role delimiters intact. The engine's prefix cache
-  then reuses every KV block before the earliest edited token. KV entries are never edited in place.
+  may reuse complete physical blocks before the earliest edit. KV entries are never edited in place.
 """
 from __future__ import annotations
 
@@ -177,7 +177,7 @@ class ActionExecutor:
 
     # ------------------------------------------------------------------------ replay
     def plan_replay(self, state: SessionState, prompt_len: int, pages: Sequence[int],
-                    derived_pages: Sequence[int] = ()) -> ReplayPlan:
+                    derived_pages: Sequence[int] = (), flagged_tokens: Optional[frozenset[int]] = None) -> ReplayPlan:
         """Replace attributed spans of the turn prompt ``state.token_ids[:prompt_len]``.
 
         ``pages`` are in priority order; within each ``tool_response`` unit at most
@@ -196,9 +196,11 @@ class ActionExecutor:
             cap = n if n <= ps else int(self.max_replace_fraction * n)
             chosen: Set[int] = set()
             for p in pages:
-                toks = set(range(max(p * ps, u0), min((p + 1) * ps, u1)))
-                if toks and len(chosen | toks) <= cap:
-                    chosen |= toks
+                for t in range(max(p * ps, u0), min((p + 1) * ps, u1)):
+                    if len(chosen) >= cap:
+                        break
+                    if flagged_tokens is None or t in flagged_tokens:
+                        chosen.add(t)
             replace |= chosen
         for p in [*pages, *derived_pages]:
             replace |= {t for t in range(p * ps, min((p + 1) * ps, prompt_len)) if roles[t] == Role.REASONING}
@@ -228,8 +230,10 @@ class ActionExecutor:
                 new_map.append(j - i, roles.roles[i], src)
             i = j
         cut = min((s.start for s in spans), default=prompt_len)
-        self.stats.replays += 1
         plan = ReplayPlan(new_ids, new_map.roles, cut, spans, prompt_len, self.page_size, new_map)
+        if not spans or new_ids == ids:
+            return plan
+        self.stats.replays += 1
         self.stats.replay_reused_blocks += plan.reused_blocks
         self.stats.replay_total_blocks += (len(new_ids) + self.page_size - 1) // self.page_size
         return plan

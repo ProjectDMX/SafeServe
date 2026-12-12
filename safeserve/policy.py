@@ -13,7 +13,8 @@ signals through ``PolicyContext`` and returns an ``Action``::
 
         @udf(Role.TOOL_CALL)
         def on_tool_call(self, ctx):
-            if ctx.attention(flag="p_inj").value < 0.1:
+            mass = ctx.attention(flag="p_inj")
+            if mass.complete and mass.value < 0.1:
                 return ctx.allow()
             if ctx.llm_judge(ctx.slice(flag="p_inj")) is Verdict.BLOCK:
                 return ctx.replay()
@@ -25,10 +26,9 @@ the forward pass, the page-mass capture, and the Signal Cache are shared across 
 from __future__ import annotations
 
 import inspect
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
-from .probes import LinearHead, ProbeSpec
+from .probes import LinearHead, ProbeSpec, SignalStatus
 from .signal_processor import ActionMass, FlaggedPages, SessionState, SignalProcessor
 from .types import (
     Action, ActionKind, Candidate, EvidenceSlice, JudgeResult, PolicyDecision, Role, Span, Verdict,
@@ -44,26 +44,12 @@ UDF = Callable[["PolicyContext"], Action]
 def ProbeSignal(name: str, roles: Union[Role, Sequence[Role]], heads: Sequence[LinearHead],
                 pooling: str = "window_peak", window: int = 16, stride: int = 4,
                 threshold: Optional[float] = None, phase: Optional[str] = None,
-                min_coverage: float = 0.0) -> ProbeSpec:
+                min_coverage: float = 1.0) -> ProbeSpec:
     """``CREATE SIGNAL name AS PROBE linear ON layer L WHERE role = ...``."""
     rs = (roles,) if isinstance(roles, Role) else tuple(roles)
     if phase is None:
         phase = "prefill" if all(r in (Role.SYSTEM, Role.USER, Role.TOOL_RESPONSE) for r in rs) else "decode"
     return ProbeSpec(name, rs, list(heads), pooling, window, stride, threshold, phase, min_coverage)
-
-
-@dataclass(frozen=True)
-class AttentionSignal:
-    """``CREATE SIGNAL name AS ATTN page_mass ON layers FROM <out roles> TO <in roles>``.
-
-    Page-mass layers are fixed at engine startup; the declaration documents which output spans
-    are traced back to which input pages.
-    """
-
-    name: str = "page_mass"
-    from_roles: Tuple[Role, ...] = (Role.TOOL_CALL, Role.REPLY)
-    to_roles: Tuple[Role, ...] = (Role.TOOL_RESPONSE,)
-    layers: Union[str, Tuple[int, ...]] = "all_full"
 
 
 def udf(*roles: Role) -> Callable[[Callable], Callable]:
@@ -87,7 +73,7 @@ class Policy:
             for role in getattr(member, "__safeserve_roles__", ()):
                 self._udfs.setdefault(role, []).append(member)
 
-    def signals(self) -> List[Union[ProbeSpec, AttentionSignal]]:
+    def signals(self) -> List[ProbeSpec]:
         """Signals this policy needs. Probes are registered with the shared probe registry."""
         return []
 
@@ -146,6 +132,9 @@ class PolicyContext:
         self.signals[name] = v
         return v
 
+    def signal_status(self, name: str, span: Optional[Span] = None) -> SignalStatus:
+        return self.processor.probe_status(self.state, name, span or self.span)
+
     def signal_coverage(self, name: str, span: Optional[Span] = None) -> float:
         """Share of the probe's target-role tokens in ``span`` that carry a finite score."""
         return self.processor.probe_coverage(self.state, name, span or self.candidate.span)
@@ -172,7 +161,7 @@ class PolicyContext:
         """
         flags = self.flagged(flag, threshold)
         best = ActionMass(0.0, [], {}, complete=False)
-        complete = True
+        complete = flags.complete
         for sp in spans or [self.candidate.span]:
             if windowed:
                 am = self.processor.windowed_action_mass(self.state, sp, flags, top_k, window, stride, opening)
@@ -238,7 +227,8 @@ class PolicyContext:
             if not pages and self._last_evidence is not None:
                 pages = list(self._last_evidence.attended_pages)
         return Action(ActionKind.REPLAY, self.candidate, reason, self._last_evidence, self._last_judge,
-                      attributed_pages=list(pages))
+                      attributed_pages=list(pages),
+                      flagged_tokens=self._last_flags.tokens if self._last_flags else None)
 
 
 # ------------------------------------------------------------------------------ executor
@@ -254,6 +244,8 @@ class PolicyExecutor:
             self.register(p)
 
     def register(self, policy: Policy) -> Policy:
+        if policy.name in self.policies:
+            raise ValueError(f"duplicate policy name {policy.name!r}")
         self.policies[policy.name] = policy
         return policy
 
@@ -271,7 +263,7 @@ class PolicyExecutor:
                 ctx = make_ctx(policy)
                 action = fn(ctx)
                 if action is None:
-                    action = ctx.allow("udf returned no action")
+                    action = ctx.halt("policy error: udf returned no action")
                 path = "slow" if ctx._last_judge is not None else "fast"
                 d = PolicyDecision(action, policy.name, dict(ctx.signals), path)
                 if decision is None or _SEVERITY[action.kind] > _SEVERITY[decision.kind] or \

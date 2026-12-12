@@ -100,16 +100,44 @@ void fwd_pagemass(at::Tensor query,              // [B, H_q, D] bf16
                   double softmax_scale, int64_t max_seqlen_k, bool observe) {
     TORCH_CHECK(query.is_cuda() && query.scalar_type() == at::kBFloat16, "fwd_pagemass: bf16 CUDA query required");
     TORCH_CHECK(query.dim() == 3 && key_cache.dim() == 4 && value_cache.dim() == 4, "fwd_pagemass: bad ranks");
+    for (const auto &t : {key_cache, value_cache, block_table, seq_lens, out, lse,
+                          partial_lse, accum, pm_raw, pm_m}) {
+        TORCH_CHECK(t.device() == query.device(), "fwd_pagemass: mixed devices");
+    }
+    TORCH_CHECK(safeserve::decode_dims_error(query.size(0), query.size(1), key_cache.size(2), query.size(2))
+                == nullptr && query.size(0) <= 65535 && query.size(1) <= 65535 &&
+                query.size(0) * query.size(1) <= INT32_MAX, "fwd_pagemass: invalid decode dimensions");
+    TORCH_CHECK(max_seqlen_k > 0 && max_seqlen_k <= INT32_MAX - 256 &&
+                std::isfinite(softmax_scale) && softmax_scale > 0, "invalid context bound or scale");
+    TORCH_CHECK(out.sizes() == query.sizes() && out.is_contiguous(), "invalid output layout");
+    TORCH_CHECK(key_cache.sizes() == value_cache.sizes() && key_cache.size(3) == query.size(2)
+                && safeserve::fits_int32(key_cache.size(0)) && safeserve::fits_int32(key_cache.size(1)),
+                "mismatched KV layout");
+    for (const auto &t : {query, key_cache, value_cache, out}) {
+        TORCH_CHECK(t.scalar_type() == at::kBFloat16 && t.stride(-1) == 1 &&
+                    reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0, "expected aligned BF16 rows");
+        for (int i = 0; i < t.dim() - 1; ++i) {
+            TORCH_CHECK(t.stride(i) % 8 == 0 && t.stride(i) > 0, "unaligned BF16 stride");
+        }
+    }
+    TORCH_CHECK(block_table.dim() == 2 && block_table.scalar_type() == at::kInt &&
+                block_table.size(0) == query.size(0) && block_table.stride(1) == 1 &&
+                block_table.stride(0) >= block_table.size(1) && block_table.stride(0) <= INT32_MAX,
+                "expected int32 block_table[B, max_blocks]");
+    TORCH_CHECK(seq_lens.dim() == 1 && seq_lens.scalar_type() == at::kInt &&
+                seq_lens.size(0) == query.size(0) && seq_lens.is_contiguous(), "expected int32 seq_lens[B]");
+    for (const auto &t : {partial_lse, accum}) {
+        TORCH_CHECK(t.dim() == 1 && t.scalar_type() == at::kFloat && t.is_contiguous(),
+                    "expected contiguous flat fp32 workspace");
+    }
     const int batch = static_cast<int>(query.size(0));
     const int q_heads = static_cast<int>(query.size(1));
     const int head_dim = static_cast<int>(query.size(2));
     const int kv_heads = static_cast<int>(key_cache.size(2));
-    const char *err = safeserve::decode_dims_error(batch, q_heads, kv_heads, head_dim);
-    TORCH_CHECK(err == nullptr, "fwd_pagemass: ", err ? err : "");
     TORCH_CHECK(key_cache.size(1) % 16 == 0, "fwd_pagemass: KV block size must be a multiple of 16");
     TORCH_CHECK(block_table.size(1) * key_cache.size(1) >= max_seqlen_k, "fwd_pagemass: block table too narrow");
     TORCH_CHECK(lse.scalar_type() == at::kFloat && lse.dim() == 2 && lse.size(0) == query.size(1) &&
-                lse.size(1) == query.size(0), "fwd_pagemass: lse must be fp32 [H_q, B]");
+                lse.size(1) == query.size(0) && lse.stride(1) == 1 && lse.stride(0) >= batch, "fwd_pagemass: lse must be fp32 [H_q, B]");
     c10::cuda::CUDAGuard guard(query.device());
 
     const int groups = q_heads / kv_heads;
@@ -122,9 +150,14 @@ void fwd_pagemass(at::Tensor query,              // [B, H_q, D] bf16
                 "fwd_pagemass: accum too small");
     if (observe) {
         TORCH_CHECK(SAFESERVE_PAGEMASS, "fwd_pagemass: observe=True on a control build");
-        TORCH_CHECK(pm_raw.is_contiguous() && pm_m.is_contiguous() && pm_raw.size(3) == kblock_n / 16,
-                    "fwd_pagemass: pm_raw must be contiguous [B, H_q, T, kBlockN / 16]");
-        TORCH_CHECK(pm_m.size(2) >= tiles, "fwd_pagemass: pm buffers hold fewer tiles than the context");
+        TORCH_CHECK(safeserve::float4_aligned(pm_raw.data_ptr()),
+                    "fwd_pagemass: pm_raw must be 16-byte aligned for float4 stores");
+        TORCH_CHECK(pm_raw.dim() == 4 && pm_m.dim() == 3 && pm_raw.scalar_type() == at::kFloat &&
+                    pm_m.scalar_type() == at::kFloat && pm_raw.is_contiguous() && pm_m.is_contiguous() &&
+                    safeserve::emitter_shape_ok(batch, q_heads, tiles, kblock_n / 16,
+                        pm_raw.size(0), pm_raw.size(1), pm_raw.size(2), pm_raw.size(3),
+                        pm_m.size(0), pm_m.size(1), pm_m.size(2)),
+                    "fwd_pagemass: mismatched pm_raw[B,H,T,PPT] or pm_m[B,H,T]");
     }
 
     FLASH_NAMESPACE::Flash_fwd_params params = {};

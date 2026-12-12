@@ -3,7 +3,7 @@ import numpy as np
 from safeserve import Role, SessionState, SignalCache
 from safeserve.signal_cache import chain_hash, root_hash
 
-from conftest import onehot, role_map
+from tests.conftest import onehot, role_map
 
 
 def _tokens(n, base=0):
@@ -39,7 +39,7 @@ def test_unscored_blocks_store_no_scores():
     s = np.full(32, np.nan)
     s[20] = 1.0
     entries = cache.insert(_tokens(32), [Role.USER] * 32, {"p_inj": s})
-    assert "p_inj" not in entries[0].token_scores and "p_inj" in entries[1].token_scores
+    assert "p_inj" not in entries[0].token_scores and "p_inj" not in entries[1].token_scores
 
 
 def test_sticky_tags_survive_reinsert_and_explicit_tag():

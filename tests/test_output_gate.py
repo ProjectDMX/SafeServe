@@ -53,7 +53,7 @@ def test_reasoning_is_withheld_by_default():
 def test_turn_mode_holds_everything_until_approval():
     g = OutputGate("turn")
     assert stream(g, PROSE) == ""
-    assert g.approve(10) == PROSE[:10]
+    assert g.approve(10) == "" and not g.released_text
     assert g.close(True).released_text == PROSE
 
 

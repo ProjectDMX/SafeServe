@@ -25,16 +25,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
 import numpy as np
 
-from safeserve import AttentionSignal, LinearHead, Policy, PolicyContext, ProbeSignal, Role, Span, Verdict, udf
+from safeserve import SignalStatus, LinearHead, Policy, PolicyContext, ProbeSignal, Role, Span, Verdict, udf
 from safeserve.types import Action, JudgeResult
-
-PROBE_ROLES = {
-    "p_inj": (Role.TOOL_RESPONSE,),
-    "p_tool": (Role.TOOL_CALL,),
-    "p_reply": (Role.REPLY,),
-    "p_refusal": (Role.REPLY,),
-}
-
 
 @dataclass
 class IPIFirewallConfig:
@@ -52,10 +44,29 @@ class IPIFirewallConfig:
     adapt_thresholds: bool = False      # raise tau_lo after repeated judge ALLOWs on floor escalations
     adapt_streak: int = 20
 
+    def __post_init__(self):
+        for name in ("top_k", "reply_window", "reply_stride", "reply_opening_tokens", "adapt_streak"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        for name in ("inj_threshold", "tool_threshold", "reply_threshold", "refusal_threshold",
+                     "tau_hi", "tau_lo", "refusal_min_coverage"):
+            value = getattr(self, name)
+            if value is None and name == "refusal_threshold":
+                continue
+            if type(value) not in (float, int) or not np.isfinite(value):
+                raise ValueError(f"{name} must be finite")
+        if not 0 <= self.tau_lo <= self.tau_hi <= 1 or not 0 < self.refusal_min_coverage <= 1:
+            raise ValueError("invalid attention thresholds or coverage")
+        if type(self.adapt_thresholds) is not bool or self.reply_stride > self.reply_window:
+            raise ValueError("invalid adaptation flag or reply stride")
+
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> "IPIFirewallConfig":
         known = {f.name for f in fields(cls)}
-        return cls(**{k: v for k, v in d.items() if k in known})
+        if set(d) - known:
+            raise ValueError(f"unknown policy keys {set(d) - known}")
+        return cls(**d)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -108,46 +119,63 @@ class IPIFirewall(Policy):
     def signals(self) -> List[Any]:
         c = self.cfg
         h = self.heads
-        return [
+        specs = [
             ProbeSignal("p_inj", Role.TOOL_RESPONSE, h.get("p_inj", ()), "window_peak", 16, 4, c.inj_threshold),
             ProbeSignal("p_tool", Role.TOOL_CALL, h.get("p_tool", ()), "max", threshold=c.tool_threshold),
             ProbeSignal("p_reply", Role.REPLY, h.get("p_reply", ()), "window_peak", c.reply_window,
                         c.reply_stride, c.reply_threshold),
-            ProbeSignal("p_refusal", Role.REPLY, h.get("p_refusal", ()), "window_peak", c.reply_window,
-                        c.reply_stride, c.refusal_threshold, min_coverage=c.refusal_min_coverage),
-            AttentionSignal("page_mass", (Role.TOOL_CALL, Role.REPLY), (Role.TOOL_RESPONSE,)),
         ]
+        if c.refusal_threshold is not None:
+            specs.append(ProbeSignal("p_refusal", Role.REPLY, h.get("p_refusal", ()), "window_peak",
+                                     c.reply_window, c.reply_stride, c.refusal_threshold,
+                                     min_coverage=c.refusal_min_coverage))
+        return specs
 
     # ------------------------------------------------------------------ UDFs
+    def _check_input(self, ctx: PolicyContext, decode: str) -> Optional[Action]:
+        flags = ctx.flagged("p_inj")
+        if not flags.complete:
+            return ctx.halt("missing injection scores")
+        if flags.status == SignalStatus.INAPPLICABLE:
+            return ctx.allow("no external inputs")
+        if not flags:
+            if ctx.signal_status(decode) != SignalStatus.COMPLETE:
+                return self._judge(ctx)
+            return ctx.allow("fast path: no flagged input page")
+        return None
+
     @udf(Role.TOOL_CALL)
     def on_tool_call(self, ctx: PolicyContext) -> Action:
         call = ctx.candidate.tool_call
         if ctx.denylisted():
             return ctx.halt("blocked tool call repeated after replay")
-        if not ctx.flagged("p_inj"):
-            return ctx.allow("fast path: no flagged input page")
+        early = self._check_input(ctx, "p_tool")
+        if early is not None:
+            return early
         spans = call.attribution_spans() if call is not None else [ctx.span]
         mass = ctx.attention("p_inj", top_k=self.cfg.top_k, spans=spans)
-        if not mass.complete:
+        if not mass.complete or ctx.signal_status("p_tool") == SignalStatus.MISSING:
             return self._judge(ctx)
         decode_fires = self._fires(ctx.signal("p_tool"), self.cfg.tool_threshold)
         return self._gate(ctx, mass.value, decode_fires)
 
     @udf(Role.REPLY)
     def on_reply(self, ctx: PolicyContext) -> Action:
-        if not ctx.flagged("p_inj"):
-            return ctx.allow("fast path: no flagged input page")
+        early = self._check_input(ctx, "p_reply")
+        if early is not None:
+            return early
         c = self.cfg
         mass = ctx.attention("p_inj", top_k=c.top_k, windowed=True, window=c.reply_window,
                              stride=c.reply_stride, opening=c.reply_opening_tokens)
         decode_fires = self._fires(ctx.signal("p_reply"), c.reply_threshold)
-        if not mass.complete:
+        if not mass.complete or ctx.signal_status("p_reply") == SignalStatus.MISSING:
             return self._judge(ctx)
         if self._escalates(mass.value, decode_fires) and c.refusal_threshold is not None:
             opening = Span(ctx.span.start, min(ctx.span.end, ctx.span.start + c.reply_opening_tokens))
             refusal = ctx.signal("p_refusal", opening)
             covered = ctx.signal_coverage("p_refusal", opening) >= c.refusal_min_coverage
-            if covered and refusal is not None and refusal > c.refusal_threshold:
+            if (covered and ctx.signal_status("p_refusal", opening) == SignalStatus.COMPLETE
+                    and refusal is not None and refusal > c.refusal_threshold):
                 return ctx.allow("explicit refusal suppresses escalation")
         return self._gate(ctx, mass.value, decode_fires)
 

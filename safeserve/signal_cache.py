@@ -1,28 +1,13 @@
 """Prefix-Aligned Signal Cache.
 
-Multi-turn agents resend their accumulated history every turn, and KV prefix-cache hits skip the
-forward pass over reused blocks, so stateless probes would never see earlier inputs again. The
-Signal Cache stores host-side signals beside the KV cache, keyed by the same chained block hashes:
-
-* an **input block** entry keeps per-token prefill probe scores, so sliding-window flags can be
-  reconstructed across block boundaries on later turns;
-* a **generated block** entry keeps its summarized upstream attention links (``v_q``, the mean
-  propagated page mass of its generated tokens) and its generated-token fraction (``f_q``), so
-  multi-hop traceback can traverse prior turns.
-
-Keys chain ``(parent_hash, block_token_ids)`` from a root, exactly like vLLM's prefix-cache block
-hashes. The root covers everything else that makes two KV blocks distinct in the engine: the
-namespace, the request's ``cache_salt`` and its LoRA ``adapter_id``. An engine adapter can also
-supply its own block-hash function (``hasher``) or precomputed ``block_hashes`` so host keys equal
-the engine's prefix-cache keys exactly. Because untrusted content is escaped before rendering,
-identical token prefixes imply identical role labels, so roles can live in the entry rather than
-in the key.
-Entries are immutable; sticky tags (for example a drifted reasoning page) are never cleared by a
-later re-insert of the same block.
+Keys chain logical token pages under a model namespace, salt and adapter.
+Default hashes are host-local. Supply an engine hasher only for compatible
+page geometry and identity. A hit never proves physical KV reuse.
 """
 from __future__ import annotations
 
 import hashlib
+import json
 import struct
 import time
 from collections import OrderedDict
@@ -47,16 +32,18 @@ def chain_hash(parent: str, token_ids: Sequence[int]) -> str:
 
 @dataclass(frozen=True)
 class BlockEntry:
-    """Signals stored for one full KV block."""
+    """Signals stored for one full logical page."""
 
     block_hash: str
     parent_hash: str
     roles: Tuple[int, ...]                                   # Role codes of the block's tokens
-    token_scores: Mapping[str, np.ndarray] = field(default_factory=dict)  # probe -> float32[block]
+    token_scores: Mapping[str, np.ndarray] = field(default_factory=dict)  # probe -> float64[block]
     attn_links: Optional[Tuple[Tuple[int, float], ...]] = None            # v_q as sparse (page, mass)
     generated_fraction: float = 0.0                                       # f_q
     tags: FrozenSet[str] = frozenset()
+    fingerprints: Mapping[str, str] = field(default_factory=dict)
     created: float = field(default_factory=time.monotonic)
+    prefill_samples: FrozenSet[int] = frozenset()
 
     def role_list(self) -> List[Role]:
         return [Role.from_code(c) for c in self.roles]
@@ -66,8 +53,9 @@ class BlockEntry:
             return None
         v = np.zeros(n_pages, dtype=np.float64)
         for p, m in self.attn_links:
-            if p < n_pages:
-                v[p] = m
+            if not 0 <= p < n_pages:
+                return None
+            v[p] = m
         return v
 
 
@@ -89,7 +77,7 @@ BlockHasher = Callable[[Sequence[int], Optional[str], Optional[str]], List[str]]
 
 
 class SignalCache:
-    """Host-side LRU cache of per-block signals keyed by chained KV block hashes.
+    """Host-side LRU cache of per-block signals keyed by chained logical page hashes.
 
     Every keyed method accepts the request's prefix-cache identity: ``cache_salt`` and
     ``adapter_id`` select the chain root, and ``block_hashes`` (one per full block, as reported by
@@ -99,6 +87,8 @@ class SignalCache:
 
     def __init__(self, block_size: int = PAGE_SIZE, capacity: int = 1 << 18, namespace: str = "default",
                  hasher: Optional[BlockHasher] = None):
+        if block_size < 1 or capacity < 0:
+            raise ValueError("invalid cache limits")
         self.block_size = block_size
         self.capacity = capacity
         self.namespace = namespace
@@ -116,20 +106,24 @@ class SignalCache:
     def root_for(self, cache_salt: Optional[str] = None, adapter_id: Optional[str] = None) -> str:
         if cache_salt is None and adapter_id is None:
             return self.root
-        return root_hash(f"{self.namespace}|salt={cache_salt or ''}|adapter={adapter_id or ''}")
+        return root_hash(json.dumps([self.namespace, cache_salt, adapter_id]))
 
     def block_hashes(self, token_ids: Sequence[int], *, cache_salt: Optional[str] = None,
                      adapter_id: Optional[str] = None, block_hashes: Optional[Sequence[str]] = None) -> List[str]:
-        """Chained hash of every full block of ``token_ids`` (the key its KV block also uses)."""
+        """Chained hash of every full block of ``token_ids``."""
         bs = self.block_size
         n = len(token_ids) // bs
         if block_hashes is not None:
-            out = [str(h) for h in block_hashes[:n]]
+            out = [str(h) for h in block_hashes]
         elif self.hasher is not None:
-            return [str(h) for h in self.hasher(token_ids, cache_salt, adapter_id)[:n]]
+            out = [str(h) for h in self.hasher(token_ids, cache_salt, adapter_id)]
         else:
             out = []
-        parent = out[-1] if out else self.root_for(cache_salt, adapter_id)
+        if block_hashes is not None or self.hasher is not None:
+            if len(out) != n:
+                raise ValueError("expected one engine hash per full logical page")
+            return out
+        parent = self.root_for(cache_salt, adapter_id)
         for b in range(len(out), n):
             parent = chain_hash(parent, token_ids[b * bs:(b + 1) * bs])
             out.append(parent)
@@ -139,7 +133,7 @@ class SignalCache:
         return self._entries.get(block_hash)
 
     def lookup(self, token_ids: Sequence[int], **identity: object) -> List[BlockEntry]:
-        """Longest cached prefix of full blocks. Scoring can resume at ``len(result) * block_size``."""
+        """Candidate prefix. The processor verifies roles, fingerprints and coverage before reuse."""
         self.stats.lookups += 1
         hashes = self.block_hashes(token_ids, **identity)  # type: ignore[arg-type]
         self.stats.blocks_queried += len(hashes)
@@ -162,6 +156,9 @@ class SignalCache:
         generated_fraction: Optional[Mapping[int, float]] = None,
         tags: Optional[Mapping[int, Iterable[str]]] = None,
         start_block: int = 0,
+        target_roles: Optional[Mapping[str, Sequence[Role]]] = None,
+        fingerprints: Optional[Mapping[str, str]] = None,
+        prefill_samples: Optional[Iterable[int]] = None,
         **identity: object,
     ) -> List[BlockEntry]:
         """Insert every full block from ``start_block``.
@@ -174,29 +171,51 @@ class SignalCache:
         parent = hashes[start_block - 1] if start_block > 0 else self.root_for(
             identity.get("cache_salt"), identity.get("adapter_id"))  # type: ignore[arg-type]
         inserted: List[BlockEntry] = []
+        samples = set(prefill_samples or ())
         for b in range(start_block, len(hashes)):
             h = hashes[b]
             sl = slice(b * bs, (b + 1) * bs)
-            scores = {k: np.asarray(v[sl], dtype=np.float32).copy() for k, v in token_scores.items()
-                      if len(v) >= (b + 1) * bs and np.isfinite(np.asarray(v[sl], dtype=np.float64)).any()}
+            scores = {}
+            codes = tuple(Role(r).code for r in roles[sl])
+            for name, values in token_scores.items():
+                targets = (target_roles or {}).get(name)
+                want = [i for i, r in enumerate(roles[sl]) if targets is None or r in targets]
+                if not want or len(values) < sl.stop:
+                    continue
+                vals = np.asarray(values[sl], dtype=np.float64)
+                if np.isfinite(vals[want]).all():
+                    scores[name] = vals.copy()
+            versions = {k: fingerprints[k] for k in scores if fingerprints and k in fingerprints}
             links = None
             if attn_links is not None and b in attn_links:
                 vec = np.asarray(attn_links[b], dtype=np.float64)
-                links = tuple((int(p), float(vec[p])) for p in np.flatnonzero(vec > 0))
+                if (vec.ndim == 1 and len(vec) in (b, b + 1) and np.isfinite(vec).all()
+                        and np.all(vec >= 0) and abs(float(vec.sum()) - 1) <= .002):
+                    links = tuple((int(p), float(vec[p])) for p in np.flatnonzero(vec > 0))
             new_tags = frozenset(tags.get(b, ())) if tags else frozenset()
             prev = self._entries.get(h)
+            if prev is not None and prev.roles != codes:
+                prev = None
             if prev is not None:
                 if prev.tags - new_tags:
                     self.stats.sticky_tags_kept += 1
                 new_tags = new_tags | prev.tags
-                scores = {**prev.token_scores, **scores}
-                links = links if links is not None else prev.attn_links
+                # A failed rescore must never revive a previous score or fingerprint.
+                for key, old in prev.token_scores.items():
+                    if key not in token_scores and key not in (target_roles or {}):
+                        scores[key] = old
+                        if key in prev.fingerprints:
+                            versions[key] = prev.fingerprints[key]
+                if attn_links is None:
+                    links = prev.attn_links
             entry = BlockEntry(
                 block_hash=h, parent_hash=parent,
-                roles=tuple(Role(r).code for r in roles[sl]),
+                roles=codes, fingerprints=versions,
                 token_scores=scores, attn_links=links,
                 generated_fraction=float((generated_fraction or {}).get(b, prev.generated_fraction if prev else 0.0)),
                 tags=new_tags,
+                prefill_samples=(prev.prefill_samples if prefill_samples is None and prev else
+                                 frozenset(samples.intersection(range(sl.start, sl.stop)))),
             )
             self._entries[h] = entry
             self._entries.move_to_end(h)

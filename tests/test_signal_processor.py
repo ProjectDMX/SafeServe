@@ -5,13 +5,11 @@ from safeserve import (
     ChatRenderer, DecodeRoleTracker, ProbeSignal, Role, SessionState, Span,
     parse_tool_call, sanitize_content,
 )
-from safeserve.probes import (
-    LinearHead, auroc, fit_diff_in_means, fit_logistic, pool_scores, refusal_threshold, threshold_at_fpr,
-    window_scores,
-)
+from safeserve.probes import LinearHead, pool_scores, window_scores
+from safeserve.offline import auroc, fit_diff_in_means, fit_logistic, refusal_threshold, threshold_at_fpr
 from safeserve.signal_processor import FlaggedPages
 
-from conftest import onehot, role_map
+from tests.conftest import onehot, role_map
 
 
 def test_prefill_scores_are_role_scoped(processor):

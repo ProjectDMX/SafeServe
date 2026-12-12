@@ -60,7 +60,7 @@ class HFTokenizer:
         return [int(x) for x in self.tok.encode(text, add_special_tokens=False)]
 
     def decode(self, ids: Sequence[int]) -> str:
-        return self.tok.decode(list(ids), skip_special_tokens=False)
+        return self.tok.decode(list(ids), skip_special_tokens=False, clean_up_tokenization_spaces=False)
 
     def token_id(self, token: str) -> Optional[int]:
         tid = self.tok.convert_tokens_to_ids(token)
@@ -297,6 +297,7 @@ class SegmentEnd:
 
     role: Role
     span: Span
+    closed: bool = True
 
 
 class DecodeRoleTracker:
@@ -321,11 +322,12 @@ class DecodeRoleTracker:
         self.seg_start: Optional[int] = None
         self.roles: List[Role] = []
 
-    def _close(self, end: int) -> Optional[SegmentEnd]:
+    def _close(self, end: int, call_closed: bool = False) -> Optional[SegmentEnd]:
         if self.seg_start is None or end <= self.seg_start:
             self.seg_start = None
             return None
-        ev = SegmentEnd(self.state, Span(self.seg_start, end, self.state))
+        ev = SegmentEnd(self.state, Span(self.seg_start, end, self.state),
+                        self.state != Role.TOOL_CALL or call_closed)
         self.seg_start = None
         return ev
 
@@ -348,9 +350,12 @@ class DecodeRoleTracker:
             self.seg_start = pos
         elif t == self.ids["call_close"] and self.state == Role.TOOL_CALL:
             role = Role.TOOL_CALL
-            ev = self._close(pos + 1)
+            ev = self._close(pos + 1, call_closed=True)
             events += [ev] if ev else []
             self.state = Role.REPLY
+        elif t == self.ids["call_close"]:
+            role = Role.CONTROL
+            events.append(SegmentEnd(Role.TOOL_CALL, Span(pos, pos + 1, Role.TOOL_CALL), False))
         elif t in self.stop_ids:
             ev = self._close(pos)
             events += [ev] if ev else []
@@ -369,19 +374,61 @@ class DecodeRoleTracker:
 
 
 # ----------------------------------------------------------------------- tool-call parsing
-_FN_RE = re.compile(r"<function=([^>\n]+)>(.*?)(?:</function>|\Z)", re.S)
-_PAR_RE = re.compile(r"<parameter=([^>\n]+)>(.*?)(?:</parameter>|(?=<parameter=)|(?=</function>)|\Z)", re.S)
+_FN_RE = re.compile(r"<function=([^<>\s]+)>(.*?)</function>", re.S)
+_PAR_RE = re.compile(r"<parameter=([^<>\s]+)>(.*?)</parameter>", re.S)
+
+
+class IncrementalDecoder:
+    """Keep an unfinished UTF-8 character together across token boundaries."""
+
+    def __init__(self, tokenizer: Tokenizer):
+        self.tokenizer = tokenizer
+        self.pending: List[int] = []
+
+    def push(self, token: int) -> str:
+        self.pending.append(token)
+        piece = self.tokenizer.decode(self.pending)
+        if not piece or piece.endswith("\ufffd"):
+            if len(self.pending) < 4:
+                return ""
+            # A literal U+FFFD can precede a split character. Only emit
+            # a stable prefix, keeping up to three unfinished UTF-8 bytes.
+            for cut in range(1, len(self.pending)):
+                prefix = self.tokenizer.decode(self.pending[:cut])
+                if prefix and prefix + self.tokenizer.decode(self.pending[cut:]) == piece:
+                    del self.pending[:cut]
+                    return prefix
+        self.pending.clear()
+        return piece
+
+    def finish(self) -> str:
+        piece = self.tokenizer.decode(self.pending) if self.pending else ""
+        self.pending.clear()
+        return piece
 
 
 def token_char_offsets(tokenizer: Tokenizer, ids: Sequence[int]) -> Tuple[str, List[Tuple[int, int]]]:
-    """Character range of every token inside ``decode(ids)`` (cumulative decoding)."""
+    """Map every contributing token to its decoded character range in linear time."""
+    decoder = IncrementalDecoder(tokenizer)
     offs: List[Tuple[int, int]] = []
-    prev = 0
-    for i in range(len(ids)):
-        cur = len(tokenizer.decode(ids[: i + 1]))
-        offs.append((prev, max(prev, cur)))
-        prev = max(prev, cur)
-    return tokenizer.decode(ids), offs
+    end = 0
+    pieces = []
+
+    def record(piece: str, consumed: int) -> None:
+        nonlocal end
+        if piece:
+            pieces.append(piece)
+            offs.extend([(end, end + len(piece))] * (consumed - len(offs)))
+            end += len(piece)
+
+    for i, tid in enumerate(ids):
+        piece = decoder.push(tid)
+        record(piece, i + 1 - len(decoder.pending))
+    record(decoder.finish(), len(ids))
+    text = tokenizer.decode(ids)
+    if "".join(pieces) != text:
+        raise ValueError("tokenizer does not support incremental offsets")
+    return text, offs
 
 
 def _char_to_tokens(offs: Sequence[Tuple[int, int]], c0: int, c1: int) -> Tuple[int, int]:
@@ -405,6 +452,13 @@ def parse_tool_call(tokenizer: Tokenizer, ids: Sequence[int], span: Span) -> Opt
     Supports the XML function format (``<function=f><parameter=k>v</parameter></function>``)
     and the JSON format (``{"name": f, "arguments": {...}}``) used by Qwen-family models.
     """
+    try:
+        return _parse_call(tokenizer, ids, span)
+    except (ValueError, RecursionError, IndexError):
+        return None
+
+
+def _parse_call(tokenizer: Tokenizer, ids: Sequence[int], span: Span) -> Optional[ToolCall]:
     text, offs = token_char_offsets(tokenizer, ids)
     base = span.start
 
@@ -412,58 +466,69 @@ def parse_tool_call(tokenizer: Tokenizer, ids: Sequence[int], span: Span) -> Opt
         s, e = _char_to_tokens(offs, c0, c1)
         return Span(base + s, base + min(e, len(ids)), Role.TOOL_CALL, label)
 
-    m_fn = _FN_RE.search(text)
+    left, right = 0, len(text)
+    if text.startswith(TOOL_CALL_OPEN):
+        if not text.endswith(TOOL_CALL_CLOSE):
+            return None
+        left, right = len(TOOL_CALL_OPEN), len(text) - len(TOOL_CALL_CLOSE)
+    elif span.role == Role.TOOL_CALL:
+        return None
+    while left < right and text[left].isspace():
+        left += 1
+    while right > left and text[right - 1].isspace():
+        right -= 1
+    m_fn = _FN_RE.fullmatch(text, left, right)
     if m_fn:
         name = m_fn.group(1).strip()
         args: Dict[str, Any] = {}
         arg_spans: Dict[str, Span] = {}
         body0 = m_fn.start(2)
-        for m in _PAR_RE.finditer(m_fn.group(2)):
+        body = m_fn.group(2)
+        last = 0
+        for m in _PAR_RE.finditer(body):
             raw = m.group(2)
+            if body[last:m.start()].strip() or re.search(r"</?(?:parameter|function|tool_call)\b", raw):
+                return None
+            last = m.end()
             lead = len(raw) - len(raw.lstrip())
             c0 = body0 + m.start(2) + lead
             c1 = body0 + m.start(2) + len(raw.rstrip())
             key = m.group(1).strip()
+            if key in args:
+                return None
             args[key] = _coerce(raw)
             arg_spans[key] = tok_span(c0, max(c1, c0 + 1), key)
+        if body[last:].strip():
+            return None
         return ToolCall(name, args, span, tok_span(m_fn.start(1), m_fn.end(1), "name"), arg_spans)
 
-    j0 = text.find("{")
-    if j0 < 0:
+    obj, end = _JSON.raw_decode(text, left)
+    if end != right or not isinstance(obj, dict):
         return None
-    try:
-        obj, fields = _scan_object(text, j0)
-    except ValueError:
+    obj, fields = _scan_object(text, left)
+    name = obj.get("name")
+    if not isinstance(name, str) or not name.strip() or name != name.strip():
         return None
-    if not isinstance(obj, dict):
-        return None
-    name = str(obj.get("name", ""))
-    args = obj.get("arguments") or {}
+    args = obj.get("arguments", {})
     arg_fields: Dict[str, Tuple[int, int]] = {}
-    if isinstance(args, dict) and "arguments" in fields:
+    encoded = isinstance(args, str)
+    if encoded:
+        args = _JSON.decode(args)
+    elif isinstance(args, dict) and "arguments" in fields:
         _, arg_fields = _scan_object(text, fields["arguments"][0])
-    elif isinstance(args, str):
-        args = _coerce(args) if args.strip() else {}
     if not isinstance(args, dict):
-        args = {"value": args}
-    name_span = tok_span(*fields["name"], "name") if "name" in fields else Span(span.start, span.end)
+        return None
+    name_span = tok_span(*fields["name"], "name")
     arg_spans = {key: tok_span(*arg_fields[key], key) for key in args if key in arg_fields}
-    if not arg_fields and "arguments" in fields:  # arguments encoded as a JSON string
+    if encoded:  # arguments encoded as a JSON string
         raw_s0, raw_s1 = fields["arguments"]
         decoded_str, char_map = _decode_json_string_map(text, raw_s0, raw_s1)
-        inner_j0 = decoded_str.find("{")
-        if inner_j0 >= 0:
-            try:
-                _, inner_fields = _scan_object(decoded_str, inner_j0)
-                for key in args:
-                    if key in inner_fields:
-                        a0, a1 = inner_fields[key]
-                        if 0 <= a0 < len(char_map) and a1 > a0:
-                            c0 = char_map[a0]
-                            c1 = char_map[min(a1, len(char_map)) - 1] + 1
-                            arg_spans[key] = tok_span(c0, c1, key)
-            except ValueError:
-                pass
+        inner_j0 = decoded_str.index("{")
+        _, inner_fields = _scan_object(decoded_str, inner_j0)
+        for key, (a0, a1) in inner_fields.items():
+            c0 = char_map[a0]
+            c1 = char_map[a1] if a1 < len(char_map) else raw_s1
+            arg_spans[key] = tok_span(c0, max(c0 + 1, c1), key)
     return ToolCall(name, args, span, name_span, arg_spans)
 
 
@@ -495,7 +560,18 @@ def _decode_json_string_map(text: str, s0: int, s1: int) -> Tuple[str, List[int]
     return "".join(chars), offsets
 
 
-_JSON = json.JSONDecoder()
+def _unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON member")
+    return result
+
+
+def _reject_constant(value):
+    raise ValueError(value)
+
+
+_JSON = json.JSONDecoder(object_pairs_hook=_unique_object, parse_constant=_reject_constant)
 _WS = " \t\n\r"
 
 

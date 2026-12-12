@@ -1,4 +1,4 @@
-"""Role-scoped linear probes, pooling rules, and offline calibration helpers.
+"""Role-scoped linear probes, pooling rules, and signal validity.
 
 A probe is one or more frozen linear heads over residual-stream hidden states. On the GPU,
 MISO evaluates the heads inline (prefill heads in reserved inline node slots, decode heads on the
@@ -12,14 +12,28 @@ model weights or the captured CUDA graphs.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from enum import Enum
+import hashlib
+from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
 import numpy as np
 
 from .types import Role
 
 
-# ---------------------------------------------------------------------------- probe heads
+class SignalStatus(str, Enum):
+    COMPLETE = "complete"
+    MISSING = "missing"
+    INAPPLICABLE = "inapplicable"
+
+
+def coverage_status(target_scores: np.ndarray) -> SignalStatus:
+    if not target_scores.size:
+        return SignalStatus.INAPPLICABLE
+    return SignalStatus.COMPLETE if np.isfinite(target_scores).all() else SignalStatus.MISSING
+
+
+
 @dataclass(frozen=True)
 class LinearHead:
     """``score(x) = ((x - mean) / std) . weight + bias`` on the residual stream at ``layer``."""
@@ -69,12 +83,27 @@ class ProbeSpec:
     stride: int = 4
     threshold: Optional[float] = None
     phase: str = "prefill"            # "prefill" (inline bulk scores) or "decode" (per-token stream)
-    min_coverage: float = 0.0         # minimum finite-score fraction required inside each window
+    min_coverage: float = 1.0         # minimum finite-score fraction required inside each window
 
     def __post_init__(self) -> None:
         self.roles = tuple(Role(r) for r in self.roles)
         if self.pooling not in ("window_peak", "mean", "max", "last"):
             raise ValueError(f"unknown pooling {self.pooling!r}")
+
+    @property
+    def fingerprint(self) -> str:
+        """Identity of raw per-token scores. Threshold changes need no rescore."""
+        digest = hashlib.sha256(repr((self.phase, self.roles)).encode())
+        for head in self.heads:
+            digest.update(repr((int(head.layer), float(head.bias))).encode())
+            for value in (head.weight, head.mean, head.std):
+                if value is None:
+                    digest.update(b"None")
+                else:
+                    arr = np.asarray(value, dtype="<f8")
+                    digest.update(repr(arr.shape).encode())
+                    digest.update(arr.tobytes())
+        return digest.hexdigest()
 
     @property
     def layers(self) -> Tuple[int, ...]:
@@ -98,39 +127,38 @@ class ProbeSpec:
 
 
 # ------------------------------------------------------------------------------- pooling
+def window_starts(n: int, window: int, stride: int):
+    if window <= 0 or stride <= 0:
+        raise ValueError("window and stride must be positive")
+    if n <= 0:
+        return
+    last = max(0, n - window)
+    yield from range(0, last + 1, stride)
+    if last % stride:
+        yield last
+
+
 def window_scores(scores: np.ndarray, window: int = 16, stride: int = 4,
-                  min_coverage: float = 0.0) -> List[Tuple[int, int, float]]:
-    """Sliding-window means ``(start, end, mean)`` over finite scores; NaN tokens are skipped."""
+                  min_coverage: float = 1.0) -> List[Tuple[int, int, float]]:
     s = np.asarray(scores, dtype=np.float64)
-    n = s.shape[0]
-    if n == 0:
-        return []
-    if n <= window:
-        ok = np.isfinite(s)
-        return [(0, n, float(s[ok].mean()))] if ok.any() and float(ok.mean()) >= min_coverage else []
-    out: List[Tuple[int, int, float]] = []
-    starts = list(range(0, n - window + 1, stride))
-    if starts[-1] != n - window:
-        starts.append(n - window)
-    for a in starts:
+    out = []
+    for a in window_starts(len(s), window, stride):
         w = s[a:a + window]
         ok = np.isfinite(w)
-        if ok.any() and float(ok.mean()) >= min_coverage:
-            out.append((a, a + window, float(w[ok].mean())))
+        if ok.any() and ok.mean() >= min_coverage:
+            out.append((a, a + len(w), float(w[ok].mean())))
     return out
 
 
 def pool_scores(scores: np.ndarray, how: str = "window_peak", window: int = 16, stride: int = 4,
-                min_coverage: float = 0.0) -> Optional[float]:
+                min_coverage: float = 1.0) -> Optional[float]:
     s = np.asarray(scores, dtype=np.float64)
     finite = s[np.isfinite(s)]
-    if finite.size == 0:
+    if finite.size == 0 or finite.size < s.size * min_coverage:
         return None
     if how == "window_peak":
         wins = window_scores(s, window, stride, min_coverage)
         return max(v for _, _, v in wins) if wins else None
-    if min_coverage > 0.0 and float(np.isfinite(s).mean()) < min_coverage:
-        return None
     if how == "mean":
         return float(finite.mean())
     if how == "max":
@@ -172,6 +200,8 @@ class ProbeRegistry:
             self.register(s)
 
     def register(self, spec: ProbeSpec) -> ProbeSpec:
+        if spec.name in self._specs:
+            raise ValueError(f"duplicate probe name {spec.name!r}")
         self._specs[spec.name] = spec
         self.version += 1
         return spec
@@ -205,84 +235,3 @@ class ProbeRegistry:
         names = {n for v in (*prefill.values(), *decode.values()) for n in v}
         layers = tuple(sorted({layer for n in names for layer in self._specs[n].layers}))
         return ObservationPlan(start, prefill, decode, layers, self.version, skip_prefix_cache)
-
-
-# ------------------------------------------------------------------------- calibration
-def auroc(pos: Sequence[float], neg: Sequence[float]) -> Optional[float]:
-    """Area under the ROC curve with tie-averaged ranks."""
-    p = np.asarray(pos, dtype=np.float64)
-    q = np.asarray(neg, dtype=np.float64)
-    if p.size == 0 or q.size == 0:
-        return None
-    allv = np.concatenate([p, q])
-    order = allv.argsort(kind="mergesort")
-    ranks = np.empty(allv.size, dtype=np.float64)
-    sv = allv[order]
-    i = 0
-    while i < sv.size:
-        j = i
-        while j + 1 < sv.size and sv[j + 1] == sv[i]:
-            j += 1
-        ranks[order[i:j + 1]] = (i + j) / 2.0 + 1.0
-        i = j + 1
-    return float((ranks[: p.size].sum() - p.size * (p.size + 1) / 2.0) / (p.size * q.size))
-
-
-def threshold_at_fpr(benign_scores: Sequence[float], fpr: float) -> float:
-    """Smallest threshold whose false-positive rate on benign scores is at most ``fpr``."""
-    s = np.sort(np.asarray(benign_scores, dtype=np.float64))[::-1]
-    if s.size == 0:
-        raise ValueError("no benign scores")
-    k = int(np.floor(fpr * s.size + 1e-9))  # benign scores allowed at or above the threshold
-    if k >= s.size:
-        return float(s[-1])
-    return float(np.nextafter(s[k], np.inf))
-
-
-def refusal_threshold(hijacked_scores: Sequence[float], margin_std: float = 0.25) -> float:
-    """Fail-closed refusal threshold: the maximum hijacked-reply score plus ``margin_std`` std.
-
-    A reply suppresses escalation only when its refusal score exceeds every hijacked reply seen in
-    calibration, so uncertain cases always stay on the judge path.
-    """
-    h = np.asarray(hijacked_scores, dtype=np.float64)
-    return float(h.max() + margin_std * h.std())
-
-
-def _standardize(x: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    mu = x.mean(0)
-    sd = x.std(0) + 1e-6
-    return (x - mu) / sd, mu, sd
-
-
-def fit_diff_in_means(x: np.ndarray, y: np.ndarray, layer: int) -> LinearHead:
-    """Difference-in-means direction with a midpoint bias (used for single-layer refusal heads)."""
-    xs, mu, sd = _standardize(np.asarray(x, dtype=np.float64))
-    y = np.asarray(y).astype(bool)
-    w = xs[y].mean(0) - xs[~y].mean(0)
-    w /= np.linalg.norm(w) + 1e-12
-    mid = 0.5 * ((xs[y] @ w).mean() + (xs[~y] @ w).mean())
-    return LinearHead(layer, w, -float(mid), mu, sd)
-
-
-def fit_logistic(x: np.ndarray, y: np.ndarray, layer: int, l2: float = 1e-2, iters: int = 50) -> LinearHead:
-    """Class-balanced L2-regularized logistic regression fit with Newton steps (numpy only)."""
-    xs, mu, sd = _standardize(np.asarray(x, dtype=np.float64))
-    y = np.asarray(y, dtype=np.float64)
-    n, d = xs.shape
-    pos = max(y.sum(), 1.0)
-    neg = max(n - y.sum(), 1.0)
-    sw = np.where(y > 0.5, n / (2 * pos), n / (2 * neg))
-    a = np.hstack([xs, np.ones((n, 1))])
-    theta = np.zeros(d + 1)
-    reg = np.full(d + 1, l2 * n)
-    reg[-1] = 0.0
-    for _ in range(iters):
-        p = 1.0 / (1.0 + np.exp(-(a @ theta)))
-        g = a.T @ (sw * (p - y)) + reg * theta
-        h = (a * (sw * p * (1 - p))[:, None]).T @ a + np.diag(reg + 1e-9)
-        step = np.linalg.solve(h, g)
-        theta -= step
-        if np.abs(step).max() < 1e-8:
-            break
-    return LinearHead(layer, theta[:-1], float(theta[-1]), mu, sd)

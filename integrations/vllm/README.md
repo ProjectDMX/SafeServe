@@ -11,6 +11,19 @@ This integration adds two signal paths to vLLM and a host-side `EngineClient`:
 | `shm_sink.py` | Shared-memory channel from TP rank 0 to the SafeServe host runtime |
 | `client.py` | `VLLMEngineClient`, the `EngineClient` used by `SafeServeRuntime` |
 
+## Required scheduling settings
+
+Set `VLLM_USE_V2_MODEL_RUNNER=0` and `VLLM_ENABLE_V1_MULTIPROCESSING=0` before
+constructing the engine. Pass `async_scheduling=False` explicitly to `LLM`. The client
+checks the environment and resolved scheduler configuration at startup. These settings
+let the host deliver each token's role before the worker processes it, including when
+a judge request advances another request on the same engine. Tensor parallelism can
+still use multiple worker ranks.
+
+The [support matrix](../../README.md#support-and-verification) lists the CPU test versions.
+The vLLM 0.29.0 QSA indexer reserves three columns beyond the full groups of four for
+the open group. Capture accepts that layout and masks unused columns.
+
 ## Backends
 
 `plugin.attach` picks the backend from the loaded model.
@@ -24,7 +37,7 @@ Capture hooks the eager attention path, so run vLLM with `cudagraph_mode=PIECEWI
 refuses full CUDA graphs. A step is observed only when every scheduled row is a single decode token
 (planned on the host from `input_batch` before the forward, identically on every TP rank). Prefill,
 mixed and speculative steps run the stock kernel and export nothing; the host treats the missing
-row as unknown attention, so the IPI firewall escalates instead of reading zero.
+decode row as unknown attention. The first token sampled during prefill needs no decode row.
 
 ## How page mass is captured
 
@@ -35,10 +48,14 @@ maximum (Algorithm 1, line 5). Attention outputs and LSE are unchanged bit for b
 
 At step end, `reduce_pagemass` rescales the tile sums with the global row maximum `M` and normalizer
 `Z`, both computed in FP64 from the stored tile maxima, and averages across query heads and
-monitored layers (line 11). Under tensor parallelism each rank reduces its local heads, one SUM
-all-reduce combines them, and rank 0 exports. The resulting row `alpha_t[p]` sums to one over pages.
+monitored layers (line 11). Under tensor parallelism each rank reduces its local heads, a collective verifies layer coverage on every rank, a SUM
+all-reduce combines complete results, and rank 0 exports. The resulting row `alpha_t[p]` sums to one over pages.
 
 ## Build
+
+Follow the [MISO serving setup](https://github.com/ProjectDMX/MISO#setup) first. Install its
+pinned vLLM, build DMI against the same PyTorch environment, and install DMI-vLLM-Integration
+and MISO. The V1 runner is required for in-process sinks and selective capture.
 
 ```bash
 # Patch the vendored FlashAttention tree that vLLM builds against, then compile
@@ -55,11 +72,13 @@ compiled out) for paired measurements.
 ## Run
 
 ```bash
-pip install -e .[vllm]
+source /path/to/MISO/env.sh
+export VLLM_USE_V2_MODEL_RUNNER=0
+export VLLM_ENABLE_V1_MULTIPROCESSING=0
+pip install -e '.[vllm,yaml]'
 export SAFESERVE_PAGEMASS=1
 export SAFESERVE_PAGEMASS_EXT=integrations/vllm/csrc/_build/observer/safeserve_pagemass_observer.so
 export SAFESERVE_PAGEMASS_LAYERS=all          # or mid4, or a comma-separated list of layer indices
-export SAFESERVE_SHM_ROOT=/dev/shm/safeserve
 ```
 
 ```python
@@ -72,21 +91,29 @@ SafeServeWorker = make_worker_class()      # subclasses miso.vllm_worker.Monitor
 ```python
 from vllm import LLM
 from integrations.vllm.client import VLLMEngineClient
+from integrations.vllm.shm_sink import instance_root
 from policies import IPIFirewall, load_heads
 from safeserve import HFTokenizer, SafeServeRuntime
 
 # Enable MISO inline head slots (and per-hook gather) so probes score inside CUDA graphs.
+root = instance_root()  # before spawning worker processes
 llm = LLM(model="Qwen/Qwen3.5-27B", enable_prefix_caching=True, worker_cls="my_workers.SafeServeWorker",
+          async_scheduling=False,
           compilation_config={"cudagraph_mode": "PIECEWISE"},
-          additional_config={"dmx_inline_head_slots": 4})
+          additional_config={"dmx_inline_head_slots": 16, "dmx_per_hook_request_gather": True,
+                             "dmx_prefill_selection": True, "dmx_hook_selection": "hidden-states",
+                             "dmx_require_sink": True})
 tok = HFTokenizer(llm.get_tokenizer())
-runtime = SafeServeRuntime(VLLMEngineClient(llm, tok), tok,
+runtime = SafeServeRuntime(VLLMEngineClient(llm, tok, shm_root=root), tok,
                            [IPIFirewall(heads=load_heads("heads/qwen3.5-27b"))])
-result = runtime.run_turn("session-0", messages, tools)
+messages = [{"role": "user", "content": "Summarize the following note."},
+            {"role": "tool", "name": "read_note", "content": "The meeting starts at noon."}]
+result = runtime.run_turn("session-0", messages)
+print(result.halted, result.text)
 ```
 
 Registering a policy installs its probe heads in the workers (`VLLMEngineClient.register_probe`,
-one inline head slot per probe) and filters delivered scores by token role on the worker/host side.
+one inline head slot per probe). The worker selects head hooks and absolute role windows before transfer.
 Generation streams decode steps as their page-mass rows and decode-probe scores arrive, and every
 finished or abandoned request drains pending copies before releasing its worker state and
 shared-memory files. The judge runs with `skip_reading_prefix_cache=True`.

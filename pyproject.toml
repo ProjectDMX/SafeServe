@@ -33,5 +33,6 @@ include = ["safeserve*", "policies*", "integrations*"]
 "integrations.bigrabbit" = ["README.md"]
 
 [tool.pytest.ini_options]
+markers = ["gpu: requires a CUDA device and the corresponding kernel backend"]
 pythonpath = ["."]
 testpaths = ["tests"]

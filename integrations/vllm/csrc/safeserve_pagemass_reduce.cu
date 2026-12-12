@@ -149,15 +149,24 @@ void safeserve_reduce_pagemass(const at::Tensor &raw, const at::Tensor &m, const
     TORCH_CHECK(raw.dim() == 5 && m.dim() == 4 && out.dim() == 2 && ws.dim() == 4,
                 "safeserve_reduce_pagemass: expected raw[L,B,H,T,PPT], m[L,B,H,T], out[B,P], ws[L,B,H,2]");
     const int L = static_cast<int>(raw.size(0));
+    TORCH_CHECK(raw.device() == m.device() && raw.device() == seq_lens.device() &&
+                raw.device() == out.device() && raw.device() == ws.device(), "mixed reduction devices");
+    TORCH_CHECK(safeserve::reducer_dims_error(raw.size(0), raw.size(1), raw.size(2), raw.size(3),
+                                             raw.size(4)) == nullptr, "invalid reduction dimensions");
+    TORCH_CHECK(raw.sizes().slice(0, 4) == m.sizes() &&
+                seq_lens.dim() == 1 && seq_lens.is_contiguous() &&
+                safeserve::reducer_output_ok(raw.size(1), raw.size(3), raw.size(4),
+                                              out.size(0), out.size(1), seq_lens.size(0)) &&
+                ws.size(0) == raw.size(0) && ws.size(1) >= raw.size(1) &&
+                ws.size(2) == raw.size(2) && ws.size(3) == 2, "mismatched reduction buffers");
+    // The active batch is a prefix of each layer's statically allocated workspace.
+    for (const auto &t : {raw, m, ws}) {
+        TORCH_CHECK(t[0].is_contiguous() && t.stride(0) >= t[0].numel(), "invalid per-layer strides");
+    }
+    TORCH_CHECK(out.is_contiguous(), "expected contiguous page-mass output");
     const int B = static_cast<int>(out.size(0));
     const int H = static_cast<int>(raw.size(2));
     const int PPT = static_cast<int>(raw.size(4));
-    const char *err = safeserve::reducer_dims_error(L, B, H, raw.size(3), PPT);
-    TORCH_CHECK(err == nullptr, "safeserve_reduce_pagemass: ", err ? err : "");
-    TORCH_CHECK(raw.size(1) >= B && m.size(1) >= B && ws.size(1) >= B && seq_lens.size(0) >= B,
-                "safeserve_reduce_pagemass: buffers hold fewer rows than out");
-    TORCH_CHECK(raw.stride(4) == 1 && raw.stride(3) == PPT && m.stride(3) == 1 && out.stride(1) == 1,
-                "safeserve_reduce_pagemass: inner dimensions must be contiguous");
     const double norm = head_norm > 0 ? double(head_norm) : double(L) * H;
     c10::cuda::CUDAGuard guard(raw.device());
     auto stream = c10::cuda::getCurrentCUDAStream(raw.device().index()).stream();

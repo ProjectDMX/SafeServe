@@ -19,10 +19,10 @@ Per decode step:
      verification) run the stock path and export nothing, which the host treats as missing
      capture (the IPI firewall then escalates instead of reading zero attention);
   3. at step end the layers are merged into one FP32 row per request, ``alpha_t[p]`` averaged
-     across query heads and monitored layers; under tensor parallelism one SUM all-reduce combines
+     across query heads and monitored layers; under tensor parallelism a coverage vote precedes the SUM of
      the ranks' local heads and rank 0 exports;
   4. rows are staged in a pinned host ring slot on a side stream ordered by a CUDA event; the
-     host drains finished slots in FIFO order into the shared-memory sink. Decode never waits.
+     host drains finished slots in FIFO order into the shared-memory sink. The copy runs asynchronously.
 
 Rows are keyed by the external request ID: vLLM's scheduler IDs carry a random 8-hex suffix,
 which is stripped exactly like the DMI integration does. Capture hooks the eager attention path,
@@ -103,55 +103,6 @@ def local_heads(n_q: int, n_kv: int, tp: int) -> Tuple[int, int]:
 def head_norm(n_layers: int, n_q_local: int, tp: int) -> int:
     """Each rank divides by the global head count so one SUM all-reduce yields the mean."""
     return n_layers * n_q_local * tp
-
-
-# ------------------------------------------------------------------- numpy references
-def emulate_emitter(logits: np.ndarray, head_dim: int, scale_log2: float = 1.0) -> Tuple[np.ndarray, np.ndarray]:
-    """What the register emitter writes for one (row, head): ``raw[T, PPT]`` and ``m[T]``.
-
-    ``logits`` are raw ``q . k`` scores over the context; values are taken in the log2 domain
-    after multiplying by ``scale_log2`` exactly like the kernel.
-    """
-    kb = kblock_n_for_head_dim(head_dim)
-    ppt = kb // PAGE
-    x = np.asarray(logits, dtype=np.float64) * scale_log2
-    t = (x.shape[0] + kb - 1) // kb
-    raw = np.zeros((t, ppt), dtype=np.float32)
-    m = np.zeros(t, dtype=np.float32)
-    run_max = -np.inf
-    for i in range(t):
-        tile = x[i * kb:(i + 1) * kb]
-        run_max = max(run_max, float(tile.max()))  # online softmax: running max up to this tile
-        m[i] = np.float32(run_max)
-        w = np.exp2(tile - float(m[i]))
-        w = np.pad(w, (0, kb - tile.shape[0]))
-        raw[i] = w.reshape(ppt, PAGE).sum(axis=1)
-    return raw, m
-
-
-def reference_reduce(raw: np.ndarray, m: np.ndarray, seq_lens: Sequence[int], norm: Optional[float] = None
-                     ) -> np.ndarray:
-    """FP64 reference of ``reduce_pagemass``. ``raw[L, B, H, T, PPT]``, ``m[L, B, H, T]`` -> ``[B, P]``."""
-    L, B, H, T, ppt = raw.shape
-    out = np.zeros((B, T * ppt), dtype=np.float64)
-    norm = float(norm if norm is not None else L * H)
-    for b in range(B):
-        tiles = min(T, (int(seq_lens[b]) + ppt * PAGE - 1) // (ppt * PAGE))
-        active = (int(seq_lens[b]) + PAGE - 1) // PAGE
-        for l in range(L):
-            for h in range(H):
-                r = raw[l, b, h, :tiles].astype(np.float64)
-                mm = m[l, b, h, :tiles].astype(np.float64)
-                sums = r.sum(axis=1)
-                ok = np.isfinite(mm) & np.isfinite(sums) & (sums > 0)
-                if not ok.any():
-                    continue
-                big = mm[ok].max()
-                z = (sums[ok] * np.exp2(mm[ok] - big)).sum()
-                w = np.where(ok, np.exp2(mm - big) / z, 0.0)
-                out[b, : tiles * ppt] += (r * w[:, None]).reshape(-1)
-        out[b, active:] = 0.0
-    return out / norm
 
 
 # --------------------------------------------------------------------- batch metadata
@@ -303,6 +254,7 @@ class StepCapture:
                  tp_size: int = 1, tp_rank: int = 0, all_reduce: Optional[Callable[[Any], None]] = None,
                  ring_slots: int = 8):
         self.n_layers = n_layers
+        self.device = device
         self.max_rows = max_rows
         self.max_pages = max_pages
         self.sink = sink
@@ -312,7 +264,7 @@ class StepCapture:
         self.observe = False
         self._items: List[Tuple[str, int]] = []
         self._seq_lens: List[int] = []
-        self._hits = 0
+        self._hits = set()
         self.stats: Dict[str, int] = {"captured_steps": 0, "skipped_steps": 0, "incomplete_steps": 0,
                                       "rows_exported": 0}
 
@@ -321,7 +273,7 @@ class StepCapture:
         """Decide before the forward whether this step is observed (identical on every TP rank)."""
         self._items = list(items)
         self._seq_lens = [pos + 1 for _, pos in self._items]
-        self._hits = 0
+        self._hits = set()
         self.observe = bool(pure_decode and self._items and len(self._items) <= self.max_rows
                             and max(self._seq_lens) <= self.max_pages * PAGE)
 
@@ -341,8 +293,10 @@ class StepCapture:
         """Whether an attention call of ``rows`` query rows belongs to the observed step."""
         return self.observe and rows == len(self._items)
 
-    def note_layer(self) -> None:
-        self._hits += 1
+    def note_layer(self, slot: int) -> None:
+        if slot in self._hits:
+            self._hits.add(-1)
+        self._hits.add(slot)
 
     # ---------------------------------------------------------------- step end
     def reduce(self, rows: int) -> Any:  # pragma: no cover - backend specific
@@ -353,13 +307,21 @@ class StepCapture:
             self.stats["skipped_steps"] += 1  # prefill, mixed or verify step: the stock path ran
             return
         rows = len(self._items)
-        out = self.reduce(rows)
-        if self.tp_size > 1 and self.all_reduce is not None:
-            self.all_reduce(out)          # every rank planned the same step, so all ranks join
         self.observe = False
-        if self._hits != self.n_layers:
-            self.stats["incomplete_steps"] += 1  # a monitored layer took the stock path: export nothing
+        complete = self._hits == set(range(self.n_layers))
+        if self.tp_size > 1:
+            if self.all_reduce is None:
+                raise RuntimeError("TP capture requires a collective")
+            # All ranks vote before touching potentially stale workspace rows.
+            vote = torch.tensor([[float(complete)]], device=self.device)
+            self.all_reduce(vote)
+            complete = vote.item() == self.tp_size
+        if not complete:
+            self.stats["incomplete_steps"] += 1
             return
+        out = self.reduce(rows)
+        if self.tp_size > 1:
+            self.all_reduce(out)
         self.stats["captured_steps"] += 1
         if self.ring is not None:
             n_pages = (max(self._seq_lens) + PAGE - 1) // PAGE
@@ -373,7 +335,6 @@ class StepCapture:
         for meta, rows in self.ring.poll(wait):
             for (req_id, pos), row in zip(meta, rows):
                 self.sink.append_pagemass(req_id, pos, row)
-                self.sink.notify(req_id, pos)
                 n += 1
         self.stats["rows_exported"] += n
         return n
@@ -399,6 +360,25 @@ class StepCapture:
             return out
 
         runner._model_forward = types.MethodType(_model_forward, runner)
+
+
+def supported_dense(impl, layer, md, kv_cache):
+    """Only full, unquantized FlashAttention decoder calls match this kernel."""
+    if type(impl).__name__ not in ("FlashAttentionImpl", "FlashAttentionBackendImpl"):
+        return False
+    if kv_cache is None or kv_cache.dtype != torch.bfloat16 or kv_cache.stride(-1) != 1:
+        return False
+    if getattr(md, "use_cascade", False) or not getattr(md, "causal", True):
+        return False
+    for obj in (impl, layer, md):
+        if (getattr(obj, "sliding_window", None) not in (None, (-1, -1), [-1, -1])
+                or getattr(obj, "alibi_slopes", None) is not None or getattr(obj, "sinks", None) is not None
+                or getattr(obj, "logits_soft_cap", None) not in (None, 0)
+                or getattr(obj, "softcap", None) not in (None, 0)
+                or getattr(obj, "kv_cache_dtype", "auto") not in ("auto", "bfloat16", "bf16", torch.bfloat16)
+                or getattr(obj, "attn_type", "decoder") != "decoder"):
+            return False
+    return True
 
 
 class PageMassCapture(StepCapture):
@@ -439,10 +419,16 @@ class PageMassCapture(StepCapture):
             md = attn_metadata
             if md is None or output is None or args or any(v is not None for v in kwargs.values()) or \
                     int(getattr(md, "max_query_len", 0)) != 1 or not cap.rows_ok(int(md.num_actual_tokens)) or \
-                    query.dtype != torch.bfloat16 or query.shape[-1] != cap.head_dim:
+                    query.dtype != torch.bfloat16 or query.shape[-1] != cap.head_dim or \
+                    output.dtype != query.dtype or not supported_dense(_self, layer, md, kv_cache):
                 return orig(layer, query, key, value, kv_cache, md, output, *args, **kwargs)
             rows = int(md.num_actual_tokens)
-            key_cache, value_cache = split_kv_cache(kv_cache, cap.head_dim)
+            try:
+                key_cache, value_cache = split_kv_cache(kv_cache, cap.head_dim)
+            except ValueError:
+                return orig(layer, query, key, value, kv_cache, md, output, *args, **kwargs)
+            if key_cache.shape[2] != cap.n_kv or query.stride(-1) != 1 or not output.is_contiguous():
+                return orig(layer, query, key, value, kv_cache, md, output, *args, **kwargs)
             q = query[:rows].view(rows, cap.n_q, cap.head_dim)
             o = output[:rows].view(rows, cap.n_q, cap.head_dim)
             lse = cap.lse[slot, : cap.n_q * rows].view(cap.n_q, rows)
@@ -452,7 +438,7 @@ class PageMassCapture(StepCapture):
                 cap.raw[slot, :rows], cap.m[slot, :rows], float(_self.scale), int(md.max_seq_len), True)
             if slot == 0:
                 cap.seq_lens[:rows].copy_(md.seq_lens[:rows])
-            cap.note_layer()
+            cap.note_layer(slot)
             return output
 
         impl.forward = types.MethodType(forward, impl)

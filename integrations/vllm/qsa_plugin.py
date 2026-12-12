@@ -99,10 +99,13 @@ class QSAPageMassCapture(StepCapture):
         rows = int(q.shape[0])
         if slot is None or out is None or not self.rows_ok(rows) or q.shape[1] != self.n_q:
             return self.stock(q, k_cache, v_cache, logical_indices, block_table, token_to_req, out)
+        try:
+            self.Q.qsa_attention_pagemass(q, k_cache, v_cache, logical_indices, block_table, token_to_req, out,
+                                          ws=self.ws, layer_slot=slot)
+        except ValueError:
+            return self.stock(q, k_cache, v_cache, logical_indices, block_table, token_to_req, out)
         self.indices[slot, :rows].copy_(logical_indices[:rows])
-        self.Q.qsa_attention_pagemass(q, k_cache, v_cache, logical_indices, block_table, token_to_req, out,
-                                      ws=self.ws, layer_slot=slot)
-        self.note_layer()
+        self.note_layer(slot)
         return out
 
     # ------------------------------------------------------------------ step end
@@ -123,6 +126,13 @@ def attach_qsa(model: Any, *, n_q: int, max_rows: int, max_model_len: int, sink:
         raise ValueError("the model has no QSA attention layers")
     chosen = [found[i] for i in resolve_layers(layers, len(found))]
     topk = int(chosen[0].module.topk_indices_buffer.shape[-1])
+    from ..bigrabbit.qsa_pagemass import supported_layout
+    if n_q % tp_size or any(l.module.topk_indices_buffer.shape[-1] != topk or
+                            not supported_layout(topk, l.module, l.module.impl, getattr(l.module, "indexer", None))
+                            for l in chosen):
+        logger.warning("Unsupported QSA layout, retaining stock attention")
+        return StepCapture(len(chosen), max_rows=max_rows, max_pages=(max_model_len + PAGE - 1) // PAGE,
+                           sink=None, device=device)
     cap = QSAPageMassCapture(chosen, n_q=n_q, topk=topk, max_rows=max_rows, max_model_len=max_model_len,
                              sink=sink, device=device, tp_size=tp_size, tp_rank=tp_rank, all_reduce=all_reduce,
                              kernels=kernels)

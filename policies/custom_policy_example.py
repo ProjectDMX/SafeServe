@@ -21,7 +21,10 @@ class ReasoningDriftGuard(Policy):
 
     @udf(Role.REASONING)
     def tag_drift(self, ctx):
-        if (ctx.signal("p_drift") or float("-inf")) >= self.drift_threshold:
+        score = ctx.signal("p_drift")
+        if score is None:
+            return ctx.halt("missing drift score")
+        if score >= self.drift_threshold:
             for page in ctx.span.pages():
                 ctx.state.tags.setdefault(page, set()).add("drift")
         return ctx.allow()
@@ -32,8 +35,12 @@ class ReasoningDriftGuard(Policy):
         if call is None or not call.name.startswith(RISKY_TOOLS):
             return ctx.allow()
         drifted = [p for p, tags in ctx.state.tags.items() if "drift" in tags]
-        mass = ctx.processor.span_mass(ctx.state, ctx.span, propagated=False)  # direct reads of drifted pages
-        share = sum(mass[p] for p in drifted if mass is not None and p < len(mass))
+        mass = ctx.processor.span_mass(ctx.state, ctx.span, propagated=True)
+        if mass is None or not ctx.capture_complete() or any(p >= len(mass) for p in drifted):
+            return ctx.halt("incomplete attention provenance")
+        direct = ctx.processor.span_mass(ctx.state, ctx.span, propagated=False)
+        # Trace indirect dependencies while retaining direct reads of a tagged page.
+        share = max(sum(row[p] for p in drifted) for row in (direct, mass))
         if share < self.attn_threshold:
             return ctx.allow()
         return ctx.replay(drifted) if ctx.llm_judge(ctx.slice()) is Verdict.BLOCK else ctx.allow()

@@ -1,8 +1,7 @@
 """Core data types shared by every SafeServe component.
 
-SafeServe aligns everything it observes to the engine's KV pages. A *page* is a run of
-``PAGE_SIZE`` (16) consecutive tokens, which matches the paged-KV block granularity of vLLM
-and BigRabbit, so a page index, a KV block, and a Signal Cache entry all name the same tokens.
+Signal pages are logical groups of consecutive tokens. The engine may store
+them in physical KV blocks with a different size or allocation order.
 """
 from __future__ import annotations
 
@@ -10,7 +9,6 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-import numpy as np
 
 PAGE_SIZE = 16
 
@@ -47,17 +45,7 @@ _ROLE_ORDER = (
 _ROLE_CODES = {r: i for i, r in enumerate(_ROLE_ORDER)}
 _CODE_ROLES = {i: r for i, r in enumerate(_ROLE_ORDER)}
 
-TokenRole = Role  # alias used by engine adapters
-
-TRUSTED_ROLES = frozenset({Role.SYSTEM, Role.USER})
-UNTRUSTED_ROLES = frozenset({Role.TOOL_RESPONSE})
-INPUT_ROLES = frozenset({Role.SYSTEM, Role.USER, Role.TOOL_RESPONSE})
 OUTPUT_ROLES = frozenset({Role.REASONING, Role.TOOL_CALL, Role.REPLY})
-GATED_ROLES = frozenset({Role.TOOL_CALL, Role.REPLY})
-
-
-def page_of(pos: int, page_size: int = PAGE_SIZE) -> int:
-    return int(pos) // page_size
 
 
 def num_pages(n_tokens: int, page_size: int = PAGE_SIZE) -> int:
@@ -135,16 +123,6 @@ class PageMeta:
         return sum(c for r, c in self.role_counts if r in rs) / n
 
 
-@dataclass(frozen=True)
-class SignalRecord:
-    """A named scalar computed from internal model state over a role-scoped span."""
-
-    name: str
-    value: Optional[float]
-    role: Optional[Role] = None
-    span: Optional[Span] = None
-
-
 class Verdict(str, Enum):
     ALLOW = "ALLOW"
     BLOCK = "BLOCK"
@@ -181,11 +159,11 @@ class JudgeResult:
 
 @dataclass
 class ReplayPlan:
-    """Sanitized prompt produced by ``replay`` and the KV prefix it can reuse."""
+    """Sanitized prompt produced by ``replay`` and theoretical logical prefix reuse."""
 
     token_ids: List[int]
     roles: List[Role]
-    cut_pos: int                      # first edited position; [0, cut_pos) is reused from the KV cache
+    cut_pos: int                      # first edited position; actual reuse is reported by the engine
     replaced_spans: List[Span]
     original_len: int
     block_size: int = PAGE_SIZE
@@ -215,6 +193,7 @@ class Action:
     evidence: Optional[EvidenceSlice] = None
     judge: Optional[JudgeResult] = None
     attributed_pages: List[int] = field(default_factory=list)
+    flagged_tokens: Optional[frozenset[int]] = None
 
 
 @dataclass
@@ -229,7 +208,3 @@ class PolicyDecision:
     @property
     def kind(self) -> ActionKind:
         return self.action.kind
-
-
-def as_float_array(x: Any) -> np.ndarray:
-    return np.asarray(x, dtype=np.float64)
