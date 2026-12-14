@@ -13,10 +13,30 @@ RTX 4090 at batch size 1.
 
 > **Integration note.** The QSA page-mass kernel hooks `bigrabbit.attention.qsa_sparse` and
 > `bigrabbit.engine.engine` directly. The HTTP `/v1/safeserve/*` routes and streamed `token_ids`
-> attach to the MISO-integrated BigRabbit server modules (`miso.bigrabbit_app`,
-> `miso.bigrabbit_serve`, `miso.bigrabbit_engine`) on BigRabbit's SafeServe/MISO branch.
-> The standalone public MISO checkout lacks these three modules. Use a compatible server branch
-> and the same tokenizer and monitor versions on both sides.
+> attach to MISO's BigRabbit server modules (`miso.bigrabbit_app`, `miso.bigrabbit_serve`,
+> `miso.bigrabbit_engine`), which ship in [ProjectDMX/MISO](https://github.com/ProjectDMX/MISO)
+> `main` and run on [ProjectDMX/DMI-BigRabbit-Integration](https://github.com/ProjectDMX/DMI-BigRabbit-Integration).
+> MISO serves request IDs as BigRabbit's decimal uid (response IDs `cmpl-<uid>`), the form
+> `uid_from_rid` maps back to the engine, and every score page carries the request's
+> `incarnation`. Use the same tokenizer and monitor versions on both sides.
+
+## Setup
+
+Clone the four BigRabbit-stack repositories inside the MISO checkout and install them as
+described in MISO's [`docs/bigrabbit.md`](https://github.com/ProjectDMX/MISO/blob/main/docs/bigrabbit.md)
+(one Python 3.12 environment with torch 2.11 and CUDA 13.0):
+
+```bash
+git clone git@github.com:ProjectDMX/MISO.git && cd MISO
+git clone git@github.com:ProjectDMX/BigRabbit.git BigRabbit
+git clone git@github.com:ProjectDMX/DMI.git DMI
+git clone git@github.com:ProjectDMX/DMI-BigRabbit-Integration.git DMI-BigRabbit-Integration
+git -C BigRabbit checkout 5c28a0b && git -C DMI checkout 86e937b
+git -C DMI-BigRabbit-Integration checkout 2d29c5d
+# install BigRabbit, DMI (with its native build) and the integration: see MISO docs/bigrabbit.md
+MISO_ENGINE=bigrabbit source env.sh        # MISO, DMI, DMI-BigRabbit-Integration, BigRabbit on PYTHONPATH
+export PYTHONPATH=/path/to/SafeServe:/path/to/SafeServe/integrations/bigrabbit:$PYTHONPATH
+```
 
 ## Sparse page mass
 
@@ -32,11 +52,11 @@ non-observing kernel bitwise.
 ## Run
 
 ```bash
-export PYTHONPATH=/path/to/SafeServe:/path/to/SafeServe/integrations/bigrabbit:$PYTHONPATH
 export SAFESERVE_SERVE=1            # /v1/safeserve/* routes and streamed token IDs
 export SAFESERVE_PAGEMASS=1         # in-kernel QSA page-mass capture
 export SAFESERVE_QSA_LAYERS=15,19,23
-# start the BigRabbit server as usual
+export MISO_API_KEY=...             # edit "model" in the config to your local checkpoint first
+python -m miso.serve --config configs/miso_qwen38_flash_next_bigrabbit.json
 ```
 
 The client opts in with `x-safeserve-pagemass: 1` and a fresh 32-byte hex `x-safeserve-owner` secret. GET and DELETE require the same owner header. Every streamed chunk then carries
