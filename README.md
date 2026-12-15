@@ -1,26 +1,24 @@
 <div align="center">
   <h1>SafeServe</h1>
-  <p><strong>Secure LLM agents by reading what the model computes, not just what it outputs.</strong></p>
+  <p><strong>Programmable introspective serving for securing LLM agents.</strong></p>
   <p>
     | <a href="#citation"><b>Paper</b></a> |
     <a href="integrations/vllm/README.md"><b>vLLM Guide</b></a> |
     <a href="integrations/bigrabbit/README.md"><b>BigRabbit Guide</b></a> |
     <a href="docs/runtime.md"><b>Runtime Docs</b></a> |
-    <a href="https://github.com/ProjectDMX/MISO"><b>MISO</b></a> |
-    <a href="https://github.com/ProjectDMX/BigRabbit"><b>BigRabbit</b></a> |
   </p>
 </div>
 
-Stop indirect prompt injections inside the serving engine with up to **8× lower attack success**, **≤ 1.4% false blocks** on authorized tasks, and **< 5% benign latency overhead** on 27B–125B reasoning models.
+Run multiple runtime guardrails (from indirect prompt injection firewalls to reasoning-drift and risky-command checks) directly inside vLLM and BigRabbit by reading live model internals, with **< 5% benign latency overhead** and **bitwise-identical attention outputs**.
 
 ## About
 
-SafeServe is an introspective serving runtime for [vLLM](https://github.com/vllm-project/vllm) and [BigRabbit](https://github.com/ProjectDMX/BigRabbit). Even when an agent gets hijacked over long contexts and multi-turn reasoning, the model's internal activations already carry early signs of suspicious instructions and resistance before reasoning reframes the injection into a routine call. SafeServe captures those signals directly inside the forward pass so guardrails can verify actions before they execute:
+SafeServe is a programmable introspective serving runtime for [vLLM](https://github.com/vllm-project/vllm) and [BigRabbit](https://github.com/ProjectDMX/BigRabbit). It exposes live model internals (hidden states and page-level attention) as first-class runtime signals so operators can write multi-policy guardrails in Python over **signals**, host-side **user-defined functions (UDFs)**, and **actions**, without changing model weights or engine schedulers. Even when an agent fails across long contexts and multi-turn reasoning (for example, when reasoning reframes an injected instruction into a routine tool call), internal activations and attention retain early cues that SafeServe captures inside the forward pass:
 
+- **Multi-Policy Programmable Runtime**: Host multiple operator-defined guardrails concurrently (such as indirect prompt injection firewalls, reasoning-drift monitors, and risky-command checks) over one shared forward pass.
 - **Graph-Safe Role-Scoped Probes**: Runs frozen linear probes on GPU inside static CUDA graphs via [MISO](https://github.com/ProjectDMX/MISO) and [DMI](https://github.com/ProjectDMX/DMI), scoped to agent roles (`tool_response`, `tool_call`, `reply`, `reasoning`).
 - **In-Kernel Attention Capture**: Sums per-page attention mass in registers inside fused FlashAttention split-KV and Triton QSA decode kernels with bitwise-identical attention outputs.
-- **Prefix-Aligned Signal Cache**: Caches probe scores and multi-hop attention links alongside KV prefix blocks so multi-turn prefix hits reuse prior signals without re-prefilling.
-- **Programmable Policies & Clean-Prefix Replay**: Express guardrails as short Python UDFs (`allow`, `slice`, `llm_judge`, `replay`) that isolate linked evidence pages for verification and recover from the longest clean KV prefix on a block.
+- **Prefix-Aligned Signal Cache & Recovery**: Caches probe scores and multi-hop attention links alongside KV prefix blocks across turns, supporting bounded isolated verification (`slice`, `llm_judge`) and clean-prefix `replay`.
 
 <div align="center">
   <img alt="SafeServe Architecture" src="assets/architecture.png" width="95%">
@@ -144,7 +142,7 @@ For more details:
 
 ## Benchmarks
 
-Measured on Qwen3.5-27B (1×H100, vLLM) and Flash-Next 125B MoE (2×H100 vLLM and 1×RTX 4090 BigRabbit), with reasoning enabled:
+Evaluated with the built-in indirect prompt injection (IPI) firewall policy on Qwen3.5-27B (1×H100, vLLM) and Flash-Next 125B MoE (2×H100 vLLM and 1×RTX 4090 BigRabbit), with reasoning enabled:
 
 | Metric | Result |
 | --- | --- |
