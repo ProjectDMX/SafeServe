@@ -1,7 +1,11 @@
-# SafeServe: Securing LLM Agents via Introspective Serving
+# SafeServe
 
-Code for **SafeServe: Securing LLM Agents via Introspective Serving**
-(Yibo Zhao, Yunze Zhao, Nengneng Yu, Sixian Xiong, Zaoxing Liu; University of Maryland, College Park).
+**Securing LLM agents via introspective serving.**
+
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.10%2B-3776ab)](pyproject.toml)
+[![vLLM](https://img.shields.io/badge/engine-vLLM-4b32c3)](integrations/vllm/README.md)
+[![BigRabbit](https://img.shields.io/badge/engine-BigRabbit-2f855a)](integrations/bigrabbit/README.md)
 
 Large language model (LLM) agents execute privileged actions over untrusted external inputs, where
 text-only guardrails struggle to stop attacks such as indirect prompt injection reliably and
@@ -17,7 +21,8 @@ and [BigRabbit](https://github.com/ProjectDMX/BigRabbit). It runs role-scoped li
 static CUDA graphs, captures page-level attention in registers inside fused dense and sparse decode
 kernels with bitwise-identical attention outputs, caches both alongside KV prefix blocks across
 turns, and lets operators express guardrails as Python policies over **signals**, **user-defined
-functions (UDFs)**, and **actions**.
+functions (UDFs)**, and **actions**. For full design details and evaluation, see our
+[paper](#citation) (arXiv link coming soon).
 
 ![SafeServe architecture](assets/architecture.png)
 
@@ -55,8 +60,7 @@ overlay, and HTTP client).
 
 ## Writing a Policy
 
-The simplified indirect prompt injection policy from Figure 2 of the paper fits in 15 lines of
-Python:
+A simplified indirect prompt injection firewall fits in 15 lines of Python:
 
 ```python
 from safeserve import Policy, ProbeSignal, Role, Verdict, udf
@@ -85,8 +89,7 @@ class SimpleIPIPolicy(Policy):
         return ctx.replay() if verdict is Verdict.BLOCK else ctx.allow()
 ```
 
-[`policies/ipi_firewall.py`](policies/ipi_firewall.py) implements the full IPI firewall evaluated
-in the paper:
+[`policies/ipi_firewall.py`](policies/ipi_firewall.py) implements the full IPI firewall:
 
 1. **Flag at prefill.** `p_inj` scores `tool_response` tokens in 16-token sliding windows (stride 4)
    and weights each flagged page by its flagged-token fraction `w_p`.
@@ -213,10 +216,10 @@ CUDA_VISIBLE_DEVICES="" python -m pytest -q
 To step through a no-GPU control-flow walkthrough (injection detection, judge escalation, and
 clean-prefix replay), run `CUDA_VISIBLE_DEVICES="" python examples/quickstart_cpu.py`.
 
-## Results
+## Benchmarks
 
-Summary of paper results on Qwen3.5-27B (1×H100, vLLM) and Flash-Next 125B MoE (2×H100 vLLM and
-1×RTX 4090 BigRabbit), with reasoning enabled:
+Measured on Qwen3.5-27B (1×H100, vLLM) and Flash-Next 125B MoE (2×H100 vLLM and 1×RTX 4090
+BigRabbit), with reasoning enabled:
 
 | Metric | Result |
 | --- | --- |
