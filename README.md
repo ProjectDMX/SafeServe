@@ -24,37 +24,6 @@ SafeServe is a programmable introspective serving runtime for [vLLM](https://git
   <img alt="SafeServe Architecture" src="assets/architecture.png" width="95%">
 </div>
 
-## Policy in 15 Lines
-
-```python
-from safeserve import Policy, ProbeSignal, Role, Verdict, udf
-
-class SimpleIPIPolicy(Policy):
-    name = "simple_ipi"
-
-    def __init__(self, heads):
-        self.heads = heads
-        super().__init__()
-
-    def signals(self):
-        return [ProbeSignal("p_inj", Role.TOOL_RESPONSE, self.heads, "window_peak", threshold=0.0)]
-
-    @udf(Role.TOOL_CALL)
-    def on_tool_call(self, ctx):
-        flags = ctx.flagged("p_inj")
-        if not flags.complete:
-            return ctx.halt("missing injection scores")
-        if not flags:
-            return ctx.allow()
-        mass = ctx.attention(flag="p_inj")
-        if mass.complete and mass.value < 0.1:
-            return ctx.allow()
-        verdict = ctx.llm_judge(ctx.slice(flag="p_inj"))
-        return ctx.replay() if verdict is Verdict.BLOCK else ctx.allow()
-```
-
-See [`policies/ipi_firewall.py`](policies/ipi_firewall.py) for the full IPI firewall (adding decode refusal filtering, reply gating, and per-turn denylisting) and [`policies/custom_policy_example.py`](policies/custom_policy_example.py) for a second policy running concurrently on the same forward pass.
-
 ## Getting Started
 
 ### vLLM
@@ -139,6 +108,48 @@ For more details:
 - [BigRabbit integration guide](integrations/bigrabbit/README.md) (Triton QSA kernel and single-GPU overlay)
 - [Runtime contracts and fail-closed notes](docs/runtime.md)
 - [Model configs](configs/ipi_firewall_vllm.yaml) (`configs/ipi_firewall_vllm.yaml`, `configs/ipi_firewall_bigrabbit.yaml`)
+
+## Writing a Policy
+
+Every SafeServe policy defines three pieces and can run alongside other policies on the same `SafeServeRuntime(..., policies=[policy_a, policy_b])`:
+
+- **Signals (`signals`)**: Which frozen linear probe heads to run on which roles (for example, `Role.TOOL_RESPONSE`, `Role.REASONING`, or `Role.TOOL_CALL`).
+- **UDF (`@udf(Role.XXX)`)**: Host-side Python logic triggered when an output segment finishes, with access to cached probe scores and cross-turn attention (`ctx.flagged`, `ctx.attention`).
+- **Actions (`ctx.*`)**: Built-in enforcement actions (`allow`, `slice` + `llm_judge`, `replay`, `halt`) or custom host-side actions.
+
+Example policy that guards pending `tool_call` outputs against suspicious `tool_response` pages:
+
+```python
+from safeserve import Policy, ProbeSignal, Role, Verdict, udf
+
+class SimpleIPIPolicy(Policy):
+    name = "simple_ipi"
+
+    def __init__(self, heads):
+        self.heads = heads
+        super().__init__()
+
+    # 1. Declare signals to capture inside the engine
+    def signals(self):
+        return [ProbeSignal("p_inj", Role.TOOL_RESPONSE, self.heads, "window_peak", threshold=0.0)]
+
+    # 2. Inspect signals and attention before releasing a tool_call
+    @udf(Role.TOOL_CALL)
+    def on_tool_call(self, ctx):
+        flags = ctx.flagged("p_inj")
+        if not flags.complete:
+            return ctx.halt("missing injection scores")
+        if not flags:
+            return ctx.allow()
+        mass = ctx.attention(flag="p_inj")
+        if mass.complete and mass.value < 0.1:
+            return ctx.allow()
+        # 3. Verify linked evidence in an isolated pass, or replay from the clean prefix
+        verdict = ctx.llm_judge(ctx.slice(flag="p_inj"))
+        return ctx.replay() if verdict is Verdict.BLOCK else ctx.allow()
+```
+
+See [`policies/ipi_firewall.py`](policies/ipi_firewall.py) for the full IPI firewall (adding decode refusal filtering, reply gating, and per-turn denylisting) and [`policies/custom_policy_example.py`](policies/custom_policy_example.py) for a second policy (`ReasoningDriftGuard`) running concurrently on the same forward pass.
 
 ## Benchmarks
 
