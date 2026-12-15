@@ -1,9 +1,7 @@
-# IPI firewall on BigRabbit for single-GPU local serving: Flash-Next 125B on a 24 GB RTX 4090 with
-# MoE CPU offloading, batch size 1. Decode probes score generated tokens only, so prefill
-# activations stay off the PCIe link shared with expert offloading.
-#
-# PLACEHOLDERS: the threshold values below are illustrative and uncalibrated, and the head directory
-# must hold your own trained heads (load_heads raises when it holds no *.npz file).
+# IPI firewall configuration for BigRabbit on a single 24 GB RTX 4090 (Flash-Next 125B with MoE CPU
+# offloading, batch size 1). Decode probes run on generated tokens only so prefill activations stay
+# off the PCIe link shared with expert offloading. Point `heads` to your calibrated *.npz directory
+# produced by scripts/train_probes.py.
 
 runtime:
   page_size: 16
@@ -18,14 +16,14 @@ model:
   name: flash-next-125b
   engine: bigrabbit                 # https://github.com/ProjectDMX/BigRabbit
   moe_cpu_offload: true
-  heads: heads/flash-next-125b      # placeholder path
+  heads: heads/flash-next-125b
 
 pagemass:
   qsa_layers: [15, 19, 23]          # monitored QSA layers (SAFESERVE_QSA_LAYERS)
   max_rows: 128
   max_pages: 2048                   # 32K tokens at 16 tokens per page
 
-policy:                             # illustrative values, calibrate before use
+policy:                             # calibrate via scripts/train_probes.py
   inj_threshold: 0.0
   tau_hi: 0.10
   tau_lo: 0.03

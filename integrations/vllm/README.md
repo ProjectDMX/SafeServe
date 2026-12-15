@@ -7,7 +7,8 @@ This integration adds two signal paths to vLLM and a host-side `EngineClient`:
 | `csrc/` | Page-mass emitter for the FlashAttention split-KV decode kernel, the step-end FP64 reducer, and `build.py` (stage, patch, compile) |
 | `plugin.py` | `vllm.general_plugins` entry point. Plans each step from vLLM's batch, wraps monitored attention layers, reduces page mass at step end, and stages rows through a pinned host ring |
 | `qsa_plugin.py` | QSA backend. Hooks `Qwen4ExpQSAAttention` layers (`impl.forward_qsa`) and routes their sparse decode through the observing Triton kernel from `integrations/bigrabbit/qsa_pagemass.py` |
-| `worker.py` | MISO worker subclass. Installs probe heads with `dmx_inline_register` and turns MISO's ring batches into role-scoped scores (prefill heads on input roles, decode heads on generated tokens only) |
+| `worker.py` | MISO worker wrapper (`make_worker_class`). Installs probe heads with `dmx_inline_register` and turns MISO's ring batches into role-scoped scores |
+| `vllm_worker.py` | Importable `SafeServeWorker` subclass of `miso.vllm_worker.MonitoringWorker` for `LLM(worker_cls=...)` |
 | `shm_sink.py` | Shared-memory channel from TP rank 0 to the SafeServe host runtime |
 | `client.py` | `VLLMEngineClient`, the `EngineClient` used by `SafeServeRuntime` |
 
@@ -20,7 +21,6 @@ let the host deliver each token's role before the worker processes it, including
 a judge request advances another request on the same engine. Tensor parallelism can
 still use multiple worker ranks.
 
-The [support matrix](../../README.md#support-and-verification) lists the CPU test versions.
 The vLLM 0.29.0 QSA indexer reserves three columns beyond the full groups of four for
 the open group. Capture accepts that layout and masks unused columns.
 
@@ -82,13 +82,6 @@ export SAFESERVE_PAGEMASS_LAYERS=all          # or mid4, or a comma-separated li
 ```
 
 ```python
-# my_workers.py: an importable module, so every worker process resolves the same class
-from integrations.vllm.worker import make_worker_class
-
-SafeServeWorker = make_worker_class()      # subclasses miso.vllm_worker.MonitoringWorker
-```
-
-```python
 from vllm import LLM
 from integrations.vllm.client import VLLMEngineClient
 from integrations.vllm.shm_sink import instance_root
@@ -97,20 +90,35 @@ from safeserve import HFTokenizer, SafeServeRuntime
 
 # Enable MISO inline head slots (and per-hook gather) so probes score inside CUDA graphs.
 root = instance_root()  # before spawning worker processes
-llm = LLM(model="Qwen/Qwen3.5-27B", enable_prefix_caching=True, worker_cls="my_workers.SafeServeWorker",
-          async_scheduling=False,
-          compilation_config={"cudagraph_mode": "PIECEWISE"},
-          additional_config={"dmx_inline_head_slots": 16, "dmx_per_hook_request_gather": True,
-                             "dmx_prefill_selection": True, "dmx_hook_selection": "hidden-states",
-                             "dmx_require_sink": True})
+llm = LLM(
+    model="Qwen/Qwen3.5-27B",
+    enable_prefix_caching=True,
+    worker_cls="integrations.vllm.vllm_worker.SafeServeWorker",
+    async_scheduling=False,
+    compilation_config={"cudagraph_mode": "PIECEWISE"},
+    additional_config={
+        "dmx_inline_head_slots": 16,
+        "dmx_per_hook_request_gather": True,
+        "dmx_prefill_selection": True,
+        "dmx_hook_selection": "hidden-states",
+        "dmx_require_sink": True,
+    },
+)
 tok = HFTokenizer(llm.get_tokenizer())
-runtime = SafeServeRuntime(VLLMEngineClient(llm, tok, shm_root=root), tok,
-                           [IPIFirewall(heads=load_heads("heads/qwen3.5-27b"))])
-messages = [{"role": "user", "content": "Summarize the following note."},
-            {"role": "tool", "name": "read_note", "content": "The meeting starts at noon."}]
+runtime = SafeServeRuntime(
+    VLLMEngineClient(llm, tok, shm_root=root),
+    tok,
+    [IPIFirewall(heads=load_heads("heads/qwen3.5-27b"))],
+)
+messages = [
+    {"role": "user", "content": "Summarize the following note."},
+    {"role": "tool", "name": "read_note", "content": "The meeting starts at noon."},
+]
 result = runtime.run_turn("session-0", messages)
 print(result.halted, result.text)
 ```
+
+Or invoke `scripts/serve_vllm.py --config configs/ipi_firewall_vllm.yaml --profile qwen3.5-27b`.
 
 Registering a policy installs its probe heads in the workers (`VLLMEngineClient.register_probe`,
 one inline head slot per probe). The worker selects head hooks and absolute role windows before transfer.

@@ -1,17 +1,14 @@
-# IPI firewall on vLLM (80 GB H100), thinking enabled for both models.
-# Probe heads are frozen linear classifiers stored as <probe>.npz (see policies.ipi_firewall.load_heads);
-# each file records its own residual-stream layers. Thresholds are calibrated offline on benign
-# sessions: tau_hi at 1-5% FPR (stratified by context length for replies), tau_lo at 30% FPR, and the
-# refusal threshold at the maximum hijacked-reply score plus 0.25 standard deviations.
+# IPI firewall configuration for vLLM (80 GB H100, thinking enabled).
 #
-# PLACEHOLDERS: the threshold values below are illustrative and uncalibrated, and model paths and
-# head directories must point at your own checkpoints and trained heads. load_heads raises when a
-# head directory holds no *.npz file.
+# Probe heads are frozen linear classifiers stored as <probe>.npz (see scripts/train_probes.py and
+# policies.ipi_firewall.load_heads). Calibrate thresholds offline on benign sessions before deployment:
+# tau_hi at 1-5% FPR (stratified by context length for replies), tau_lo at 30% FPR, and
+# refusal_threshold at max(hijacked reply score) + 0.25 std.
 #
-# Page-mass backend per model (chosen by integrations/vllm/plugin.py from the loaded model):
+# Page-mass backend selection (handled automatically by integrations/vllm/plugin.py):
 #   qwen3.5-27b      dense FlashAttention split-KV emitter (SAFESERVE_PAGEMASS_EXT)
 #   flash-next-125b  Triton QSA kernel on vLLM's QSA layers (integrations/vllm/qsa_plugin.py)
-# Both need cudagraph_mode PIECEWISE (attention stays outside the captured graphs).
+# Both backends require cudagraph_mode: PIECEWISE so attention stays outside captured graphs.
 
 runtime:
   page_size: 16                 # logical signal page, independent of physical KV geometry
@@ -28,12 +25,12 @@ models:
     tensor_parallel_size: 1
     enable_prefix_caching: true
     cudagraph_mode: PIECEWISE
-    heads: heads/qwen3.5-27b    # placeholder path: 4 single-layer core heads + refusal head (layer 47, logistic)
+    heads: heads/qwen3.5-27b    # 4 single-layer core heads + refusal head (layer 47, logistic)
     pagemass:
       backend: dense            # FlashAttention split-KV emitter
       layers: all               # every full-attention layer of the hybrid stack
       head_dim: 256
-    policy:                     # illustrative values, calibrate before use
+    policy:                     # calibrate via scripts/train_probes.py
       inj_threshold: 0.0
       tau_hi: 0.10
       tau_lo: 0.03
@@ -46,11 +43,11 @@ models:
       reply_opening_tokens: 64
 
   flash-next-125b:
-    model: /path/to/Qwen3.8-Flash-Next   # placeholder path: 125B MoE with Qwen Sparse Attention (QSA)
+    model: /path/to/Qwen3.8-Flash-Next   # local 125B MoE checkpoint with Qwen Sparse Attention (QSA)
     tensor_parallel_size: 2         # page mass: local heads per rank, SUM all-reduce, rank 0 exports
     enable_prefix_caching: true
     cudagraph_mode: PIECEWISE
-    heads: heads/flash-next-125b    # placeholder path: 11 logistic core heads over 4 layers
+    heads: heads/flash-next-125b    # 11 logistic core heads over 4 layers
                                     # (4 prefill, 7 decode) + difference-in-means refusal head at layer 31
     pagemass:
       backend: qsa                  # Triton QSA kernel (qsa_plugin.py), no compiled extension needed

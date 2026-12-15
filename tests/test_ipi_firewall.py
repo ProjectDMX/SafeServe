@@ -397,3 +397,47 @@ def test_shipped_configs_match_the_readme_snippet():
     br = yaml.safe_load((root / "configs/ipi_firewall_bigrabbit.yaml").read_text())
     SafeServeRuntime(SimulatedEngine(tok, lambda p: pay()), tok,
                      [IPIFirewall(IPIFirewallConfig.from_dict(br["policy"]))], **br["runtime"])
+
+
+def test_train_probes_cli_roundtrip(tmp_path):
+    import json
+    import pathlib
+    import subprocess
+    import sys
+    import numpy as np
+    from policies import load_heads
+
+    root = pathlib.Path(__file__).resolve().parents[1]
+    rng = np.random.default_rng(7)
+    x_pos = rng.normal(loc=1.5, scale=0.5, size=(2, 40, 8)).astype(np.float32)
+    x_neg = rng.normal(loc=-1.5, scale=0.5, size=(2, 40, 8)).astype(np.float32)
+    x = np.concatenate([x_pos, x_neg], axis=1)
+    y = np.array([1] * 40 + [0] * 40, dtype=np.int64)
+    ds = tmp_path / "train.npz"
+    np.savez(ds, layers=np.array([15, 23], dtype=np.int64), X=x, y=y)
+
+    out_dir = tmp_path / "heads"
+    proc = subprocess.run(
+        [sys.executable, str(root / "scripts/train_probes.py"),
+         "--data", str(ds), "--name", "p_inj", "--out-dir", str(out_dir),
+         "--method", "logistic", "--fpr", "0.05"],
+        check=True, capture_output=True, text=True,
+    )
+    summary = json.loads(proc.stdout)
+    assert summary["auroc"] > 0.95
+    loaded = load_heads(out_dir)
+    assert [h.layer for h in loaded["p_inj"]] == [15, 23]
+
+    ds_ref = tmp_path / "refusal.npz"
+    np.savez(ds_ref, X=x[0], y=y)
+    proc_ref = subprocess.run(
+        [sys.executable, str(root / "scripts/train_probes.py"),
+         "--data", str(ds_ref), "--layer", "31", "--name", "p_refusal",
+         "--out-dir", str(out_dir), "--method", "diff_in_means",
+         "--refusal-margin-std", "0.25"],
+        check=True, capture_output=True, text=True,
+    )
+    ref_summary = json.loads(proc_ref.stdout)
+    assert "refusal_threshold" in ref_summary
+    loaded = load_heads(out_dir, required=("p_inj", "p_refusal"))
+    assert [h.layer for h in loaded["p_refusal"]] == [31]
