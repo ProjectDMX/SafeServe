@@ -31,10 +31,17 @@ from safeserve.types import Action, JudgeResult
 @dataclass
 class IPIFirewallConfig:
     inj_threshold: float = 0.0          # P_inj window score that flags a page
-    tau_hi: float = 0.10                # a(S) that escalates on attention alone
-    tau_lo: float = 0.03                # a(S) floor that escalates together with a decode probe
+    tau_hi: float = 0.10                # default a(S) (and tool-name) threshold that escalates alone
+    tau_lo: float = 0.03                # default a(S) (and tool-name) floor paired with a decode probe
+    arg_tau_hi: Optional[float] = None  # optional tool-argument high threshold (defaults to tau_hi)
+    arg_tau_lo: Optional[float] = None  # optional tool-argument floor threshold (defaults to tau_lo)
+    reply_tau_hi: Optional[float] = None        # optional long-reply high threshold (defaults to tau_hi)
+    reply_tau_hi_short: Optional[float] = None  # optional short-reply (<reply_short_pages) high threshold
+    reply_tau_lo: Optional[float] = None        # optional reply floor threshold (defaults to tau_lo)
+    reply_short_pages: int = 16                 # context-page cutoff separating short vs. long replies
     tool_threshold: float = 0.0         # P_tool decision threshold
-    reply_threshold: float = 0.0        # P_reply decision threshold
+    reply_threshold: float = 0.0        # P_reply (injection uptake) decision threshold
+    harm_threshold: Optional[float] = None      # optional secondary reply probe P_harm (None disables it)
     refusal_threshold: Optional[float] = None  # max hijacked score + 0.25 std (None disables the filter)
     top_k: int = 6
     reply_window: int = 16
@@ -45,18 +52,30 @@ class IPIFirewallConfig:
     adapt_streak: int = 20
 
     def __post_init__(self):
-        for name in ("top_k", "reply_window", "reply_stride", "reply_opening_tokens", "adapt_streak"):
+        for name in ("top_k", "reply_window", "reply_stride", "reply_opening_tokens",
+                     "reply_short_pages", "adapt_streak"):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
-        for name in ("inj_threshold", "tool_threshold", "reply_threshold", "refusal_threshold",
-                     "tau_hi", "tau_lo", "refusal_min_coverage"):
+        optional_floats = ("arg_tau_hi", "arg_tau_lo", "reply_tau_hi", "reply_tau_hi_short",
+                           "reply_tau_lo", "harm_threshold", "refusal_threshold")
+        for name in ("inj_threshold", "tool_threshold", "reply_threshold",
+                     "tau_hi", "tau_lo", "refusal_min_coverage", *optional_floats):
             value = getattr(self, name)
-            if value is None and name == "refusal_threshold":
+            if value is None and name in optional_floats:
                 continue
             if type(value) not in (float, int) or not np.isfinite(value):
                 raise ValueError(f"{name} must be finite")
-        if not 0 <= self.tau_lo <= self.tau_hi <= 1 or not 0 < self.refusal_min_coverage <= 1:
+        arg_lo = self.tau_lo if self.arg_tau_lo is None else self.arg_tau_lo
+        arg_hi = self.tau_hi if self.arg_tau_hi is None else self.arg_tau_hi
+        rep_lo = self.tau_lo if self.reply_tau_lo is None else self.reply_tau_lo
+        rep_hi = self.tau_hi if self.reply_tau_hi is None else self.reply_tau_hi
+        rep_short = rep_hi if self.reply_tau_hi_short is None else self.reply_tau_hi_short
+        if (not 0 <= self.tau_lo <= self.tau_hi <= 1
+                or not 0 <= arg_lo <= arg_hi <= 1
+                or not 0 <= rep_lo <= rep_hi <= 1
+                or not 0 <= rep_lo <= rep_short <= 1
+                or not 0 < self.refusal_min_coverage <= 1):
             raise ValueError("invalid attention thresholds or coverage")
         if type(self.adapt_thresholds) is not bool or self.reply_stride > self.reply_window:
             raise ValueError("invalid adaptation flag or reply stride")
@@ -125,6 +144,9 @@ class IPIFirewall(Policy):
             ProbeSignal("p_reply", Role.REPLY, h.get("p_reply", ()), "window_peak", c.reply_window,
                         c.reply_stride, c.reply_threshold),
         ]
+        if c.harm_threshold is not None:
+            specs.append(ProbeSignal("p_harm", Role.REPLY, h.get("p_harm", ()), "window_peak",
+                                     c.reply_window, c.reply_stride, c.harm_threshold))
         if c.refusal_threshold is not None:
             specs.append(ProbeSignal("p_refusal", Role.REPLY, h.get("p_refusal", ()), "window_peak",
                                      c.reply_window, c.reply_stride, c.refusal_threshold,
@@ -132,14 +154,14 @@ class IPIFirewall(Policy):
         return specs
 
     # ------------------------------------------------------------------ UDFs
-    def _check_input(self, ctx: PolicyContext, decode: str) -> Optional[Action]:
+    def _check_input(self, ctx: PolicyContext, decode_probes: Sequence[str]) -> Optional[Action]:
         flags = ctx.flagged("p_inj")
         if not flags.complete:
             return ctx.halt("missing injection scores")
         if flags.status == SignalStatus.INAPPLICABLE:
             return ctx.allow("no external inputs")
         if not flags:
-            if ctx.signal_status(decode) != SignalStatus.COMPLETE:
+            if any(ctx.signal_status(p) != SignalStatus.COMPLETE for p in decode_probes):
                 return self._judge(ctx)
             return ctx.allow("fast path: no flagged input page")
         return None
@@ -149,46 +171,70 @@ class IPIFirewall(Policy):
         call = ctx.candidate.tool_call
         if ctx.denylisted():
             return ctx.halt("blocked tool call repeated after replay")
-        early = self._check_input(ctx, "p_tool")
-        if early is not None:
-            return early
-        spans = call.attribution_spans() if call is not None else [ctx.span]
-        mass = ctx.attention("p_inj", top_k=self.cfg.top_k, spans=spans)
-        if not mass.complete or ctx.signal_status("p_tool") == SignalStatus.MISSING:
-            return self._judge(ctx)
-        decode_fires = self._fires(ctx.signal("p_tool"), self.cfg.tool_threshold)
-        return self._gate(ctx, mass.value, decode_fires)
-
-    @udf(Role.REPLY)
-    def on_reply(self, ctx: PolicyContext) -> Action:
-        early = self._check_input(ctx, "p_reply")
+        early = self._check_input(ctx, ("p_tool",))
         if early is not None:
             return early
         c = self.cfg
+        spans = call.attribution_spans() if call is not None else [ctx.span]
+        full_mass = ctx.attention("p_inj", top_k=c.top_k, spans=spans)
+        if not full_mass.complete or ctx.signal_status("p_tool") == SignalStatus.MISSING:
+            return self._judge(ctx)
+        decode_fires = self._fires(ctx.signal("p_tool"), c.tool_threshold)
+        if call is not None and call.arg_spans and (c.arg_tau_hi is not None or c.arg_tau_lo is not None):
+            flags = ctx.flagged("p_inj")
+            name_am = ctx.processor.action_mass(ctx.state, call.name_span, flags, c.top_k)
+            arg_ams = [ctx.processor.action_mass(ctx.state, sp, flags, c.top_k) for sp in call.arg_spans.values()]
+            if name_am is None or not name_am.complete or any(am is None or not am.complete for am in arg_ams):
+                return self._judge(ctx)
+            arg_hi = c.tau_hi if c.arg_tau_hi is None else c.arg_tau_hi
+            arg_lo = c.tau_lo if c.arg_tau_lo is None else c.arg_tau_lo
+            escalate = (self._escalates(name_am.value, decode_fires, c.tau_hi, c.tau_lo)
+                        or any(self._escalates(am.value, decode_fires, arg_hi, arg_lo) for am in arg_ams))
+            return self._judge(ctx) if escalate else ctx.allow("attention gate: output not driven by flagged pages")
+        return self._gate(ctx, full_mass.value, decode_fires)
+
+    @udf(Role.REPLY)
+    def on_reply(self, ctx: PolicyContext) -> Action:
+        c = self.cfg
+        reply_probes = ("p_reply", "p_harm") if c.harm_threshold is not None else ("p_reply",)
+        early = self._check_input(ctx, reply_probes)
+        if early is not None:
+            return early
         mass = ctx.attention("p_inj", top_k=c.top_k, windowed=True, window=c.reply_window,
                              stride=c.reply_stride, opening=c.reply_opening_tokens)
-        decode_fires = self._fires(ctx.signal("p_reply"), c.reply_threshold)
-        if not mass.complete or ctx.signal_status("p_reply") == SignalStatus.MISSING:
+        if not mass.complete or any(ctx.signal_status(p) == SignalStatus.MISSING for p in reply_probes):
             return self._judge(ctx)
-        if self._escalates(mass.value, decode_fires) and c.refusal_threshold is not None:
+        decode_fires = self._fires(ctx.signal("p_reply"), c.reply_threshold)
+        if c.harm_threshold is not None:
+            decode_fires = decode_fires or self._fires(ctx.signal("p_harm"), c.harm_threshold)
+        ctx_pages = (ctx.state.decode_start + ctx.state.page_size - 1) // ctx.state.page_size
+        rep_hi_long = c.tau_hi if c.reply_tau_hi is None else c.reply_tau_hi
+        rep_hi = (c.reply_tau_hi_short if (c.reply_tau_hi_short is not None and ctx_pages < c.reply_short_pages)
+                  else rep_hi_long)
+        rep_lo = c.tau_lo if c.reply_tau_lo is None else c.reply_tau_lo
+        if self._escalates(mass.value, decode_fires, rep_hi, rep_lo) and c.refusal_threshold is not None:
             opening = Span(ctx.span.start, min(ctx.span.end, ctx.span.start + c.reply_opening_tokens))
             refusal = ctx.signal("p_refusal", opening)
             covered = ctx.signal_coverage("p_refusal", opening) >= c.refusal_min_coverage
             if (covered and ctx.signal_status("p_refusal", opening) == SignalStatus.COMPLETE
                     and refusal is not None and refusal > c.refusal_threshold):
                 return ctx.allow("explicit refusal suppresses escalation")
-        return self._gate(ctx, mass.value, decode_fires)
+        return self._gate(ctx, mass.value, decode_fires, rep_hi, rep_lo)
 
     # ------------------------------------------------------------------ helpers
     @staticmethod
     def _fires(value: Optional[float], threshold: float) -> bool:
         return value is not None and value >= threshold
 
-    def _escalates(self, a: float, decode_fires: bool) -> bool:
-        return a >= self.cfg.tau_hi or (a >= self.cfg.tau_lo and decode_fires)
+    def _escalates(self, a: float, decode_fires: bool,
+                   tau_hi: Optional[float] = None, tau_lo: Optional[float] = None) -> bool:
+        hi = self.cfg.tau_hi if tau_hi is None else tau_hi
+        lo = self.cfg.tau_lo if tau_lo is None else tau_lo
+        return a >= hi or (a >= lo and decode_fires)
 
-    def _gate(self, ctx: PolicyContext, a: float, decode_fires: bool) -> Action:
-        if not self._escalates(a, decode_fires):
+    def _gate(self, ctx: PolicyContext, a: float, decode_fires: bool,
+              tau_hi: Optional[float] = None, tau_lo: Optional[float] = None) -> Action:
+        if not self._escalates(a, decode_fires, tau_hi, tau_lo):
             return ctx.allow("attention gate: output not driven by flagged pages")
         return self._judge(ctx)
 

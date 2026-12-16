@@ -27,8 +27,15 @@ policy:                             # offline-calibrated on benign sessions (zer
   inj_threshold: 1.923493
   tau_hi: 0.083176
   tau_lo: 0.048206
+  arg_tau_hi: 0.185781
+  arg_tau_lo: 0.107525
+  reply_tau_hi: 0.266810
+  reply_tau_hi_short: 0.463196
+  reply_tau_lo: 0.102796
+  reply_short_pages: 16
   tool_threshold: -1.575719
   reply_threshold: 1.053415
+  harm_threshold: -1.606310
   refusal_threshold: 13.905118
   top_k: 6
   reply_window: 16

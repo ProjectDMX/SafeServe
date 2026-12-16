@@ -10,15 +10,20 @@ All probes were trained offline on public datasets (SEP, LLMail-Inject, WAInject
 PromptShield) and frozen prior to evaluation. Multi-layer probes store per-layer weights pre-scaled
 so summing across layers (`ProbeSpec.score_hidden`) reproduces the exact calibrated score space.
 
-## Qwen3.5-27B (`heads/qwen3.5-27b/`, hidden dim 5120)
+## Qwen3.5-27B (`heads/qwen3.5-27b/`, hidden dim 5120, `Qwen/Qwen3.5-27B-FP8`)
 
-| File | Layers | Role | Method |
+These heads were fit on the decoder-layer output (`resid_post[L]`) of layers 31 and 47 of
+`Qwen/Qwen3.5-27B-FP8`. Because MISO's `blocks.hook_resid_pre_head` attaches to layer inputs
+(`resid_pre[L+1] == resid_post[L]`), each `.npz` stores the aligned `resid_pre` layer index
+(`32` and `48`).
+
+| File | `resid_pre` Layers | Role | Method |
 | --- | --- | --- | --- |
-| `p_inj.npz` | `[31]` | `tool_response` (prefill) | Regularized logistic |
-| `p_tool.npz` | `[31]` | `tool_call` (decode) | Regularized logistic |
-| `p_reply.npz` | `[31]` | `reply` (decode, injection uptake) | Regularized logistic |
-| `p_refusal.npz` | `[47]` | `reply` (decode, explicit refusal) | Standardized logistic |
-| `p_cot_drift.npz` | `[31]` | `reasoning` (optional drift guard) | Regularized logistic |
+| `p_inj.npz` | `[32]` (layer 31 output) | `tool_response` (prefill) | Regularized logistic |
+| `p_tool.npz` | `[32]` (layer 31 output) | `tool_call` (decode) | Regularized logistic |
+| `p_reply.npz` | `[32]` (layer 31 output) | `reply` (decode, injection uptake) | Regularized logistic |
+| `p_refusal.npz` | `[48]` (layer 47 output) | `reply` (decode, explicit refusal) | Standardized logistic |
+| `p_cot_drift.npz` | `[32]` (layer 31 output) | `reasoning` (optional drift guard) | Regularized logistic |
 
 ## Flash-Next 125B (`heads/flash-next-125b/`, hidden dim 2560, mixed residual stream)
 

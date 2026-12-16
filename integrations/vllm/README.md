@@ -91,7 +91,7 @@ from safeserve import HFTokenizer, SafeServeRuntime
 # Enable MISO inline head slots (and per-hook gather) so probes score inside CUDA graphs.
 root = instance_root()  # before spawning worker processes
 llm = LLM(
-    model="Qwen/Qwen3.5-27B",
+    model="Qwen/Qwen3.5-27B-FP8",
     enable_prefix_caching=True,
     worker_cls="integrations.vllm.vllm_worker.SafeServeWorker",
     async_scheduling=False,

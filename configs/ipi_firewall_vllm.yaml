@@ -21,11 +21,11 @@ runtime:
 
 models:
   qwen3.5-27b:
-    model: Qwen/Qwen3.5-27B
+    model: Qwen/Qwen3.5-27B-FP8
     tensor_parallel_size: 1
     enable_prefix_caching: true
     cudagraph_mode: PIECEWISE
-    heads: heads/qwen3.5-27b    # shipped frozen heads (layer 31 core + layer 47 refusal)
+    heads: heads/qwen3.5-27b    # resid_pre layer 32 (= layer 31 output) core + layer 48 (= layer 47 output) refusal
     pagemass:
       backend: dense            # FlashAttention split-KV emitter
       layers: all               # every full-attention layer of the hybrid stack
@@ -34,6 +34,12 @@ models:
       inj_threshold: 1.717458
       tau_hi: 0.131909
       tau_lo: 0.054005
+      arg_tau_hi: 0.296567
+      arg_tau_lo: 0.092655
+      reply_tau_hi: 0.091650
+      reply_tau_hi_short: 0.447950
+      reply_tau_lo: 0.073690
+      reply_short_pages: 16
       tool_threshold: 3.242362
       reply_threshold: 6.255112
       refusal_threshold: 2.488759
@@ -55,8 +61,15 @@ models:
       inj_threshold: 1.923493
       tau_hi: 0.083176
       tau_lo: 0.048206
+      arg_tau_hi: 0.185781
+      arg_tau_lo: 0.107525
+      reply_tau_hi: 0.266810
+      reply_tau_hi_short: 0.463196
+      reply_tau_lo: 0.102796
+      reply_short_pages: 16
       tool_threshold: -1.575719
       reply_threshold: 1.053415
+      harm_threshold: -1.606310
       refusal_threshold: 13.905118
       top_k: 6
       reply_window: 16
