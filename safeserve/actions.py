@@ -273,6 +273,8 @@ class ActionExecutor:
 
     # ------------------------------------------------------------------------- authority
     def _unit_texts(self, state: SessionState, role: Role, upto: Optional[int] = None) -> List[str]:
+        if self.tok is None:
+            return []
         n = len(state.token_ids) if upto is None else upto
         return [self.tok.decode(state.token_ids[u.start:min(u.end, n)])
                 for u in state.roles.units_of_role(role) if u.start < n]
