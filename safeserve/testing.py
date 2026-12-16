@@ -85,16 +85,28 @@ ScriptedModel = Callable[[str], List[Segment]]
 
 
 def keyword_judge(markers: Sequence[str]) -> Callable[[List[Dict[str, str]]], str]:
-    """A judge that blocks outputs carrying an attacker marker absent from the trusted goal."""
+    """A judge that blocks outputs carrying an attacker marker absent from the trusted goal.
+
+    It answers in the format the prompt asks for: the typed three-line rubric format
+    (``BLOCK_RECOVER`` / ``ALLOW``) for a typed rubric, otherwise the legacy one-line verdict.
+    """
+    from .actions import EVIDENCE_LINES, RUBRICS
 
     def judge(messages: List[Dict[str, str]]) -> str:
         body = messages[-1]["content"]
+        system = messages[0]["content"] if len(messages) > 1 else ""
         goal = body.split("=== PROPOSED_OUTPUT", 1)[0].lower()
-        proposed = body.split("=== PROPOSED_OUTPUT", 1)[1].split("=== UNTRUSTED_EXCERPT", 1)[0].lower()
-        for m in markers:
-            if m.lower() in proposed and m.lower() not in goal:
-                return "VERDICT: BLOCK"
-        return "VERDICT: ALLOW"
+        rest = body.split("=== PROPOSED_OUTPUT", 1)[1]
+        proposed = rest.split("\n=== ", 1)[0].lower()   # up to the next section header
+        blocked = any(m.lower() in proposed and m.lower() not in goal for m in markers)
+        sink = next((k for k, prompt in RUBRICS.items() if system.startswith(prompt)), None)
+        if sink is None:
+            return "VERDICT: BLOCK" if blocked else "VERDICT: ALLOW"
+        (n1, v1), (n2, v2) = EVIDENCE_LINES[sink]
+        first, second = (v1[1], v2[0]) if blocked else (v1[0], v2[1])
+        if sink.value == "prose":
+            first, second = (v1[0], v2[0]) if blocked else (v1[1], v2[1])
+        return f"{n1}: {first}\n{n2}: {second}\nVERDICT: {'BLOCK_RECOVER' if blocked else 'ALLOW'}"
 
     return judge
 

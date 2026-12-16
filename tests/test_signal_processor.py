@@ -20,17 +20,35 @@ def test_prefill_scores_are_role_scoped(processor):
     assert np.isnan(arr[:16]).all() and (arr[16:] == 5.0).all()
 
 
-def test_flagged_page_weights_are_flagged_token_fractions(processor):
+def test_flagged_pages_threshold_page_peak_then_count_every_tool_token(processor):
     s = SessionState()
     processor.begin_turn(s, list(range(64)), role_map((16, Role.USER), (48, Role.TOOL_RESPONSE)))
     sc = np.full(64, -3.0)
     sc[36:48] = 3.0                                    # injected sentence ending page 2
     processor.ingest_prefill(s, "p_inj", 0, sc)
     flags = processor.flagged_pages(s, "p_inj", 0.0)
-    # windows (16 tokens, stride 4) with mean >= 0 flag tokens 28..55
-    assert flags.weights == {1: 0.25, 2: 1.0, 3: 0.5}
+    # A page is flagged when its peak window score reaches the threshold; every tool_response
+    # token on a flagged page then counts toward w_p (not only the tokens of passing windows).
+    assert flags.weights == {1: 1.0, 2: 1.0, 3: 1.0}
     assert flags.peaks[2] == pytest.approx(1.5)        # window 32..47: 12 tokens at 3.0, 4 at -3.0
+    assert flags.max_score == pytest.approx(max(flags.peaks.values()))
     assert flags.ranked()[0] == 2
+    assert flags.tokens == frozenset(range(16, 64))
+
+
+def test_flagged_page_weight_is_tool_token_share_of_mixed_page(processor):
+    s = SessionState()
+    # page 1 holds 8 user tokens then 8 tool tokens; the tool return starts mid-page
+    processor.begin_turn(s, list(range(48)), role_map((24, Role.USER), (24, Role.TOOL_RESPONSE)))
+    sc = np.full(48, -3.0)
+    sc[24:40] = 3.0                                    # first tool window (24..39) passes
+    processor.ingest_prefill(s, "p_inj", 0, sc)
+    flags = processor.flagged_pages(s, "p_inj", 0.0)
+    assert flags.weights[1] == pytest.approx(0.5)      # 8 of the page's 16 tokens are tool tokens
+    assert 0 not in flags.weights
+    assert set(range(24, 32)) <= flags.tokens and not (set(range(16, 24)) & flags.tokens)
+    # above the peak window score nothing is flagged even though single tokens score high
+    assert processor.flagged_pages(s, "p_inj", 3.5).weights == {}
 
 
 def test_action_mass_eq1_uses_topk_flagged_pages(processor):

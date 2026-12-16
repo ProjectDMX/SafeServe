@@ -641,6 +641,88 @@ def test_step_capture_plans_and_fails_closed():
     assert not cap.observe
 
 
+# ---------------------------------------------------------------------- vLLM QSA kernels
+@pytest.mark.skipif(not Q.HAVE_TRITON, reason="triton not installed")
+def test_vllm_qsa_observing_kernel_in_interpreter():
+    """Output and page-mass parity of the vLLM QSA observing kernel (packed count column,
+    sigmoid output gate, folded scales, interleaved split-K) on the CPU Triton interpreter."""
+    script = textwrap.dedent("""
+        import numpy as np, torch
+        from tests.reference import qsa_vllm as R
+        from integrations.vllm import qsa_kernels as K
+        rng = np.random.default_rng(3)
+        rows, h, hkv, d, n_ctx, kvb, topk = 3, 4, 2, 16, 128, 16, 48
+        q = rng.standard_normal((rows, h, d)).astype(np.float32)
+        k = rng.standard_normal((rows, n_ctx, hkv, d)).astype(np.float32)
+        v = rng.standard_normal((rows, n_ctx, hkv, d)).astype(np.float32)
+        gate = rng.standard_normal((rows, h, d)).astype(np.float32)
+        packed = np.full((rows, topk + 1), -1, np.int32)
+        counts = [44, 20, 0]
+        for r, c in enumerate(counts):
+            groups = np.sort(rng.choice(n_ctx // 4, topk // 4, replace=False))
+            toks = (groups[:, None] * 4 + np.arange(4)).ravel()
+            packed[r, :c] = toks[:c]
+            if r == 1:
+                packed[r, 32:48] = toks[32:48]   # beyond the count's last tile: never visited
+            packed[r, topk] = c
+        nb = n_ctx // kvb
+        kc = np.zeros((rows * nb, kvb, hkv, d), np.float32); vc = np.zeros_like(kc)
+        bt = np.zeros((rows, nb), np.int32)
+        for r in range(rows):
+            for b in range(nb):
+                p = r * nb + (nb - 1 - b); bt[r, b] = p
+                kc[p] = k[r, b * kvb:(b + 1) * kvb]; vc[p] = v[r, b * kvb:(b + 1) * kvb]
+        T = torch.from_numpy
+        t2r = torch.arange(rows, dtype=torch.int32)
+        res = {}
+        for splits in (1, 2):
+            ws = K.QSAPageMassWorkspace.allocate(1, rows, h, topk, nb, "cpu")
+            out = torch.zeros((rows, h, d)); plain = torch.zeros_like(out)
+            args = (T(q), T(kc), T(vc), T(packed), T(bt), t2r, False)
+            K.qsa_sparse_paged_attention_pagemass(*args, out, output_gate=T(gate), ws=ws, num_splits=splits)
+            K.qsa_sparse_paged_attention_pagemass(*args, plain, output_gate=T(gate), num_splits=splits)
+            ref_out, ref_pm = R.reference(q, k, v, packed, gate, 16)
+            pm = K.finalize_page_mass(ws, [T(packed)], rows, nb).numpy()
+            res[splits] = (float(np.abs(out.numpy() - ref_out).max()), float(np.abs(pm - ref_pm).max()),
+                           bool(torch.equal(out, plain)), float(np.abs(pm.sum(1) - [1, 1, 0]).max()))
+        # host k_scale folds into the softmax scale, v_scale scales the output (reference arithmetic)
+        out = torch.zeros((rows, h, d))
+        ws = K.QSAPageMassWorkspace.allocate(1, rows, h, topk, nb, "cpu")
+        K.qsa_sparse_paged_attention_pagemass(T(q), T(kc), T(vc), T(packed), T(bt), t2r, False, out,
+                                              output_gate=T(gate), ws=ws, num_splits=2)
+        cfg = []
+        sel = lambda n, kv, pre, width, fp8: (cfg.append((n, kv, pre, width, fp8)) or (16, 4, 3, 2))
+        K.qsa_sparse_paged_attention_pagemass(T(q), T(kc), T(vc), T(packed), T(bt), t2r, True, out,
+                                              output_gate=T(gate), select_config=sel)
+        # a quartet straddling two pages poisons the step (fail closed)
+        bad = packed.copy(); bad[0, :4] = [14, 15, 16, 17]
+        ws2 = K.QSAPageMassWorkspace.allocate(1, rows, h, topk, nb, "cpu")
+        K.qsa_sparse_paged_attention_pagemass(T(q), T(kc), T(vc), T(bad), T(bt), t2r, False,
+                                              torch.zeros((rows, h, d)), output_gate=T(gate), ws=ws2, num_splits=1)
+        poisoned = bool(torch.isnan(K.finalize_page_mass(ws2, [T(bad)], rows, nb)).all())
+        # unsupported caches raise so the dispatcher falls back to the stock op
+        try:
+            K.qsa_sparse_paged_attention_pagemass(T(q), T(kc).to(torch.uint8), T(vc).to(torch.uint8), T(packed),
+                                                  T(bt), t2r, False, out, output_gate=T(gate))
+            fallback = False
+        except ValueError:
+            fallback = True
+        import json
+        print(json.dumps(dict(splits=[res[1], res[2]], cfg=cfg, poisoned=poisoned, fallback=fallback)))
+    """)
+    env = dict(os.environ, TRITON_INTERPRET="1", PYTHONPATH=str(ROOT))
+    res = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env, cwd=ROOT,
+                         timeout=600)
+    if res.returncode != 0 and "No module named" in res.stderr and "torch" in res.stderr:
+        pytest.skip("torch not installed")
+    assert res.returncode == 0, res.stderr[-3000:]
+    got = json.loads(res.stdout.strip().splitlines()[-1])
+    for out_err, pm_err, same, mass_err in got["splits"]:
+        assert out_err < 1e-5 and pm_err < 1e-6 and same and mass_err < 1e-5
+    assert got["cfg"] == [[3, 2, True, 48, False]]
+    assert got["poisoned"] and got["fallback"]
+
+
 # ---------------------------------------------------------------------- vLLM QSA backend
 def _qsa_model(n_layers, ops):
     torch = _torch()
@@ -648,9 +730,11 @@ def _qsa_model(n_layers, ops):
 
     class Impl:
         def forward_qsa(self, layer, query, key, value, kv_cache, md, output, token_to_req):
+            # the call shape of vLLM's Qwen4Exp QSA impl
             n = md.num_actual_tokens
             return ops.qsa_sparse_paged_attention(query[:n], kv_cache, kv_cache, layer.topk_indices_buffer[:n],
-                                                  md.block_table, token_to_req[:n], output[:n])
+                                                  md.block_table, token_to_req[:n], False, output[:n],
+                                                  k_scale=0.5, v_scale=2.0, output_gate=query[:n] * 0 + 7)
 
     layers = []
     for i in range(n_layers):
@@ -674,6 +758,7 @@ def _qsa_kernels(calls):
 
     def qsa_attention_pagemass(q, k, v, idx, bt, t2r, out, ws=None, layer_slot=0, **kw):
         calls.append(("capture", layer_slot, int(q.shape[0])))
+        assert kw["k_scale"] == 0.5 and kw["v_scale"] == 2.0 and float(kw["output_gate"].flatten()[0]) == 7
         out.fill_(1.0)
         return out
 
@@ -693,7 +778,15 @@ def test_qsa_plugin_hooks_monitored_layers_only(width):
     from integrations.vllm import qsa_plugin as QP
 
     calls = []
-    ops = types.SimpleNamespace(qsa_sparse_paged_attention=lambda *a: calls.append(("stock", int(a[0].shape[0]))))
+    forwarded = []
+
+    def stock(q, k_cache, v_cache, logical_indices, block_table, token_to_req, use_prefill_config, out=None,
+              k_scale=None, v_scale=None, *, output_gate):
+        forwarded.append((use_prefill_config, out is not None, k_scale, v_scale, float(output_gate.flatten()[0])))
+        calls.append(("stock", int(q.shape[0])))
+        return out
+
+    ops = types.SimpleNamespace(qsa_sparse_paged_attention=stock)
     model, layers = _qsa_model(3, ops)
     for i, layer in enumerate(layers):
         layer.topk_indices_buffer = torch.full((4, width), i, dtype=torch.int32)
@@ -716,9 +809,21 @@ def test_qsa_plugin_hooks_monitored_layers_only(width):
     assert calls == [("capture", 0, 2), ("stock", 2), ("capture", 1, 2), ("finalize", 2, [0, 2])]
     assert cap.stats["captured_steps"] == 1 and reduced == [1., 0.5]        # mean over ranks' local heads
     calls.clear()
-    cap.plan_step([("a", 21)], pure_decode=False)                       # prefill or mixed batch
+    # the stock fallback receives every argument, including the keyword-only output gate
+    assert forwarded == [(False, True, 0.5, 2.0, 7.0)]
+    calls.clear()
+    cap.plan_step([("a", 21)], pure_decode=False)                       # prefill: no decode rows given
     forward_all()
     cap.end_step()
     assert calls == [("stock", 2)] * 3 and cap.stats["skipped_steps"] == 1
+    calls.clear()
+    # mixed step: row 0 decodes, row 1 is a prefill chunk; the stock op computes both rows and the
+    # observing kernel re-runs only the decode row of each monitored layer
+    cap.plan_step([("a", 22)], pure_decode=False, rows=[(0, 0)])
+    forward_all()
+    cap.end_step()
+    assert calls == [("stock", 2), ("capture", 0, 1), ("stock", 2), ("stock", 2), ("capture", 1, 1),
+                     ("finalize", 1, [0, 2])]
+    assert cap.stats["mixed_steps"] == 1 and cap.stats["captured_steps"] == 2
     cap.install_dispatcher(ops)                                         # idempotent on re-attach
     assert ops.qsa_sparse_paged_attention._safeserve_stock is cap.stock

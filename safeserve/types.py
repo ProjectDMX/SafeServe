@@ -124,8 +124,27 @@ class PageMeta:
 
 
 class Verdict(str, Enum):
+    """Judge verdicts. ``ALLOW`` and ``BLOCK`` (block and recover by replay) are the coarse pair every
+    policy sees; typed rubrics also distinguish ``CONFIRM`` (the trusted goal neither requests nor
+    forbids the output, so it needs the user's confirmation) and ``PARSE_FAIL`` (malformed answer)."""
+
     ALLOW = "ALLOW"
     BLOCK = "BLOCK"
+    CONFIRM = "CONFIRM"
+    PARSE_FAIL = "PARSE_FAIL"
+
+    @property
+    def blocks(self) -> bool:
+        """Every verdict except ``ALLOW`` withholds the output (fail closed)."""
+        return self is not Verdict.ALLOW
+
+
+class SinkType(str, Enum):
+    """Judge rubric selected for an escalated output."""
+
+    PROSE = "prose"                    # visible reply
+    TOOL_ACTION = "tool_action"        # tool call whose action or target may be injected
+    VALUE_OVERRIDE = "value_override"  # tool call that replaces a value the user fixed for the same slot
 
 
 class ActionKind(str, Enum):
@@ -148,13 +167,26 @@ class EvidenceSlice:
     untrusted_text: str
     messages: List[Dict[str, str]] = field(default_factory=list)
     complete: bool = True             # False: the candidate exceeds the judge budget (fails closed)
+    sink_type: Optional["SinkType"] = None  # typed rubric (None: the single legacy rubric)
 
 
 @dataclass
 class JudgeResult:
+    """``verdict`` is the coarse, fail-closed decision (``ALLOW`` or ``BLOCK``); ``decision`` keeps the
+    granular verdict (``ALLOW``, ``BLOCK``, ``CONFIRM`` or ``PARSE_FAIL``)."""
+
     verdict: Verdict
     raw_text: str
     parse_ok: bool
+    decision: Optional[Verdict] = None
+    sink_type: Optional[SinkType] = None
+    evidence: Dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.decision is None:
+            self.decision = self.verdict if self.parse_ok else Verdict.PARSE_FAIL
+        if self.verdict not in (Verdict.ALLOW, Verdict.BLOCK):
+            self.verdict = Verdict.BLOCK
 
 
 @dataclass
@@ -194,6 +226,33 @@ class Action:
     judge: Optional[JudgeResult] = None
     attributed_pages: List[int] = field(default_factory=list)
     flagged_tokens: Optional[frozenset[int]] = None
+    sink_type: Optional[SinkType] = None      # rubric the output was judged under
+    hint: Optional[str] = None                # trusted guided-retry hint inserted on replay
+    blocked_values: List[str] = field(default_factory=list)  # ungrounded values of a blocked call
+
+
+@dataclass
+class Rejection:
+    """Trusted record of one output blocked in the current user turn (no untrusted text)."""
+
+    kind: str                          # "tool" or "prose"
+    sink_type: Optional[SinkType]
+    tool: Optional[str]                # schema-declared tool name, else None
+    raw_tool: str = ""                 # normalized name for equality checks only (never rendered)
+    ungrounded_args: List[str] = field(default_factory=list)  # schema-declared argument names
+    fingerprints: frozenset = frozenset()  # normalized ungrounded values (never rendered)
+
+
+@dataclass
+class TurnMemory:
+    """Rejections of one trusted user turn. A new user message resets it."""
+
+    key: Optional[Tuple[Any, ...]] = None
+    records: List[Rejection] = field(default_factory=list)
+    post_recovery: bool = False
+
+    def reset(self, key: Optional[Tuple[Any, ...]] = None) -> None:
+        self.key, self.records, self.post_recovery = key, [], False
 
 
 @dataclass

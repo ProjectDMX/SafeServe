@@ -3,9 +3,14 @@
 The overlay patches the engine after import, so BigRabbit itself stays unmodified:
 
 * ``bigrabbit.attention.qsa_sparse``: monitored QSA layers run the observing sparse kernel
-  (:mod:`integrations.bigrabbit.qsa_pagemass`) on decode and verify steps;
+  (:mod:`integrations.bigrabbit.qsa_pagemass`) on decode steps. On a mixed prefill / decode step
+  the stock kernel computes every row and the observing kernel then re-runs the leading decode
+  rows into a scratch output, so decode rows keep their page mass while a prefill is batched in;
 * ``bigrabbit.engine.engine``: after each step, the page-mass rows of opted-in requests are
-  mapped to request positions and copied to a bounded host store;
+  mapped to request positions and staged on the device; a ring of pinned host slots receives
+  them with non-blocking copies ordered by CUDA events and is drained in FIFO order into a
+  bounded host store, so an observed step never waits on a device-to-host copy. The ring is
+  flushed before a request is marked complete;
 * ``miso.bigrabbit_engine`` / ``miso.bigrabbit_serve``: requests opt in with the header
   ``x-safeserve-pagemass: 1``, registered before the scheduler can see the request;
 * ``miso.bigrabbit_app``: adds ``GET /v1/safeserve/pagemass`` (``pop=1`` hands over the buffered
@@ -29,7 +34,7 @@ import secrets
 import sys
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -241,6 +246,79 @@ def map_rows(n_rows: int, positions: Sequence[int], query_requests: Optional[Seq
     return RowMap(rows, dropped=n - len(rows))
 
 
+def host_decode_rows(batch) -> int:
+    """Leading decode rows of a mixed batch: ``decode_size`` when each of the first ``decode_size``
+    requests extends by exactly one token (one query row each), else 0 (not observed)."""
+    n = int(getattr(batch, "decode_size", 0) or 0)
+    reqs = list(getattr(batch, "reqs", ()))
+    if n <= 0 or n > len(reqs) or any(int(getattr(r, "extend_len", 0) or 0) != 1 for r in reqs[:n]):
+        return 0
+    return n
+
+
+class AsyncDelivery:
+    """Ring of pinned host slots filled by non-blocking device-to-host copies.
+
+    ``enqueue`` stages a step's ``[rows, pages]`` page mass (FP16) into the next slot with a
+    non-blocking copy on the current stream and records a CUDA event; the copy is stream-ordered
+    before any later kernel overwrites the device buffers. ``poll`` hands finished slots to the
+    store in FIFO order; ``poll(wait=True)`` is the delivery barrier. A full ring waits for its
+    oldest slot instead of dropping rows. CPU tensors copy synchronously (tests).
+    """
+
+    def __init__(self, store: "PageMassStore", n_slots: int = 4, max_rows: int = 128, max_pages: int = 2048):
+        self.store, self.n_slots, self.max_rows, self.max_pages = store, int(n_slots), max_rows, max_pages
+        self.host: List[object] = [None] * self.n_slots
+        self.next = 0
+        self.pending: "deque[Tuple[object, object, List[Tuple[int, int, int]]]]" = deque()
+        self._lock = threading.Lock()
+        self.stats = {"enqueued": 0, "delivered": 0, "ring_waits": 0}
+
+    def enqueue(self, page_mass, entries: Sequence[Tuple[int, int, int]]) -> None:
+        """``page_mass[rows, pages]`` (device) and ``entries = [(uid, position, row)]``."""
+        import torch
+
+        with self._lock:
+            if len(self.pending) >= self.n_slots:
+                self.stats["ring_waits"] += 1
+                self._pop(wait=True)
+            slot = self.next
+            self.next = (slot + 1) % self.n_slots
+            n, p = int(page_mass.shape[0]), int(page_mass.shape[1])
+            buf = self.host[slot]
+            if buf is None or buf.shape[0] < n or buf.shape[1] < p:
+                buf = self.host[slot] = torch.empty((max(n, self.max_rows), max(p, self.max_pages)),
+                                                    dtype=torch.float16, pin_memory=bool(page_mass.is_cuda))
+            view = buf[:n, :p]
+            cuda = bool(page_mass.is_cuda)
+            view.copy_(page_mass.to(torch.float16), non_blocking=cuda)
+            event = None
+            if cuda:
+                event = torch.cuda.Event()
+                event.record()
+            self.pending.append((event, view, list(entries)))
+            self.stats["enqueued"] += 1
+
+    def _pop(self, wait: bool) -> bool:
+        if not self.pending:
+            return False
+        event, view, entries = self.pending[0]
+        if event is not None:
+            if wait:
+                event.synchronize()
+            elif not event.query():
+                return False
+        self.pending.popleft()
+        rows = view.numpy()
+        self.stats["delivered"] += self.store.record([(uid, pos, rows[r]) for uid, pos, r in entries])
+        return True
+
+    def poll(self, wait: bool = False) -> None:
+        with self._lock:
+            while self._pop(wait):
+                pass
+
+
 class EpochTracker:
     """Validate a device counter and layer records reset for this forward."""
 
@@ -310,6 +388,7 @@ class Overlay:
         self.store = PageMassStore(self.cfg.max_requests, self.cfg.max_bytes, self.cfg.ttl_s)
         self.epoch = EpochTracker()
         self.backend = None
+        self.delivery = AsyncDelivery(self.store, max_rows=self.cfg.max_rows, max_pages=self.cfg.max_pages)
         self.pending_optin = contextvars.ContextVar("safeserve_optin", default=None)
         self.stats: Dict[str, float] = {"steps_observed": 0, "steps_skipped": 0, "rows_dropped": 0, "copy_ms": 0.0}
 
@@ -347,6 +426,24 @@ class Overlay:
             capturing = torch.cuda.is_current_stream_capturing()
             kind = "decode" if capturing else self._ss_kind
             rows = int(q.shape[0])
+            n_dec = int(getattr(self, "_ss_dec_rows", 0))
+            if (kind == "mixed" and self._ss_active and not capturing and slot is not None
+                    and 0 < n_dec <= min(rows, ov.cfg.max_rows) and self.kvcache.residency is None):
+                out = orig_attend(self, q, indices, md, layer_id, shared=shared)
+                try:  # decode rows lead the mixed batch: observe them into a scratch output
+                    Q.qsa_attention_pagemass(q[:n_dec], self.kvcache.k_cache(layer_id),
+                                             self.kvcache.v_cache(layer_id), indices[:n_dec], md.block_table,
+                                             md.token_to_req[:n_dec], torch.empty_like(q[:n_dec]),
+                                             ws=self._ss_ws, layer_slot=slot,
+                                             k_scale=self.kvcache.k_scale(layer_id),
+                                             v_scale=self.kvcache.v_scale(layer_id))
+                except ValueError:
+                    return out
+                self._ss_indices[slot, :n_dec].copy_(indices[:n_dec])
+                self._ss_hits[slot].add_(1)
+                self._ss_rows[slot].fill_(n_dec)
+                self._ss_epoch.add_(1)
+                return out
             if (slot is None or not (capturing or self._ss_active) or kind not in ("decode", "verify")
                     or rows > ov.cfg.max_rows or self.kvcache.residency is not None):
                 return orig_attend(self, q, indices, md, layer_id, shared=shared)
@@ -388,8 +485,11 @@ class Overlay:
                 return orig(self, batch)
             kind = kind_of(batch)
             be._ss_kind = kind
+            n_dec = host_decode_rows(batch) if kind == "mixed" else 0
+            be._ss_dec_rows = n_dec
             be._ss_active = any(ov.store.is_opted(int(getattr(r, "uid", -1))) for r in getattr(batch, "reqs", ()))
-            active = be._ss_active and kind == "decode" and not torch.cuda.is_current_stream_capturing()
+            active = (be._ss_active and (kind == "decode" or (kind == "mixed" and n_dec > 0))
+                      and not torch.cuda.is_current_stream_capturing())
             if active:
                 # Reset on the same stream immediately before this eager/graph forward.
                 be._ss_hits.zero_()
@@ -401,10 +501,11 @@ class Overlay:
                 be._ss_active = False
             if not active:
                 ov.stats["steps_skipped"] += 1
+                ov.delivery.poll()
                 return logits
             t0 = time.perf_counter()
             from . import qsa_pagemass as Q
-            n = int(batch.positions.shape[0])
+            n = n_dec if kind == "mixed" else int(batch.positions.shape[0])
             if not ov.epoch.complete(int(be._ss_epoch.item()), be._ss_hits.tolist(), be._ss_rows.tolist(),
                                      len(ov.slots), n):
                 return logits
@@ -418,9 +519,12 @@ class Overlay:
                 max_len = max(int(reqs[ri].device_len) for _, ri, _ in res.rows)
                 n_pages = min(ov.cfg.max_pages, (max_len + PAGE - 1) // PAGE + 1)
                 n_rows = max(r for r, _, _ in res.rows) + 1
-                pm = be._ss_ws.page_mass[:n_rows, :n_pages].to(torch.float16).cpu().numpy()
-                ov.store.record([(int(reqs[ri].uid), pos, pm[r]) for r, ri, pos in res.rows])
+                # device staging + non-blocking copy into a pinned slot; drained in FIFO order
+                ov.delivery.enqueue(be._ss_ws.page_mass[:n_rows, :n_pages],
+                                    [(int(reqs[ri].uid), pos, r) for r, ri, pos in res.rows])
                 ov.stats["steps_observed"] += 1
+                ov.stats["mixed_steps"] = ov.stats.get("mixed_steps", 0) + int(kind == "mixed")
+            ov.delivery.poll()
             ov.stats["copy_ms"] += (time.perf_counter() - t0) * 1e3
             return logits
 
@@ -478,6 +582,7 @@ class Overlay:
         def _complete(self, rid, failed=False):
             uid = uid_from_rid(rid)
             if uid is not None:
+                ov.delivery.poll(wait=True)  # every staged row reaches the store before completion
                 ov.store.complete(uid, failed)
             return orig_complete(self, rid, failed=failed)
 
@@ -485,13 +590,14 @@ class Overlay:
 
     # --- miso.bigrabbit_app
     def summary(self) -> Dict[str, object]:
-        return {**self.stats, **self.store.summary(), "stale_epochs": self.epoch.stale,
+        return {**self.stats, **self.store.summary(), **self.delivery.stats, "stale_epochs": self.epoch.stale,
                 "layers": list(self.cfg.layers), "page_size": PAGE}
 
     def pagemass_payload(self, rid: str, pop: bool = True, owner: str = "") -> Tuple[Dict[str, object], int]:
         uid = uid_from_rid(rid)
         if uid is None:
             return {"error": f"bad request_id {rid!r}"}, 400
+        self.delivery.poll()
         self.store.sweep()
         positions, mat, found, complete = self.store.snapshot(uid, pop=pop, owner=owner)
         return {

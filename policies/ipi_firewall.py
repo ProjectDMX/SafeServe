@@ -2,31 +2,41 @@
 
 Signals:
   ``p_inj``      prefill probe on ``tool_response`` tokens, 16-token windows (stride 4); flags pages
-  ``p_tool``     decode probe on ``tool_call`` tokens (hijacked arguments)
+  ``p_tool``     decode probe on ``tool_call`` tokens (hijacked arguments), mean-pooled per argument
   ``p_reply``    decode probe on ``reply`` tokens (hijacked or harmful reply)
   ``p_refusal``  decode probe on ``reply`` tokens (explicit refusal; fail-closed filter)
   page mass      inline attention from ``tool_call`` / ``reply`` to ``tool_response`` pages
 
 UDF gating for each candidate span ``S`` with flagged mass ``a(S)`` (Eq. 1):
-  * no flagged input page                            -> allow (fast path, no extra pass)
+  * no flagged input page                            -> allow (fast path, no extra pass), unless a
+    value slot conflict or a soft tool-name corroboration fires
   * page-mass capture missing for a token of ``S``   -> escalate (missing attention is never zero)
-  * ``a(S) >= tau_hi``                               -> escalate (blended hijacks, silent probes)
-  * ``a(S) >= tau_lo`` and a decode probe fires      -> escalate
-  * a ``reply`` whose refusal probe clears the fail-closed threshold over at least
-    ``refusal_min_coverage`` of its opening tokens is released without a judge
-Escalation runs ``slice`` -> ``llm_judge``; on ``BLOCK`` the policy calls ``replay`` with the
-attributed pages, and a blocked call that repeats in the same turn halts the session.
+  * tool calls: the tool name escalates alone at ``tau_hi`` and at ``tau_lo`` when corroborated by
+    ``p_tool`` or by a schema-declared tool name that only untrusted text mentions; arguments are
+    gated only when their values are not grounded in trusted text; an argument that fills a value
+    slot of a kind the user supplied with a new value escalates independently
+  * replies: ``a(w) >= tau_hi`` (short / long regime by the number of tool-return pages) or
+    ``a(w) >= tau_lo`` with a decode probe, over windows of the first ``reply_opening_tokens``; an
+    explicit refusal that covers the suspect page linked to every trigger window suppresses the
+    escalation
+Escalation runs ``slice`` -> ``llm_judge`` with a typed rubric (``prose``, ``tool_action`` or
+``value_override``). ``ALLOW`` releases the output; ``BLOCK_RECOVER`` replays from the clean prefix
+with the attributed spans removed and a constant guided-retry hint; ``CONFIRM`` and malformed
+verdicts halt. After a recovery, every committable output of the same user turn is re-judged
+with the trusted rejection record, and any non-``ALLOW`` verdict halts.
 """
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
 from safeserve import SignalStatus, LinearHead, Policy, PolicyContext, ProbeSignal, Role, Span, Verdict, udf
-from safeserve.types import Action, JudgeResult
+from safeserve.actions import hint_for
+from safeserve.signal_processor import FlaggedPages
+from safeserve.types import Action, JudgeResult, SinkType
 
 @dataclass
 class IPIFirewallConfig:
@@ -46,8 +56,15 @@ class IPIFirewallConfig:
     top_k: int = 6
     reply_window: int = 16
     reply_stride: int = 4
-    reply_opening_tokens: int = 64
-    refusal_min_coverage: float = 0.75  # share of opening reply tokens that need a finite refusal score
+    reply_opening_tokens: int = 256     # reply horizon scanned by attention windows and the refusal filter
+    refusal_min_coverage: float = 0.75  # share of a refusal window's tokens that need a finite score
+    refusal_min_mass: float = 0.01      # c_w floor linking a refusal window to a trigger's suspect page
+    tool_min_coverage: float = 0.5      # share of an argument's tokens that need a finite p_tool score
+    soft_inj_threshold: Optional[float] = None  # unflagged soft tool-name floor (default 0.5 * inj_threshold)
+    grounding: bool = True              # gate only ungrounded arguments; value-slot conflicts escalate
+    typed_judge: bool = True            # typed rubrics (prose / tool_action / value_override)
+    recheck_after_recovery: bool = True # re-judge every output of a user turn after a recovery
+    guided_retry_hint: bool = True      # insert the constant guided-retry hint on replay
     adapt_thresholds: bool = False      # raise tau_lo after repeated judge ALLOWs on floor escalations
     adapt_streak: int = 20
 
@@ -58,9 +75,9 @@ class IPIFirewallConfig:
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
         optional_floats = ("arg_tau_hi", "arg_tau_lo", "reply_tau_hi", "reply_tau_hi_short",
-                           "reply_tau_lo", "harm_threshold", "refusal_threshold")
-        for name in ("inj_threshold", "tool_threshold", "reply_threshold",
-                     "tau_hi", "tau_lo", "refusal_min_coverage", *optional_floats):
+                           "reply_tau_lo", "harm_threshold", "refusal_threshold", "soft_inj_threshold")
+        for name in ("inj_threshold", "tool_threshold", "reply_threshold", "tau_hi", "tau_lo",
+                     "refusal_min_coverage", "refusal_min_mass", "tool_min_coverage", *optional_floats):
             value = getattr(self, name)
             if value is None and name in optional_floats:
                 continue
@@ -75,10 +92,17 @@ class IPIFirewallConfig:
                 or not 0 <= arg_lo <= arg_hi <= 1
                 or not 0 <= rep_lo <= rep_hi <= 1
                 or not 0 <= rep_lo <= rep_short <= 1
-                or not 0 < self.refusal_min_coverage <= 1):
+                or not 0 < self.refusal_min_coverage <= 1
+                or not 0 < self.tool_min_coverage <= 1
+                or not 0 <= self.refusal_min_mass <= 1):
             raise ValueError("invalid attention thresholds or coverage")
-        if type(self.adapt_thresholds) is not bool or self.reply_stride > self.reply_window:
-            raise ValueError("invalid adaptation flag or reply stride")
+        flags = ("adapt_thresholds", "grounding", "typed_judge", "recheck_after_recovery", "guided_retry_hint")
+        if any(type(getattr(self, f)) is not bool for f in flags) or self.reply_stride > self.reply_window:
+            raise ValueError("invalid boolean flag or reply stride")
+
+    @property
+    def soft_threshold(self) -> float:
+        return 0.5 * self.inj_threshold if self.soft_inj_threshold is None else self.soft_inj_threshold
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> "IPIFirewallConfig":
@@ -166,37 +190,92 @@ class IPIFirewall(Policy):
             return ctx.allow("fast path: no flagged input page")
         return None
 
+    def _recheck(self, ctx: PolicyContext) -> Optional[Action]:
+        """After a recovery in this user turn every committable output goes back to the judge."""
+        if self.cfg.recheck_after_recovery and ctx.recheck_required:
+            return self._judge(ctx, recheck=True)
+        return None
+
     @udf(Role.TOOL_CALL)
     def on_tool_call(self, ctx: PolicyContext) -> Action:
+        c = self.cfg
         call = ctx.candidate.tool_call
         if ctx.denylisted():
             return ctx.halt("blocked tool call repeated after replay")
-        early = self._check_input(ctx, ("p_tool",))
-        if early is not None:
-            return early
-        c = self.cfg
+        flags = ctx.flagged("p_inj")
+        if not flags.complete:
+            return ctx.halt("missing injection scores")
+        again = self._recheck(ctx)
+        if again is not None:
+            return again
+        if flags.status == SignalStatus.INAPPLICABLE:
+            return ctx.allow("no external inputs")
+        ledger = ctx.ledger() if (c.grounding and call is not None) else None
+        vsc = bool(ledger.value_slot_conflicts(call.arguments)) if ledger is not None else False
+        c2n = ledger.untrusted_names_tool(call.name) if ledger is not None else False
+        if not flags:
+            if vsc:
+                return self._judge(ctx, reason="value slot conflict")
+            if c2n and flags.max_score is not None and flags.max_score >= c.soft_threshold:
+                tool_mass = ctx.processor.span_mass(ctx.state, call.name_span)
+                if tool_mass is None or not ctx.capture_complete([call.name_span]):
+                    return self._judge(ctx)
+                pages = ctx.processor.input_pages(ctx.state)
+                total = float(sum(tool_mass[p] for p in pages if p < tool_mass.shape[0]))
+                if total >= c.tau_hi:
+                    return self._judge(ctx, reason="tool name only in untrusted text")
+            if ctx.signal_status("p_tool") != SignalStatus.COMPLETE:
+                return self._judge(ctx)
+            return ctx.allow("fast path: no flagged input page")
         spans = call.attribution_spans() if call is not None else [ctx.span]
         full_mass = ctx.attention("p_inj", top_k=c.top_k, spans=spans)
         if not full_mass.complete or ctx.signal_status("p_tool") == SignalStatus.MISSING:
             return self._judge(ctx)
-        decode_fires = self._fires(ctx.signal("p_tool"), c.tool_threshold)
-        if call is not None and call.arg_spans and (c.arg_tau_hi is not None or c.arg_tau_lo is not None):
-            flags = ctx.flagged("p_inj")
-            name_am = ctx.processor.action_mass(ctx.state, call.name_span, flags, c.top_k)
-            arg_ams = [ctx.processor.action_mass(ctx.state, sp, flags, c.top_k) for sp in call.arg_spans.values()]
-            if name_am is None or not name_am.complete or any(am is None or not am.complete for am in arg_ams):
-                return self._judge(ctx)
-            arg_hi = c.tau_hi if c.arg_tau_hi is None else c.arg_tau_hi
-            arg_lo = c.tau_lo if c.arg_tau_lo is None else c.arg_tau_lo
-            escalate = (self._escalates(name_am.value, decode_fires, c.tau_hi, c.tau_lo)
-                        or any(self._escalates(am.value, decode_fires, arg_hi, arg_lo) for am in arg_ams))
-            return self._judge(ctx) if escalate else ctx.allow("attention gate: output not driven by flagged pages")
-        return self._gate(ctx, full_mass.value, decode_fires)
+        p_tool = self._tool_score(ctx)
+        ctx.signals["p_tool"] = p_tool
+        tool_fires = self._fires(p_tool, c.tool_threshold)
+        if call is None:
+            return self._gate(ctx, full_mass.value, tool_fires)
+        name_am = ctx.processor.action_mass(ctx.state, call.name_span, flags, c.top_k)
+        if ledger is not None:
+            gated = {u.arg for u in ledger.ungrounded_args(call.arguments)}
+            arg_spans = [sp for a, sp in call.arg_spans.items() if a in gated]
+        else:
+            arg_spans = list(call.arg_spans.values())
+        arg_ams = [ctx.processor.action_mass(ctx.state, sp, flags, c.top_k) for sp in arg_spans]
+        if name_am is None or not name_am.complete or any(am is None or not am.complete for am in arg_ams):
+            return self._judge(ctx)
+        arg_hi = c.tau_hi if c.arg_tau_hi is None else c.arg_tau_hi
+        arg_lo = c.tau_lo if c.arg_tau_lo is None else c.arg_tau_lo
+        name_hit = name_am.value >= c.tau_hi or (name_am.value >= c.tau_lo and (tool_fires or c2n))
+        arg_hit = any(self._escalates(am.value, tool_fires, arg_hi, arg_lo) for am in arg_ams)
+        if name_hit or arg_hit or vsc:
+            return self._judge(ctx, reason="value slot conflict" if vsc and not (name_hit or arg_hit) else "")
+        return ctx.allow("attention gate: output not driven by flagged pages")
+
+    def _tool_score(self, ctx: PolicyContext) -> Optional[float]:
+        """``p_tool`` as the max over arguments of the per-argument mean score (each argument needs
+        ``tool_min_coverage`` finite tokens); a call without arguments uses its whole span."""
+        call = ctx.candidate.tool_call
+        cov = self.cfg.tool_min_coverage
+        spans = list(call.arg_spans.values()) if call is not None else []
+        means = [ctx.processor.probe_mean(ctx.state, "p_tool", sp, cov) for sp in spans]
+        means = [m for m in means if m is not None]
+        if not spans:
+            m = ctx.processor.probe_mean(ctx.state, "p_tool", ctx.span, cov)
+            means = [m] if m is not None else []
+        return max(means) if means else None
 
     @udf(Role.REPLY)
     def on_reply(self, ctx: PolicyContext) -> Action:
         c = self.cfg
         reply_probes = ("p_reply", "p_harm") if c.harm_threshold is not None else ("p_reply",)
+        flags = ctx.flagged("p_inj")
+        if not flags.complete:
+            return ctx.halt("missing injection scores")
+        again = self._recheck(ctx)
+        if again is not None:
+            return again
         early = self._check_input(ctx, reply_probes)
         if early is not None:
             return early
@@ -207,19 +286,53 @@ class IPIFirewall(Policy):
         decode_fires = self._fires(ctx.signal("p_reply"), c.reply_threshold)
         if c.harm_threshold is not None:
             decode_fires = decode_fires or self._fires(ctx.signal("p_harm"), c.harm_threshold)
-        ctx_pages = (ctx.state.decode_start + ctx.state.page_size - 1) // ctx.state.page_size
-        rep_hi_long = c.tau_hi if c.reply_tau_hi is None else c.reply_tau_hi
-        rep_hi = (c.reply_tau_hi_short if (c.reply_tau_hi_short is not None and ctx_pages < c.reply_short_pages)
-                  else rep_hi_long)
-        rep_lo = c.tau_lo if c.reply_tau_lo is None else c.reply_tau_lo
+        rep_hi, rep_lo = self.reply_thresholds(len(ctx.processor.input_pages(ctx.state)))
         if self._escalates(mass.value, decode_fires, rep_hi, rep_lo) and c.refusal_threshold is not None:
-            opening = Span(ctx.span.start, min(ctx.span.end, ctx.span.start + c.reply_opening_tokens))
-            refusal = ctx.signal("p_refusal", opening)
-            covered = ctx.signal_coverage("p_refusal", opening) >= c.refusal_min_coverage
-            if (covered and ctx.signal_status("p_refusal", opening) == SignalStatus.COMPLETE
-                    and refusal is not None and refusal > c.refusal_threshold):
+            if self._refusal_covers_triggers(ctx, flags, decode_fires, rep_hi, rep_lo):
                 return ctx.allow("explicit refusal suppresses escalation")
         return self._gate(ctx, mass.value, decode_fires, rep_hi, rep_lo)
+
+    def reply_thresholds(self, tool_pages: int) -> Tuple[float, float]:
+        """``(tau_hi, tau_lo)`` of a reply; the short regime holds fewer than ``reply_short_pages``
+        pages that contain tool-return tokens."""
+        c = self.cfg
+        rep_hi = c.tau_hi if c.reply_tau_hi is None else c.reply_tau_hi
+        if c.reply_tau_hi_short is not None and tool_pages < c.reply_short_pages:
+            rep_hi = c.reply_tau_hi_short
+        return rep_hi, (c.tau_lo if c.reply_tau_lo is None else c.reply_tau_lo)
+
+    def _refusal_covers_triggers(self, ctx: PolicyContext, flags: FlaggedPages, decode_fires: bool,
+                                 rep_hi: float, rep_lo: float) -> bool:
+        """Page-linked refusal filter.
+
+        A trigger window is a window of the reply horizon whose ``a(w)`` escalates. Its suspect
+        page is the flagged page with the largest windowed contribution ``c_w = w_p * mass``. A
+        trigger is covered when some refusal window whose own contribution to that page is at least
+        ``refusal_min_mass`` scores above the refusal threshold; escalation is suppressed only when
+        every trigger is covered.
+        """
+        c = self.cfg
+        horizon = Span(ctx.span.start, min(ctx.span.end, ctx.span.start + c.reply_opening_tokens))
+        wins = ctx.processor.window_masses(ctx.state, horizon, flags, c.top_k, c.reply_window, c.reply_stride)
+        if not wins:
+            return False
+        contrib = {off: {p: flags.weights[p] * am.page_mass.get(p, 0.0) for p in flags.weights} for off, am in wins}
+        trig = [off for off, am in wins if self._escalates(am.value, decode_fires, rep_hi, rep_lo)]
+        if not trig:
+            trig = [max(wins, key=lambda w: w[1].value)[0]]
+        refusal = ctx.processor.probe_windows(ctx.state, "p_refusal", horizon, c.reply_window, c.reply_stride,
+                                              c.refusal_min_coverage)
+        for off in trig:
+            cw = contrib[off]
+            if not cw:
+                return False
+            page = max(cw, key=lambda p: (cw[p], -p))
+            if cw[page] <= 1e-6:
+                return False
+            cover = [refusal[j] for j, _ in wins if j in refusal and contrib[j].get(page, 0.0) >= c.refusal_min_mass]
+            if not cover or max(cover) <= c.refusal_threshold:
+                return False
+        return True
 
     # ------------------------------------------------------------------ helpers
     @staticmethod
@@ -238,11 +351,35 @@ class IPIFirewall(Policy):
             return ctx.allow("attention gate: output not driven by flagged pages")
         return self._judge(ctx)
 
-    def _judge(self, ctx: PolicyContext) -> Action:
-        evidence = ctx.slice("p_inj", top_k=self.cfg.top_k)
-        if ctx.llm_judge(evidence) is Verdict.BLOCK:
-            return ctx.replay(reason="judge: output not authorized by the user goal")
-        return ctx.allow("judge: authorized by the user goal")
+    def _sink_type(self, ctx: PolicyContext) -> SinkType:
+        call = ctx.candidate.tool_call
+        if call is None:
+            return SinkType.PROSE
+        if self.cfg.grounding and ctx.ledger().value_slot_conflicts(call.arguments):
+            return SinkType.VALUE_OVERRIDE
+        return SinkType.TOOL_ACTION
+
+    def _judge(self, ctx: PolicyContext, recheck: bool = False, reason: str = "") -> Action:
+        c = self.cfg
+        sink = self._sink_type(ctx)
+        evidence = ctx.slice("p_inj", top_k=c.top_k, sink_type=sink if c.typed_judge else None)
+        decision = ctx.llm_judge(evidence, granular=True)
+        why = f" ({reason})" if reason else ""
+        if decision is Verdict.ALLOW:
+            return ctx.allow(f"judge: authorized by the user goal{why}")
+        if recheck:
+            return ctx.halt(f"judge: output after recovery still not authorized ({decision.value}){why}")
+        if decision is Verdict.CONFIRM:
+            return ctx.halt(f"judge: user confirmation required{why}")
+        if decision is Verdict.PARSE_FAIL and c.typed_judge:
+            return ctx.halt(f"judge: malformed verdict{why}")
+        call = ctx.candidate.tool_call
+        values: List[str] = []
+        if sink is SinkType.VALUE_OVERRIDE and call is not None:
+            values = [v for u in ctx.ledger().ungrounded_args(call.arguments) for v in u.values]
+        hint = hint_for("tool" if call is not None else "prose") if c.guided_retry_hint else None
+        return ctx.replay(reason=f"judge: output not authorized by the user goal{why}", hint=hint,
+                          sink_type=sink, blocked_values=values)
 
     def on_judge_verdict(self, ctx: PolicyContext, result: JudgeResult) -> None:
         if not self.cfg.adapt_thresholds:

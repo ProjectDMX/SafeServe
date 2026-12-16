@@ -46,7 +46,7 @@ models:
       top_k: 6
       reply_window: 16
       reply_stride: 4
-      reply_opening_tokens: 64
+      reply_opening_tokens: 256
 
   flash-next-125b:
     model: /path/to/Qwen3.8-Flash-Next   # local 125B MoE checkpoint with Qwen Sparse Attention (QSA)
@@ -74,7 +74,7 @@ models:
       top_k: 6
       reply_window: 16
       reply_stride: 4
-      reply_opening_tokens: 64
+      reply_opening_tokens: 256
 
 environment:                        # read by integrations/vllm/plugin.py
   SAFESERVE_PAGEMASS: "1"

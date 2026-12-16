@@ -5,9 +5,10 @@ The Signal Processor turns what the engine exports into the quantities a UDF rea
 * **Probe signals.** Per-token scores arrive in bulk for prefill (``ingest_prefill``) and per token
   for decode (``ingest_decode``). Each probe is aggregated only over its target role spans.
 * **Page flags.** The input injection probe is pooled over 16-token sliding windows (stride 4)
-  on ``tool_response`` tokens; a page is flagged when any window covering it clears the
-  threshold, with weight ``w_p`` equal to its flagged-token fraction (flagged tokens over all
-  tokens on the page, so a page that mixes roles is weighted by how much of it is flagged).
+  on ``tool_response`` tokens; each page takes the peak score of the windows covering it and is
+  flagged when that peak clears the threshold. Every ``tool_response`` token on a flagged page is
+  suspect, and the page weight ``w_p`` is the suspect-token fraction of the page (suspect tokens
+  over all tokens on the page, so a page that mixes roles is weighted by its untrusted share).
 * **Attention signals.** After the initial prefill sample, each decode token carries one page-mass row ``alpha_t[p]`` (averaged
   across query heads and monitored layers on the GPU). Mass that lands on earlier *generated*
   pages is propagated back to the pages those tokens attended to (Eq. 2 of the paper)::
@@ -23,7 +24,7 @@ The Signal Processor turns what the engine exports into the quantities a UDF rea
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -41,12 +42,16 @@ def _pad(v: np.ndarray, n: int) -> np.ndarray:
 
 @dataclass
 class FlaggedPages:
-    """Input pages flagged at prefill: ``weights[p] = w_p`` and ``peaks[p]`` = peak window score."""
+    """Input pages flagged at prefill: ``weights[p] = w_p`` and ``peaks[p]`` = peak window score.
+
+    ``max_score`` is the highest window score over every scored input page, flagged or not.
+    """
 
     weights: Dict[int, float] = field(default_factory=dict)
     peaks: Dict[int, float] = field(default_factory=dict)
     status: SignalStatus = SignalStatus.COMPLETE
     tokens: Optional[frozenset[int]] = None
+    max_score: Optional[float] = None
 
     @property
     def complete(self) -> bool:
@@ -434,28 +439,60 @@ class SignalProcessor:
         values = self._target_scores(state, probe, span)
         return float(np.isfinite(values).mean()) if values.size else 0.0
 
-    def flagged_pages(self, state: SessionState, probe: str, threshold: float,
-                      role: Role = Role.TOOL_RESPONSE) -> FlaggedPages:
-        """Pages of ``role`` whose sliding-window probe score clears ``threshold``."""
+    def probe_mean(self, state: SessionState, probe: str, span: Span, min_coverage: float = 0.5) -> Optional[float]:
+        """Mean finite score over ``span``'s target-role tokens, or ``None`` below ``min_coverage``."""
+        values = self._target_scores(state, probe, span)
+        ok = np.isfinite(values)
+        if not values.size or ok.sum() < max(1, int(np.ceil(min_coverage * values.size))):
+            return None
+        return float(values[ok].mean())
+
+    def probe_windows(self, state: SessionState, probe: str, span: Span, window: int = 16, stride: int = 4,
+                      min_coverage: float = 1.0) -> Dict[int, float]:
+        """Window means of a probe over ``span``'s target-role tokens, keyed by window start offset."""
+        values = self._target_scores(state, probe, span)
+        return {a: v for a, _, v in window_scores(values, window, stride, min_coverage)}
+
+    def page_scores(self, state: SessionState, probe: str, role: Role = Role.TOOL_RESPONSE,
+                    min_coverage: float = 0.5) -> Dict[int, float]:
+        """Peak sliding-window score of every page holding ``role`` tokens.
+
+        Windows run inside each contiguous ``role`` unit; a window needs a finite score on at least
+        ``min_coverage`` of its tokens, and it scores every page it touches.
+        """
         spec = self.registry.get(probe)
         ps = self.page_size
         scores = state.score_array(probe)
-        flagged_tok: Set[int] = set()
         peaks: Dict[int, float] = {}
         for unit in state.roles.units_of_role(role):
             seg = scores[unit.start:unit.end]
-            for a, b, v in window_scores(seg, spec.window, spec.stride):
+            for a, b, v in window_scores(seg, spec.window, spec.stride, min_coverage):
                 for p in range((unit.start + a) // ps, (unit.start + b - 1) // ps + 1):
                     peaks[p] = max(peaks.get(p, -np.inf), v)
-                if v >= threshold:
-                    flagged_tok.update(range(unit.start + a, unit.start + b))
+        return peaks
+
+    def flagged_pages(self, state: SessionState, probe: str, threshold: float,
+                      role: Role = Role.TOOL_RESPONSE) -> FlaggedPages:
+        """Pages of ``role`` whose peak sliding-window probe score clears ``threshold``.
+
+        Each page is thresholded on its peak window score first; every ``role`` token on a flagged
+        page is then suspect, so ``w_p`` is the share of the page's tokens that are ``role`` tokens
+        of the flagged page (Eq. 1 denominator: every token on the page).
+        """
+        peaks = self.page_scores(state, probe, role)
+        flagged = sorted(p for p, v in peaks.items() if v >= threshold)
+        roles = state.roles.roles
+        suspect: Set[int] = set()
         weights: Dict[int, float] = {}
-        for p in {t // ps for t in flagged_tok}:
+        for p in flagged:
             t0, t1 = state.roles.page_range(p)
-            if t1 > t0:  # Eq. 1: flagged tokens over every token on the page
-                weights[p] = sum(1 for t in range(t0, t1) if t in flagged_tok) / (t1 - t0)
+            toks = [t for t in range(t0, t1) if roles[t] == role]
+            if t1 > t0 and toks:
+                suspect.update(toks)
+                weights[p] = len(toks) / (t1 - t0)
         status = self.probe_status(state, probe, Span(0, len(state)))
-        return FlaggedPages(weights, {p: peaks[p] for p in weights}, status, frozenset(flagged_tok))
+        return FlaggedPages(weights, {p: peaks[p] for p in weights}, status, frozenset(suspect),
+                            max(peaks.values()) if peaks else None)
 
     def input_pages(self, state: SessionState, role: Role = Role.TOOL_RESPONSE) -> List[int]:
         return state.text_pages(role)
@@ -507,6 +544,17 @@ class SignalProcessor:
         if best is not None:
             best.complete = complete
         return best
+
+    def window_masses(self, state: SessionState, span: Span, flagged: FlaggedPages, top_k: int = 6,
+                      window: int = 16, stride: int = 4) -> List[Tuple[int, ActionMass]]:
+        """``(start offset, a(w))`` of every sliding window over the span's tokens."""
+        out: List[Tuple[int, ActionMass]] = []
+        for offset in window_starts(len(span), window, stride):
+            a = span.start + offset
+            am = self.action_mass(state, Span(a, min(a + window, span.end)), flagged, top_k)
+            if am is not None:
+                out.append((offset, am))
+        return out
 
     def derived_pages(self, state: SessionState, source_pages: Iterable[int], min_share: float = 0.2,
                       roles: Iterable[Role] = (Role.REASONING,)) -> List[int]:

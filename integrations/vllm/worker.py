@@ -18,7 +18,11 @@ that public contract:
   probe slot. The host reads the summed logit from the last layer.
 
 ``RingScoreConsumer`` is engine-independent and CPU-testable. ``make_worker_class`` wraps MISO's
-worker class; head rows are replicated across tensor-parallel ranks, so rank 0 exports them.
+worker class. Under tensor parallelism residual-stream head rows are identical on every rank, and
+only the owner rank (the rank holding DMI's in-graph head arena, rank 0 by default) registers and
+retires inline heads, tracks requests and publishes hook selections; the other ranks answer
+``{"owner": False}``. Page-mass capture still runs on every rank, so its collectives and delivery
+barriers stay rank-symmetric.
 """
 from __future__ import annotations
 
@@ -189,6 +193,13 @@ def make_worker_class(base: Optional[type] = None, probes: Sequence[ProbeBinding
         from miso.vllm_worker import MonitoringWorker as base  # type: ignore[no-redef]
 
     class SafeServeWorker(base):  # type: ignore[misc, valid-type]
+        def safeserve_owner(self) -> bool:
+            """Whether this rank owns the residual-stream heads (DMI's in-graph head arena)."""
+            for obj in (self, getattr(getattr(self, "adaptor", None), "selection", None)):
+                if obj is not None and hasattr(obj, "_head_arena"):
+                    return obj._head_arena is not None
+            return int(getattr(self, "rank", 0)) == 0
+
         def init_device(self):
             from dmi.transport import native  # type: ignore[import-not-found]
             from dmi_vllm_integration.sinks import clear_sink_factory, register_sink_factory  # type: ignore
@@ -210,6 +221,8 @@ def make_worker_class(base: Optional[type] = None, probes: Sequence[ProbeBinding
 
         def safeserve_register_probe(self, name: str, layers: Sequence[int], weights: Sequence[Sequence[float]],
                                      biases: Sequence[float], roles: Sequence[str], slot: int = 0) -> Dict[str, Any]:
+            if not self.safeserve_owner():
+                return {"probe": name, "owner": False}
             binding = ProbeBinding(name, tuple(int(x) for x in layers), tuple(Role(r) for r in roles), int(slot))
             old = self.safeserve_consumer.probes.get(name)
             entries = head_entries(binding, weights, biases)
@@ -219,31 +232,42 @@ def make_worker_class(base: Optional[type] = None, probes: Sequence[ProbeBinding
             # can retire every attempted layer.
             self.safeserve_consumer.probes[name] = binding
             reply = self.dmx_inline_register(entries)
-            return {"probe": name, "layers": list(binding.layers), "slot": binding.slot, "engine": reply}
+            return {"probe": name, "layers": list(binding.layers), "slot": binding.slot, "engine": reply,
+                    "owner": True}
 
         def safeserve_unregister_probe(self, name: str) -> Dict[str, Any]:
+            if not self.safeserve_owner():
+                return {"probe": name, "owner": False}
             old = self.safeserve_consumer.probes.get(name)
             if old is not None:
                 self.dmx_inline_register(head_entries(old, retire=True))
                 del self.safeserve_consumer.probes[name]
-            return {"probe": name, "retired": old is not None}
+            return {"probe": name, "retired": old is not None, "owner": True}
 
         def _select(self):
+            if not self.safeserve_owner():
+                return
             windows = self.safeserve_consumer.windows
             self.dmx_set_hook_request_selection({r: list(w) for r, w in windows.items()},
                                                 default=[], token_windows=windows)
 
         def safeserve_register_request(self, req_id: str, roles: Sequence[str]) -> None:
+            if not self.safeserve_owner():
+                return
             self.safeserve_consumer.register(req_id, roles)
             self._select()
 
         def safeserve_extend_roles(self, req_id: str, roles: Sequence[str]) -> None:
+            if not self.safeserve_owner():
+                return
             self.safeserve_consumer.extend_roles(req_id, roles)
             self._select()
 
         def safeserve_pump(self) -> int:
             c = self.safeserve_consumer
             n = c.drain(self.safeserve_queue)
+            if not self.safeserve_owner():
+                return n  # no head rows are selected here; nothing to validate
             selection = getattr(getattr(self, "adaptor", None), "selection", None)
             if selection is not None:
                 c.tainted.update(rid for rid in c.requests if selection.is_tainted(rid))

@@ -40,7 +40,7 @@ policy:                             # offline-calibrated on benign sessions (zer
   top_k: 6
   reply_window: 16
   reply_stride: 4
-  reply_opening_tokens: 64
+  reply_opening_tokens: 256
 
 environment:                        # read by integrations/bigrabbit/runtime_overlay.py
   SAFESERVE_SERVE: "1"              # /v1/safeserve/* routes and streamed token IDs

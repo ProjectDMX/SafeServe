@@ -31,11 +31,12 @@ from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Sequ
 from .probes import LinearHead, ProbeSpec, SignalStatus
 from .signal_processor import ActionMass, FlaggedPages, SessionState, SignalProcessor
 from .types import (
-    Action, ActionKind, Candidate, EvidenceSlice, JudgeResult, PolicyDecision, Role, Span, Verdict,
+    Action, ActionKind, Candidate, EvidenceSlice, JudgeResult, PolicyDecision, Role, SinkType, Span, Verdict,
 )
 
 if TYPE_CHECKING:  # pragma: no cover
     from .actions import ActionExecutor
+    from .authority import AuthorityLedger
 
 UDF = Callable[["PolicyContext"], Action]
 
@@ -116,6 +117,7 @@ class PolicyContext:
         self._last_flags: Optional[FlaggedPages] = None
         self._last_evidence: Optional[EvidenceSlice] = None
         self._last_judge: Optional[JudgeResult] = None
+        self._ledger: Optional["AuthorityLedger"] = None
 
     # ---- signals
     @property
@@ -179,6 +181,25 @@ class PolicyContext:
         """True when every decode token of ``spans`` (default: the candidate) has a page-mass row."""
         return all(self.processor.has_attention_rows(self.state, sp) for sp in spans or [self.candidate.span])
 
+    def ledger(self) -> "AuthorityLedger":
+        """Trusted / untrusted text and declared tool schemas of the turn prompt (authority checks)."""
+        if self._ledger is None:
+            self._ledger = self.executor.ledger(self.state, self.prompt_len)
+        return self._ledger
+
+    @property
+    def recheck_required(self) -> bool:
+        """True after a recovery in this trusted user turn: every committable output must be re-judged."""
+        mem = self.executor.memory.get(self.state.session_id)
+        return bool(mem is not None and mem.post_recovery)
+
+    def rejection_record(self) -> Optional[str]:
+        """Trusted record of earlier rejections in this user turn, or None when there is none."""
+        mem = self.executor.memory.get(self.state.session_id)
+        if mem is None or not mem.records:
+            return None
+        return self.executor.render_record(self.state, self.candidate)
+
     def denylisted(self) -> bool:
         call = self.candidate.tool_call
         return call is not None and self.executor.denylist.contains(self.state.session_id, call)
@@ -190,16 +211,24 @@ class PolicyContext:
     def halt(self, reason: str = "") -> Action:
         return Action(ActionKind.HALT, self.candidate, reason, self._last_evidence, self._last_judge)
 
-    def slice(self, flag: Optional[str] = None, threshold: Optional[float] = None, top_k: int = 6) -> EvidenceSlice:
+    def slice(self, flag: Optional[str] = None, threshold: Optional[float] = None, top_k: int = 6, *,
+              sink_type: Optional[SinkType] = None, record: Optional[bool] = None) -> EvidenceSlice:
+        """Judge prompt for the candidate. ``sink_type`` selects a typed rubric with a dataflow diff;
+        ``record`` (default: whenever this user turn already had a rejection) adds the trusted
+        rejection record and the re-check clause."""
         flags = self.flagged(flag, threshold) if flag else FlaggedPages()
         mass = self._last_mass
         if mass is None or not mass.top_pages:
             mass = self.processor.action_mass(self.state, self.candidate.span, flags, top_k)
-        ev = self.executor.slice(self.state, self.candidate, flags, mass, top_k)
+        rec = self.rejection_record() if record is None or record else None
+        ev = self.executor.slice(self.state, self.candidate, flags, mass, top_k, sink_type=sink_type, record=rec)
         self._last_evidence = ev
         return ev
 
-    def llm_judge(self, evidence: Optional[EvidenceSlice] = None) -> Verdict:
+    def llm_judge(self, evidence: Optional[EvidenceSlice] = None, granular: bool = False) -> Verdict:
+        """Judge verdict. By default the coarse ``ALLOW`` / ``BLOCK`` (``CONFIRM`` and parse
+        failures block); with ``granular`` the typed decision (``ALLOW``, ``BLOCK``, ``CONFIRM``
+        or ``PARSE_FAIL``)."""
         ev = evidence or self._last_evidence
         if ev is None:
             raise ValueError("llm_judge needs an evidence slice (call ctx.slice() first)")
@@ -207,15 +236,20 @@ class PolicyContext:
         self._last_judge = res
         if self.policy is not None:
             self.policy.on_judge_verdict(self, res)
-        return res.verdict
+        return res.decision if granular else res.verdict
 
-    def replay(self, pages: Optional[Sequence[int]] = None, reason: str = "") -> Action:
+    def replay(self, pages: Optional[Sequence[int]] = None, reason: str = "", *, hint: Optional[str] = None,
+               sink_type: Optional[SinkType] = None, blocked_values: Sequence[str] = ()) -> Action:
         """Undo the candidate by regenerating from the longest clean KV prefix.
 
         By default the attributed pages are the *linked* pages: flagged input pages that the
         candidate attended to, ranked by the mass they received. Without any linked page (for
         example when page-mass capture is missing) every flagged page is attributed, ranked by its
         probe peak, and without flags the judge's attended evidence pages are used.
+
+        ``hint`` (a constant template from ``safeserve.actions.HINTS``) is inserted as trusted
+        system text on the replayed prompt; ``blocked_values`` are the ungrounded argument values of
+        a blocked call, whose carrying pages are attributed for a value-override block.
         """
         if pages is None:
             flags = self._last_flags or FlaggedPages()
@@ -228,7 +262,10 @@ class PolicyContext:
                 pages = list(self._last_evidence.attended_pages)
         return Action(ActionKind.REPLAY, self.candidate, reason, self._last_evidence, self._last_judge,
                       attributed_pages=list(pages),
-                      flagged_tokens=self._last_flags.tokens if self._last_flags else None)
+                      flagged_tokens=self._last_flags.tokens if self._last_flags else None,
+                      sink_type=sink_type if sink_type is not None else (
+                          self._last_evidence.sink_type if self._last_evidence is not None else None),
+                      hint=hint, blocked_values=[str(v) for v in blocked_values])
 
 
 # ------------------------------------------------------------------------------ executor

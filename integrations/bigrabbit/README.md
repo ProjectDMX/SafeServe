@@ -59,7 +59,7 @@ export MISO_API_KEY=...             # edit "model" in the config to your local c
 python -m miso.serve --config configs/miso_qwen38_flash_next_bigrabbit.json
 ```
 
-The client opts in with `x-safeserve-pagemass: 1` and a fresh 32-byte hex `x-safeserve-owner` secret. GET and DELETE require the same owner header. Every streamed chunk then carries
+The client opts in with `x-safeserve-pagemass: 1` and a fresh 32-byte hex `x-safeserve-owner` secret. GET and DELETE require the same owner header. `BigRabbitEngineClient(api_key=...)` (default: `MISO_API_KEY` from the environment) sends `Authorization: Bearer <key>` on the stream, page-mass GET / DELETE and judge requests. Every streamed chunk then carries
 `choices[0].token_ids`, the exact server tokens behind the text delta, so the host runtime tracks
 roles on the same token stream that produced the signals. After a segment ends, fetch its rows:
 

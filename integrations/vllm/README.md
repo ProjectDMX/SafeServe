@@ -31,13 +31,25 @@ the open group. Capture accepts that layout and masks unused columns.
 | Model | Backend |
 | --- | --- |
 | Qwen3.5-27B and other models with paged full-attention layers | dense: `fwd_pagemass` in the FlashAttention split-KV decode kernel (`csrc/`) |
-| Flash-Next 125B and other models with `Qwen4ExpQSAAttention` layers | QSA: Triton sparse decode kernel with group capture (`qsa_plugin.py`) |
+| Flash-Next 125B and other models with `Qwen4ExpQSAAttention` layers | QSA: observing Triton sparse kernel with quartet capture (`qsa_plugin.py`, `qsa_kernels.py`) |
 
 Capture hooks the eager attention path, so run vLLM with `cudagraph_mode=PIECEWISE`; the plugin
-refuses full CUDA graphs. A step is observed only when every scheduled row is a single decode token
-(planned on the host from `input_batch` before the forward, identically on every TP rank). Prefill,
-mixed and speculative steps run the stock kernel and export nothing; the host treats the missing
-decode row as unknown attention. The first token sampled during prefill needs no decode row.
+refuses full CUDA graphs. Decode rows (requests scheduled for a single token at or after their
+prompt end) are planned on the host from `input_batch` before the forward, identically on every TP
+rank. A pure decode step runs the capturing kernel. In a mixed prefill / decode step the stock
+kernel computes every row first; the dense backend then recomputes the decode rows' attention
+probabilities from the paged cache, and the QSA backend re-runs its observing kernel on the decode
+rows into a scratch output. Speculative steps run the stock kernel and export nothing; the host
+treats a missing decode row as unknown attention. The first token sampled during prefill needs no
+decode row.
+
+The QSA dispatcher keeps the stock op's full signature (`use_prefill_config`, `out`, `k_scale`,
+`v_scale`, keyword-only `output_gate`) and forwards every argument on its stock fallback. The
+observing kernel reads the packed selection (trailing valid-count column), folds host FP8 scales
+into the softmax and output scales, applies `sigmoid(output_gate)` after rounding to the output
+dtype, and reduces quartet sums with the exact global `(M, L)`. Under tensor parallelism only the
+rank that owns DMI's in-graph head arena registers residual-stream heads and publishes hook
+selections; page-mass capture and its collectives run on every rank.
 
 ## How page mass is captured
 

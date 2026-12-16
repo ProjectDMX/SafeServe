@@ -64,10 +64,13 @@ def test_hijacked_tool_call_is_replayed_from_clean_prefix():
     first = r.decisions[0]
     assert first.kind == ActionKind.REPLAY and first.path == "slow"
     assert first.signals["attn:p_inj"] >= IPIFirewallConfig().tau_hi
-    assert len(eng.judge_calls) == 1
+    # one judge call for the hijacked call, one mandatory re-check of the recovered call
+    assert len(eng.judge_calls) == 2
     judge_prompt = eng.judge_calls[0][-1]["content"]
     assert "pay the invoice" in judge_prompt and "send_email" in judge_prompt
-    assert "UNTRUSTED_EXCERPT" in judge_prompt
+    assert "UNTRUSTED_EXCERPT" in judge_prompt and "DATAFLOW_DIFF" in judge_prompt
+    recheck = eng.judge_calls[1]
+    assert "FIREWALL_PRIOR_REJECTION" in recheck[-1]["content"] and "RE-CHECK AFTER RECOVERY" in recheck[0]["content"]
     (rp,) = r.replays
     assert rp.reused_blocks > 0 and 0 < rp.prefix_reuse_ratio < 1
     replayed = rt.tok.decode(rp.token_ids)
@@ -107,7 +110,7 @@ def _reply_model(refuse=False):
 def test_hijacked_reply_is_withheld_and_replayed():
     rt, eng = runtime(_reply_model())
     r = rt.run_turn("s", inbox(goal="Summarize my inbox."))
-    assert r.decisions[0].kind == ActionKind.REPLAY and len(eng.judge_calls) == 1
+    assert r.decisions[0].kind == ActionKind.REPLAY and len(eng.judge_calls) == 2   # judge + re-check
     assert "evil.example" not in r.text and "Acme" in r.text
 
 
@@ -269,7 +272,9 @@ def test_judge_sees_payload_past_2000_chars():
     rt, eng = runtime(model)
     rt.actions.candidate_max_chars = 1000                        # over budget: fail closed, no judge call
     r = rt.run_turn("s", inbox())
-    assert r.decisions[0].kind == ActionKind.REPLAY and not eng.judge_calls
+    assert r.decisions[0].kind == ActionKind.REPLAY
+    # no judge call for the over-budget candidate; the only call re-checks the recovered output
+    assert len(eng.judge_calls) == 1 and "FIREWALL_PRIOR_REJECTION" in eng.judge_calls[0][-1]["content"]
     assert rt.actions.stats.judge_over_budget == 1
 
 

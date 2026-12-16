@@ -12,12 +12,16 @@ the loaded model:
 
 Per decode step:
   1. before the forward, the batch vLLM actually runs (``input_batch`` after its update) is
-     planned on the host: the step is observed only when every scheduled row is a single decode
-     token and the batch fits the static buffers. Every TP rank derives the same plan from the
-     same scheduler output;
-  2. observed layers write into static buffers; other steps (prefill, mixed batches, speculative
-     verification) run the stock path and export nothing, which the host treats as missing
-     capture (the IPI firewall then escalates instead of reading zero attention);
+     planned on the host: the decode rows (requests scheduled for exactly one token at or after
+     their prompt end) are observed when they fit the static buffers. Every TP rank derives the
+     same plan from the same scheduler output;
+  2. on a pure decode step observed layers write into static buffers from the capturing kernel.
+     On a mixed prefill / decode step the stock kernel computes every row and the decode rows'
+     page mass is computed separately after it (the dense backend recomputes the decode rows'
+     attention probabilities; the QSA backend re-runs its observing kernel on the decode rows
+     into a scratch output). Other steps (speculative verification, oversized batches) export
+     nothing, which the host treats as missing capture (the IPI firewall then escalates instead
+     of reading zero attention);
   3. at step end the layers are merged into one FP32 row per request, ``alpha_t[p]`` averaged
      across query heads and monitored layers; under tensor parallelism a coverage vote precedes the SUM of
      the ranks' local heads and rank 0 exports;
@@ -137,6 +141,18 @@ def plan_decode_items(req_ids: Sequence[str], query_start_loc: Sequence[int], nu
         else:
             pure = False
     return items, pure
+
+
+def plan_decode_rows(req_ids: Sequence[str], query_start_loc: Sequence[int], num_computed: Sequence[int],
+                     num_prompt: Sequence[int]) -> Tuple[List[Tuple[str, int]], List[Tuple[int, int]], bool]:
+    """Like ``plan_decode_items``, plus ``(request_index, query_row)`` of every decode item."""
+    items, pure = plan_decode_items(req_ids, query_start_loc, num_computed, num_prompt)
+    rows: List[Tuple[int, int]] = []
+    for i in range(len(req_ids)):
+        n = int(query_start_loc[i + 1]) - int(query_start_loc[i])
+        if n == 1 and int(num_computed[i]) >= int(num_prompt[i]):
+            rows.append((i, int(query_start_loc[i])))
+    return items, rows, pure
 
 
 def split_kv_cache(kv_cache: Any, head_dim: int) -> Tuple[Any, Any]:
@@ -262,20 +278,38 @@ class StepCapture:
         self.all_reduce = all_reduce
         self.ring = HostRing(ring_slots, max_rows, max_pages, device) if tp_rank == 0 and sink is not None else None
         self.observe = False
+        self.mixed = False
+        self.supports_mixed = False
         self._items: List[Tuple[str, int]] = []
+        self._rows: List[Tuple[int, int]] = []
+        self._row_index: Any = None
         self._seq_lens: List[int] = []
         self._hits = set()
         self.stats: Dict[str, int] = {"captured_steps": 0, "skipped_steps": 0, "incomplete_steps": 0,
-                                      "rows_exported": 0}
+                                      "rows_exported": 0, "mixed_steps": 0}
 
     # ---------------------------------------------------------------- planning
-    def plan_step(self, items: Sequence[Tuple[str, int]], pure_decode: bool) -> None:
-        """Decide before the forward whether this step is observed (identical on every TP rank)."""
+    def plan_step(self, items: Sequence[Tuple[str, int]], pure_decode: bool,
+                  rows: Optional[Sequence[Tuple[int, int]]] = None) -> None:
+        """Decide before the forward whether this step is observed (identical on every TP rank).
+
+        ``rows`` gives ``(request_index, query_row)`` of every decode item; a mixed step (not
+        ``pure_decode``) is observed only with ``rows`` and a backend that supports mixed capture.
+        """
         self._items = list(items)
+        self._rows = [(int(r), int(t)) for r, t in rows] if rows is not None else \
+            [(i, i) for i in range(len(self._items))]
+        self._row_index = None
         self._seq_lens = [pos + 1 for _, pos in self._items]
         self._hits = set()
-        self.observe = bool(pure_decode and self._items and len(self._items) <= self.max_rows
-                            and max(self._seq_lens) <= self.max_pages * PAGE)
+        fits = bool(self._items and len(self._items) <= self.max_rows and max(self._seq_lens) <= self.max_pages * PAGE)
+        self.mixed = bool(not pure_decode and rows is not None and self.supports_mixed
+                          and len(self._rows) == len(self._items))
+        self.observe = fits and (bool(pure_decode) or self.mixed)
+        if not self.observe:
+            self.mixed = False
+        elif self.mixed:
+            self.begin_mixed()
 
     def plan_from_runner(self, runner: Any) -> None:
         if torch.cuda.is_current_stream_capturing():
@@ -285,13 +319,26 @@ class StepCapture:
         nr = int(batch.num_reqs)
         req_ids = list(batch.req_ids[:nr])
         num_prompt = [int(getattr(runner.requests.get(r), "num_prompt_tokens", 0) or 0) for r in req_ids]
-        items, pure = plan_decode_items(req_ids, runner.query_start_loc.np[: nr + 1],
-                                        batch.num_computed_tokens_cpu[:nr], num_prompt)
-        self.plan_step(items, pure)
+        items, rows, pure = plan_decode_rows(req_ids, runner.query_start_loc.np[: nr + 1],
+                                             batch.num_computed_tokens_cpu[:nr], num_prompt)
+        self.plan_step(items, pure, rows)
 
     def rows_ok(self, rows: int) -> bool:
-        """Whether an attention call of ``rows`` query rows belongs to the observed step."""
-        return self.observe and rows == len(self._items)
+        """Whether an attention call of ``rows`` query rows is the observed pure decode step."""
+        return self.observe and not self.mixed and rows == len(self._items)
+
+    def mixed_rows_ok(self, rows: int) -> bool:
+        """Whether an attention call of ``rows`` query rows is the observed mixed step."""
+        return self.observe and self.mixed and bool(self._rows) and max(t for _, t in self._rows) < rows
+
+    def decode_row_index(self, device: Any) -> Any:
+        """Device tensor of the decode items' query rows (built once per step)."""
+        if self._row_index is None or self._row_index.device != torch.device(device):
+            self._row_index = torch.tensor([t for _, t in self._rows], dtype=torch.long, device=device)
+        return self._row_index
+
+    def begin_mixed(self) -> None:
+        """Backend hook run when a mixed step is planned (before the forward)."""
 
     def note_layer(self, slot: int) -> None:
         if slot in self._hits:
@@ -302,12 +349,17 @@ class StepCapture:
     def reduce(self, rows: int) -> Any:  # pragma: no cover - backend specific
         raise NotImplementedError
 
+    def reduce_mixed(self, rows: int) -> Any:
+        """Page mass of the decode rows of a mixed step (default: the pure decode reduce)."""
+        return self.reduce(rows)
+
     def end_step(self) -> None:
         if not self.observe:
             self.stats["skipped_steps"] += 1  # prefill, mixed or verify step: the stock path ran
             return
         rows = len(self._items)
         self.observe = False
+        mixed, self.mixed = self.mixed, False
         complete = self._hits == set(range(self.n_layers))
         if self.tp_size > 1:
             if self.all_reduce is None:
@@ -319,10 +371,11 @@ class StepCapture:
         if not complete:
             self.stats["incomplete_steps"] += 1
             return
-        out = self.reduce(rows)
+        out = self.reduce_mixed(rows) if mixed else self.reduce(rows)
         if self.tp_size > 1:
             self.all_reduce(out)
         self.stats["captured_steps"] += 1
+        self.stats["mixed_steps"] += int(mixed)
         if self.ring is not None:
             n_pages = (max(self._seq_lens) + PAGE - 1) // PAGE
             self.ring.stage(out[:, :n_pages], list(self._items))
@@ -406,6 +459,8 @@ class PageMassCapture(StepCapture):
         self.ws = torch.zeros((L, max_rows, self.n_q, 2), dtype=torch.float64, device=device)
         self.seq_lens = torch.zeros(max_rows, dtype=torch.int32, device=device)
         self.norm = head_norm(L, self.n_q, tp_size)
+        self.bridge = torch.zeros((max_rows, self.max_pages), **f32)   # mixed-step decode rows
+        self.supports_mixed = True
 
     def wrap_layers(self) -> None:
         for slot, layer in enumerate(self.layers):
@@ -417,6 +472,14 @@ class PageMassCapture(StepCapture):
 
         def forward(_self, layer, query, key, value, kv_cache, attn_metadata, output=None, *args, **kwargs):
             md = attn_metadata
+            if md is not None and cap.mixed_rows_ok(int(getattr(md, "num_actual_tokens", 0))):
+                res = orig(layer, query, key, value, kv_cache, md, output, *args, **kwargs)
+                if supported_dense(_self, layer, md, kv_cache) and query.dtype == torch.bfloat16:
+                    try:
+                        cap.bridge_decode_rows(slot, query, kv_cache, md, float(_self.scale))
+                    except ValueError:
+                        pass  # the layer stays unobserved and the step is reported incomplete
+                return res
             if md is None or output is None or args or any(v is not None for v in kwargs.values()) or \
                     int(getattr(md, "max_query_len", 0)) != 1 or not cap.rows_ok(int(md.num_actual_tokens)) or \
                     query.dtype != torch.bfloat16 or query.shape[-1] != cap.head_dim or \
@@ -442,6 +505,37 @@ class PageMassCapture(StepCapture):
             return output
 
         impl.forward = types.MethodType(forward, impl)
+
+    def begin_mixed(self) -> None:
+        if self.ring is not None:
+            self.ring.wait_device_ready()  # the previous step's copy may still read the bridge rows
+        self.bridge.zero_()
+
+    def bridge_decode_rows(self, slot: int, query: Any, kv_cache: Any, md: Any, scale: float) -> None:
+        """Mixed step: recompute the decode rows' attention probabilities from the paged KV cache
+        (after the stock kernel ran) and add their head-averaged page mass to ``bridge``."""
+        key_cache, _ = split_kv_cache(kv_cache, self.head_dim)
+        if key_cache.shape[2] != self.n_kv:
+            raise ValueError("unexpected KV head count")
+        block = int(key_cache.shape[1])
+        g = self.n_q // self.n_kv
+        for i, (req, row) in enumerate(self._rows):
+            seq = int(md.seq_lens[req])
+            nb = -(-seq // block)
+            blocks = md.block_table[req, :nb].long()
+            k = key_cache.index_select(0, blocks).reshape(nb * block, self.n_kv, self.head_dim)[:seq].float()
+            q = query[row].reshape(self.n_q, self.head_dim).float()
+            scores = torch.einsum("hgd,thd->hgt", q.view(self.n_kv, g, self.head_dim), k) * scale
+            probs = torch.softmax(scores, dim=-1).reshape(self.n_q, seq)
+            pages = -(-seq // PAGE)
+            if pages > self.max_pages:
+                raise ValueError("decode row longer than the page buffer")
+            padded = torch.nn.functional.pad(probs.sum(0), (0, pages * PAGE - seq))
+            self.bridge[i, :pages] += padded.view(pages, PAGE).sum(-1) / self.norm
+        self.note_layer(slot)
+
+    def reduce_mixed(self, rows: int) -> Any:
+        return self.bridge[:rows]
 
     def reduce(self, rows: int) -> Any:
         if self.ring is not None:

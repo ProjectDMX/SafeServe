@@ -29,7 +29,14 @@ This document summarizes SafeServe's host runtime contracts and failure-handling
   escalate to the isolated judge rather than defaulting to zero attention.
 - Because the first generated token is sampled during prefill, it has no decode attention row; its
   share stays on its page and does not count as missing capture.
-- A decode refusal probe suppresses judge escalation only when its score clears the fail-closed
-  threshold across the configured fraction of opening reply tokens (`refusal_min_coverage`).
+- A decode refusal probe suppresses judge escalation only when, for every trigger window of the
+  reply horizon (`reply_opening_tokens`), a refusal window linked to the trigger's suspect page
+  (contribution at least `refusal_min_mass`) clears the fail-closed threshold with at least
+  `refusal_min_coverage` finite scores.
+- Typed judge verdicts other than `ALLOW` never release an output: `BLOCK_RECOVER` replays from the
+  clean prefix, while `CONFIRM` and malformed verdicts halt the turn.
+- After a recovery, every later output of the same trusted user turn is re-judged with a trusted
+  rejection record; any non-`ALLOW` verdict on that re-check halts. The record resets when the
+  prompt carries a new user message.
 - If a tensor-parallel probe collective fails, recreate the engine and runtime before serving further
   turns.

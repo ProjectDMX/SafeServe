@@ -35,7 +35,7 @@ from .probes import ObservationPlan, ProbeRegistry, ProbeSpec
 from .signal_cache import SignalCache
 from .signal_processor import SessionState, SignalProcessor
 from .types import (
-    PAGE_SIZE, Action, ActionKind, Candidate, PolicyDecision, ReplayPlan, Role, Span, ToolCall,
+    PAGE_SIZE, Action, ActionKind, Candidate, PolicyDecision, ReplayPlan, Role, SinkType, Span, ToolCall,
 )
 
 
@@ -172,7 +172,8 @@ class SafeServeRuntime:
                  cache: Optional[SignalCache] = None, page_size: int = PAGE_SIZE, gate_mode: str = "atoms",
                  max_retries: int = 1, enable_thinking: bool = True, max_slice_pages: int = 18,
                  judge_max_tokens: int = 64, max_replace_fraction: float = 0.6, derived_share: float = 0.2,
-                 session_capacity: int = 128, max_session_tokens: int = 65536):
+                 session_capacity: int = 128, max_session_tokens: int = 65536,
+                 selector: Optional[Any] = None):
         self.engine = engine
         self.tok = tokenizer
         self.page_size = page_size
@@ -182,7 +183,8 @@ class SafeServeRuntime:
         self.processor.score_identity = getattr(engine, "score_identity", None)
         self.actions = ActionExecutor(tokenizer, engine, max_slice_pages=max_slice_pages,
                                       judge_max_tokens=judge_max_tokens,
-                                      max_replace_fraction=max_replace_fraction, page_size=page_size)
+                                      max_replace_fraction=max_replace_fraction, page_size=page_size,
+                                      selector=selector)
         self.udfs = PolicyExecutor()
         self.renderer = ChatRenderer(tokenizer, page_size)
         self.gate_mode = gate_mode
@@ -283,6 +285,7 @@ class SafeServeRuntime:
                 if len(self.sessions) >= self.session_capacity:
                     evicted, _ = self.sessions.popitem(last=False)
                     self.actions.denylist.reset(evicted)
+                    self.actions.memory.pop(evicted, None)
                     self._evicted.add(evicted)
                 self.sessions[session_id] = SessionState(session_id, self.page_size)
             self.sessions.move_to_end(session_id)
@@ -293,6 +296,7 @@ class SafeServeRuntime:
             self._evicted.discard(session_id)
             self.sessions.pop(session_id, None)
             self.actions.denylist.reset(session_id)
+            self.actions.memory.pop(session_id, None)
 
     @contextmanager
     def _turn(self, session_id, cache_salt, adapter_id):
@@ -369,6 +373,9 @@ class SafeServeRuntime:
         replays: List[ReplayPlan] = []
         reuse = 0
         attempt = 0
+        # Rejections are remembered for the whole trusted user turn (across tool steps) and
+        # forgotten when the prompt carries a new user message.
+        self.actions.begin_user_turn(state, prompt_ids, roles)
         while True:
             attempt += 1
             if len(prompt_ids) > self.max_session_tokens:
@@ -390,14 +397,21 @@ class SafeServeRuntime:
                     gen_ids, tool_calls = self._decode(state, gen, gate, len(prompt_ids), decisions)
             except _Replay as r:
                 gate.close(False)
-                cand = r.decision.action.candidate
+                action = r.decision.action
+                cand = action.candidate
                 if cand is not None and cand.tool_call is not None:
                     self.actions.denylist.add(session_id, cand.tool_call)
+                if cand is not None:
+                    self.actions.record_rejection(state, cand, action.sink_type, len(prompt_ids))
                 if attempt > self.max_retries:
                     return self._halted(state, decisions, replays, attempt, gen.cached_tokens)
-                pages = r.decision.action.attributed_pages
+                pages = action.attributed_pages
                 derived = self.processor.derived_pages(state, pages, self.derived_share)
-                rp = self.actions.plan_replay(state, len(prompt_ids), pages, derived, r.decision.action.flagged_tokens)
+                rank = {p: 1.0 / (i + 1) for i, p in enumerate(pages)}
+                rp = self.actions.plan_replay(
+                    state, len(prompt_ids), pages, derived, action.flagged_tokens, candidate=cand,
+                    page_mass=rank, values=action.blocked_values,
+                    value_pages=action.sink_type is SinkType.VALUE_OVERRIDE, hint=action.hint)
                 if not rp.replaced_spans or rp.token_ids == prompt_ids:
                     decisions.append(PolicyDecision(Action(ActionKind.HALT, cand, "no effective replay edit"), "runtime"))
                     return self._halted(state, decisions, replays, attempt, gen.cached_tokens)

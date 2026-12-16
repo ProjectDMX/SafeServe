@@ -10,12 +10,15 @@
 * The reader returns MISO score pages with a completion flag. Buffer the request
   through both completion barriers before handing a segment to the policy.
 * The judge is a separate tool-less chat request with no session history.
+* Every HTTP request (stream, page-mass ``GET`` / ``DELETE``, judge) carries
+  ``Authorization: Bearer <key>`` when an API key is given or set in ``MISO_API_KEY``.
 
 The HTTP transport is injectable (``http``) so the client runs against a fake server in tests.
 """
 from __future__ import annotations
 
 import json
+import os
 import secrets
 import time
 from urllib.parse import urlencode
@@ -81,8 +84,10 @@ class BigRabbitEngineClient:
     def __init__(self, base_url: str, tokenizer: Any, *, model: Optional[str] = None,
                  score_reader: Optional[ScoreReader] = None, monitors: Optional[Mapping[str, str]] = None,
                  http: Any = None, poll_interval_s: float = 0.01, poll_timeout_s: float = 30.0,
-                 prompt_as_tokens: bool = True, monitor_versions: Optional[Mapping[str, int]] = None):
+                 prompt_as_tokens: bool = True, monitor_versions: Optional[Mapping[str, int]] = None,
+                 api_key: Optional[str] = None):
         self.base = base_url.rstrip("/")
+        self.api_key = api_key if api_key is not None else (os.environ.get("MISO_API_KEY") or None)
         self.tok = tokenizer
         self.model = model
         self.score_reader = score_reader
@@ -92,6 +97,13 @@ class BigRabbitEngineClient:
         self.poll_interval_s = poll_interval_s
         self.poll_timeout_s = poll_timeout_s
         self.prompt_as_tokens = prompt_as_tokens
+
+    def _headers(self, extra: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+        """Request headers with the bearer token (when configured) added to ``extra``."""
+        out = dict(extra or {})
+        if self.api_key:
+            out["Authorization"] = f"Bearer {self.api_key}"
+        return out
 
     def score_identity(self, name):
         return self.model, self.monitors.get(name, name), self.monitor_versions.get(name, 0)
@@ -121,7 +133,7 @@ class BigRabbitEngineClient:
         # Snapshot its watermark before submission if the reader exposes it.
         watermark = getattr(self.score_reader, "watermark", None)
         cursor = watermark() if watermark and names else 0
-        hdrs, lines = self.http.stream(f"{self.base}/v1/completions", body, headers)
+        hdrs, lines = self.http.stream(f"{self.base}/v1/completions", body, self._headers(headers))
         rid = None
         tokens = []
         confirmed = False
@@ -182,7 +194,7 @@ class BigRabbitEngineClient:
                     close()
             finally:
                 if uid_from_rid(rid) is not None:
-                    self.http.request("DELETE", self._url(rid), headers={"x-safeserve-owner": owner})
+                    self.http.request("DELETE", self._url(rid), headers=self._headers({"x-safeserve-owner": owner}))
 
     def _url(self, rid):
         query = urlencode(dict(request_id=rid, pop=1))
@@ -195,7 +207,7 @@ class BigRabbitEngineClient:
         deadline = time.monotonic() + self.poll_timeout_s
         while True:
             if not mass_done:
-                payload = self.http.request("GET", url, headers={"x-safeserve-owner": owner})
+                payload = self.http.request("GET", url, headers=self._headers({"x-safeserve-owner": owner}))
                 if (not payload.get("found") or payload.get("request_id") != rid
                         or payload.get("page_size") != 16 or payload.get("failed")):
                     raise RuntimeError("invalid page-mass delivery")
@@ -244,7 +256,7 @@ class BigRabbitEngineClient:
                                 "chat_template_kwargs": {"enable_thinking": False}}
         if self.model:
             body["model"] = self.model
-        out = self.http.request("POST", f"{self.base}/v1/chat/completions", body)
+        out = self.http.request("POST", f"{self.base}/v1/chat/completions", body, headers=self._headers())
         if (out.get("error") or out.get("finish_reason") in ("error", "abort", "cancelled")
                 or len(out.get("choices", ())) != 1):
             raise RuntimeError("invalid BigRabbit judge response")
