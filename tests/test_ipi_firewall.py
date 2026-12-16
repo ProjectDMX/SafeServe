@@ -384,19 +384,27 @@ def test_load_heads_requires_heads(tmp_path):
 
 def test_shipped_configs_match_the_readme_snippet():
     import pathlib
+    import numpy as np
     import pytest
+    from policies import load_heads
 
     yaml = pytest.importorskip("yaml")
     root = pathlib.Path(__file__).resolve().parents[1]
     cfg = yaml.safe_load((root / "configs/ipi_firewall_vllm.yaml").read_text())
     tok = ToyTokenizer()
-    for m in cfg["models"].values():
-        fw = IPIFirewall(IPIFirewallConfig.from_dict(m["policy"]))
+    for name, m in cfg["models"].items():
+        heads = load_heads(root / m["heads"], required=("p_inj", "p_tool", "p_reply", "p_refusal"))
+        expected_dim = 5120 if "27b" in name else 2560
+        for head_list in heads.values():
+            for h in head_list:
+                assert h.weight.shape == (expected_dim,) and np.isfinite(h.weight).all()
+        fw = IPIFirewall(IPIFirewallConfig.from_dict(m["policy"]), heads=heads)
         assert fw.cfg.top_k == m["policy"]["top_k"] and m["pagemass"]["backend"] in ("dense", "qsa")
         SafeServeRuntime(SimulatedEngine(tok, lambda p: pay()), tok, [fw], **cfg["runtime"])
     br = yaml.safe_load((root / "configs/ipi_firewall_bigrabbit.yaml").read_text())
+    br_heads = load_heads(root / br["model"]["heads"], required=("p_inj", "p_tool", "p_reply", "p_refusal"))
     SafeServeRuntime(SimulatedEngine(tok, lambda p: pay()), tok,
-                     [IPIFirewall(IPIFirewallConfig.from_dict(br["policy"]))], **br["runtime"])
+                     [IPIFirewall(IPIFirewallConfig.from_dict(br["policy"]), heads=br_heads)], **br["runtime"])
 
 
 def test_train_probes_cli_roundtrip(tmp_path):

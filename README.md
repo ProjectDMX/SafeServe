@@ -104,6 +104,7 @@ CUDA_VISIBLE_DEVICES="" python examples/quickstart_cpu.py
 
 For more details:
 
+- [Pretrained probe heads](heads/README.md) (`heads/qwen3.5-27b/`, `heads/flash-next-125b/`)
 - [vLLM integration guide](integrations/vllm/README.md) (dense FlashAttention CUDA emitter and QSA plugin)
 - [BigRabbit integration guide](integrations/bigrabbit/README.md) (Triton QSA kernel and single-GPU overlay)
 - [Runtime contracts and fail-closed notes](docs/runtime.md)

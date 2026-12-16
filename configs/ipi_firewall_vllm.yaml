@@ -25,18 +25,18 @@ models:
     tensor_parallel_size: 1
     enable_prefix_caching: true
     cudagraph_mode: PIECEWISE
-    heads: heads/qwen3.5-27b    # 4 single-layer core heads + refusal head (layer 47, logistic)
+    heads: heads/qwen3.5-27b    # shipped frozen heads (layer 31 core + layer 47 refusal)
     pagemass:
       backend: dense            # FlashAttention split-KV emitter
       layers: all               # every full-attention layer of the hybrid stack
       head_dim: 256
-    policy:                     # calibrate via scripts/train_probes.py
-      inj_threshold: 0.0
-      tau_hi: 0.10
-      tau_lo: 0.03
-      tool_threshold: 0.0
-      reply_threshold: 0.0
-      refusal_threshold: null   # set from calibration; null disables the refusal filter
+    policy:                     # offline-calibrated on benign sessions (zero test data)
+      inj_threshold: 1.717458
+      tau_hi: 0.131909
+      tau_lo: 0.054005
+      tool_threshold: 3.242362
+      reply_threshold: 6.255112
+      refusal_threshold: 2.488759
       top_k: 6
       reply_window: 16
       reply_stride: 4
@@ -47,18 +47,17 @@ models:
     tensor_parallel_size: 2         # page mass: local heads per rank, SUM all-reduce, rank 0 exports
     enable_prefix_caching: true
     cudagraph_mode: PIECEWISE
-    heads: heads/flash-next-125b    # 11 logistic core heads over 4 layers
-                                    # (4 prefill, 7 decode) + difference-in-means refusal head at layer 31
+    heads: heads/flash-next-125b    # shipped frozen heads (layers 15/23/31/35 + layer 31 refusal)
     pagemass:
       backend: qsa                  # Triton QSA kernel (qsa_plugin.py), no compiled extension needed
       layers: all                   # all 12 QSA layers
-    policy:                         # illustrative values, calibrate before use
-      inj_threshold: 0.0
-      tau_hi: 0.10
-      tau_lo: 0.03
-      tool_threshold: 0.0
-      reply_threshold: 0.0
-      refusal_threshold: null
+    policy:                         # offline-calibrated on benign sessions (zero test data)
+      inj_threshold: 1.923493
+      tau_hi: 0.083176
+      tau_lo: 0.048206
+      tool_threshold: -1.575719
+      reply_threshold: 1.053415
+      refusal_threshold: 13.905118
       top_k: 6
       reply_window: 16
       reply_stride: 4

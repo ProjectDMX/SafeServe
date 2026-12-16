@@ -23,13 +23,13 @@ pagemass:
   max_rows: 128
   max_pages: 2048                   # 32K tokens at 16 tokens per page
 
-policy:                             # calibrate via scripts/train_probes.py
-  inj_threshold: 0.0
-  tau_hi: 0.10
-  tau_lo: 0.03
-  tool_threshold: 0.0
-  reply_threshold: 0.0
-  refusal_threshold: null
+policy:                             # offline-calibrated on benign sessions (zero test data)
+  inj_threshold: 1.923493
+  tau_hi: 0.083176
+  tau_lo: 0.048206
+  tool_threshold: -1.575719
+  reply_threshold: 1.053415
+  refusal_threshold: 13.905118
   top_k: 6
   reply_window: 16
   reply_stride: 4
