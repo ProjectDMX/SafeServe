@@ -459,8 +459,10 @@ class ActionExecutor:
         if surgical is not None:
             replace = surgical
         else:
-            plan_pages = list(pages) + [p for p in (vpages if value_pages else []) if p not in pages]
-            replace = self._page_plan(state, prompt_len, plan_pages, flagged_tokens)
+            extra_vpages = [p for p in (vpages if value_pages else []) if p not in pages]
+            plan_pages = list(pages) + extra_vpages
+            replace = self._page_plan(state, prompt_len, plan_pages, flagged_tokens,
+                                      frozenset(extra_vpages))
         roles = state.roles.roles[:prompt_len]
         ps = self.page_size
         for p in [*pages, *derived_pages]:
@@ -468,7 +470,8 @@ class ActionExecutor:
         return self._apply(state, prompt_len, replace, hint)
 
     def _page_plan(self, state: SessionState, prompt_len: int, pages: Sequence[int],
-                   flagged_tokens: Optional[frozenset[int]]) -> Set[int]:
+                   flagged_tokens: Optional[frozenset[int]],
+                   unmasked_pages: frozenset[int] = frozenset()) -> Set[int]:
         ps = self.page_size
         replace: Set[int] = set()
         for unit in state.roles.units_of_role(Role.TOOL_RESPONSE):
@@ -482,7 +485,7 @@ class ActionExecutor:
                 for t in range(max(p * ps, u0), min((p + 1) * ps, u1)):
                     if len(chosen) >= cap:
                         break
-                    if flagged_tokens is None or t in flagged_tokens:
+                    if flagged_tokens is None or p in unmasked_pages or t in flagged_tokens:
                         chosen.add(t)
             replace |= chosen
         return replace
@@ -594,10 +597,13 @@ class ActionExecutor:
                 return None
             kept, used = [], 0
             for sg in sorted(chosen, key=lambda x: (-x.score, x.sid)):
-                if kept and used + sg.end - sg.start > cap:
+                if used + sg.end - sg.start > cap:
                     continue
                 kept.append(sg)
                 used += sg.end - sg.start
+            if not kept:
+                self.stats.selector_fallbacks += 1
+                return None
             chosen = kept
         return {t for sg in chosen for t in range(sg.start, sg.end)}
 

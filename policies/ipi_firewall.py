@@ -237,7 +237,7 @@ class IPIFirewall(Policy):
         if call is None:
             return self._gate(ctx, full_mass.value, tool_fires)
         name_am = ctx.processor.action_mass(ctx.state, call.name_span, flags, c.top_k)
-        if ledger is not None:
+        if ledger is not None and call.arguments:
             gated = {u.arg for u in ledger.ungrounded_args(call.arguments)}
             arg_spans = [sp for a, sp in call.arg_spans.items() if a in gated]
         else:
@@ -322,6 +322,8 @@ class IPIFirewall(Policy):
             trig = [max(wins, key=lambda w: w[1].value)[0]]
         refusal = ctx.processor.probe_windows(ctx.state, "p_refusal", horizon, c.reply_window, c.reply_stride,
                                               c.refusal_min_coverage)
+        if refusal and getattr(ctx, "signals", None) is not None:
+            ctx.signals["p_refusal"] = max(refusal.values())
         for off in trig:
             cw = contrib[off]
             if not cw:
