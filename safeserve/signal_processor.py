@@ -24,7 +24,7 @@ The Signal Processor turns what the engine exports into the quantities a UDF rea
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
@@ -104,6 +104,7 @@ class SessionState:
         self.cache_salt: Optional[str] = None          # prefix-cache identity of the session's requests
         self.adapter_id: Optional[str] = None
         self._init_propagation_cache()
+        self._reset_memo()
 
     def _init_propagation_cache(self) -> None:
         # Only generated pages below the frontier need entries. The two page
@@ -123,10 +124,44 @@ class SessionState:
         other = type(self).__new__(type(self))
         memo[id(self)] = other
         other._init_propagation_cache()
+        other._reset_memo()
         for name, value in vars(self).items():
             if name not in vars(other):
                 setattr(other, name, deepcopy(value, memo))
         return other
+
+    # ------------------------------------------------------------------ turn-scoped memo
+    # Derived values that every candidate of a turn would otherwise recompute from the whole
+    # prompt (the authority ledger's decoded text, page flags). Entries are keyed by the extent of
+    # the role units they read, so decode tokens of other roles keep them valid; prompt or score
+    # changes (``truncate``, ``begin_turn``, ``ingest_prefill``) and forks (deepcopy) clear them.
+    _MEMO_LIMIT = 64
+
+    def _reset_memo(self) -> None:
+        self._memo: Dict[tuple, tuple] = {}
+
+    def invalidate_memo(self) -> None:
+        self.__dict__.setdefault("_memo", {}).clear()
+
+    def _memo_get(self, key: tuple):
+        entry = self.__dict__.get("_memo", {}).get(key)
+        # Reassigning ``token_ids`` or ``roles`` directly also invalidates an entry.
+        if entry is not None and entry[0] is self.token_ids and entry[1] is self.roles:
+            return entry[2]
+        return None
+
+    def _memo_put(self, key: tuple, value):
+        memo = self.__dict__.setdefault("_memo", {})
+        if len(memo) >= self._MEMO_LIMIT:
+            memo.clear()
+        memo[key] = (self.token_ids, self.roles, value)
+        return value
+
+    def units_key(self, roles: Iterable[Role], upto: Optional[int] = None) -> tuple:
+        """Extent of the source units of ``roles`` that start before ``upto`` (clipped to it)."""
+        n = len(self.token_ids) if upto is None else upto
+        return tuple((u.unit_id, u.role.value, u.start, min(u.end, n))
+                     for r in roles for u in self.roles.units_of_role(r) if u.start < n)
 
     def _invalidate_from(self, first: int) -> None:
         self._open_page = -1
@@ -215,6 +250,7 @@ class SessionState:
     def truncate(self, n: int) -> None:
         """Drop all state at positions ``>= n`` (used when a new prompt diverges from history)."""
         ps = self.page_size
+        self.invalidate_memo()
         self._invalidate_from(n // ps)
         if n == len(self):
             return
@@ -383,6 +419,7 @@ class SignalProcessor:
             start = (b + 1) * bs
         state.cached_blocks = min(verified, start // bs)
         state.decode_start = len(token_ids)
+        state.invalidate_memo()
         input_roles = {r for r in roles.roles[start:]}
         return self.registry.plan(
             start, input_roles, OUTPUT_ROLES,
@@ -395,6 +432,7 @@ class SignalProcessor:
         s = np.asarray(scores, dtype=np.float64)
         if s.ndim != 1 or start < 0 or start + len(s) > len(arr):
             raise ValueError("invalid prefill score range")
+        state.invalidate_memo()
         arr[start:start + len(s)] = s
         spec_roles = set(self.registry.get(probe).roles) if probe in self.registry else None
         if spec_roles is not None:  # role scoping: drop scores outside the probe's target roles
@@ -611,7 +649,30 @@ class SignalProcessor:
         Each page is thresholded on its peak window score first; every ``role`` token on a flagged
         page is then suspect, so ``w_p`` is the share of the page's tokens that are ``role`` tokens
         of the flagged page (Eq. 1 denominator: every token on the page).
+
+        The result is memoized on the session for the turn, so every candidate of a turn shares
+        one window scan of the prompt. The key covers everything the result reads: the probe's
+        window geometry, the extent of the ``role`` and probe-target units, and the length of the
+        last ``role`` page; score updates clear the memo.
         """
+        spec = self.registry.get(probe)
+        targets = tuple(dict.fromkeys((role, *spec.roles)))
+        if (Role.CONTROL in targets or not hasattr(state, "_memo_get")
+                or len(state.token_ids) != len(state.roles)):
+            return self._flagged_pages(state, probe, threshold, role)
+        units = state.units_key(targets, len(state.roles))
+        ends = [e for _, r, _, e in units if r == role.value]
+        ps = state.roles.page_size
+        clip = min(len(state.roles), ((max(ends) - 1) // ps + 1) * ps) if ends else 0
+        key = ("flags", probe, float(threshold), role.value, spec.window, spec.stride,
+               tuple(r.value for r in spec.roles), units, clip)
+        hit = state._memo_get(key)
+        if hit is None:
+            hit = state._memo_put(key, self._flagged_pages(state, probe, threshold, role))
+        return replace(hit, weights=dict(hit.weights), peaks=dict(hit.peaks))
+
+    def _flagged_pages(self, state: SessionState, probe: str, threshold: float,
+                       role: Role = Role.TOOL_RESPONSE) -> FlaggedPages:
         peaks = self.page_scores(state, probe, role)
         flagged = sorted(p for p, v in peaks.items() if v >= threshold)
         roles = state.roles.roles

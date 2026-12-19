@@ -89,6 +89,14 @@ class ProbeSpec:
         self.roles = tuple(Role(r) for r in self.roles)
         if self.pooling not in ("window_peak", "mean", "max", "last"):
             raise ValueError(f"unknown pooling {self.pooling!r}")
+        self.validate()
+
+    def validate(self) -> None:
+        """Reject a geometry that would only fail later, inside a UDF on the serving path."""
+        for name in ("window", "stride"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value <= 0:
+                raise ValueError(f"probe {self.name!r}: {name} must be a positive integer")
 
     @property
     def fingerprint(self) -> str:
@@ -200,6 +208,7 @@ class ProbeRegistry:
             self.register(s)
 
     def register(self, spec: ProbeSpec) -> ProbeSpec:
+        spec.validate()  # the spec may have been mutated after construction
         if spec.name in self._specs:
             raise ValueError(f"duplicate probe name {spec.name!r}")
         self._specs[spec.name] = spec

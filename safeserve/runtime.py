@@ -173,7 +173,7 @@ class SafeServeRuntime:
                  max_retries: int = 1, enable_thinking: bool = True, max_slice_pages: int = 18,
                  judge_max_tokens: int = 64, max_replace_fraction: float = 0.6, derived_share: float = 0.2,
                  session_capacity: int = 128, max_session_tokens: int = 65536,
-                 selector: Optional[Any] = None):
+                 selector: Optional[Any] = None, evicted_capacity: Optional[int] = None):
         self.engine = engine
         self.tok = tokenizer
         self.page_size = page_size
@@ -191,12 +191,17 @@ class SafeServeRuntime:
         self.max_retries = max_retries
         self.enable_thinking = enable_thinking
         self.derived_share = derived_share
-        if session_capacity < 1 or max_session_tokens < 1:
+        if evicted_capacity is None:
+            evicted_capacity = 8 * session_capacity
+        if session_capacity < 1 or max_session_tokens < 1 or evicted_capacity < 1:
             raise ValueError("session limits must be positive")
         self.session_capacity = session_capacity
         self.max_session_tokens = max_session_tokens
+        self.evicted_capacity = evicted_capacity
         self.sessions = OrderedDict()
-        self._evicted = set()
+        # Recently evicted session IDs (oldest first). A forgotten ID restarts with fresh state,
+        # which rescores its whole prompt, so bounding this set only drops the restart warning.
+        self._evicted: "OrderedDict[str, None]" = OrderedDict()
         self._policy_probes: Dict[str, Tuple[str, ...]] = {}
         self._lock = RLock()
         self._registration_ok = True
@@ -286,14 +291,17 @@ class SafeServeRuntime:
                     evicted, _ = self.sessions.popitem(last=False)
                     self.actions.denylist.reset(evicted)
                     self.actions.memory.pop(evicted, None)
-                    self._evicted.add(evicted)
+                    self._evicted[evicted] = None
+                    self._evicted.move_to_end(evicted)
+                    while len(self._evicted) > self.evicted_capacity:
+                        self._evicted.popitem(last=False)
                 self.sessions[session_id] = SessionState(session_id, self.page_size)
             self.sessions.move_to_end(session_id)
             return self.sessions[session_id]
 
     def close_session(self, session_id: str) -> None:
         with self._lock:
-            self._evicted.discard(session_id)
+            self._evicted.pop(session_id, None)
             self.sessions.pop(session_id, None)
             self.actions.denylist.reset(session_id)
             self.actions.memory.pop(session_id, None)
@@ -314,6 +322,21 @@ class SafeServeRuntime:
                 yield state
             finally:
                 self.actions.denylist.reset(session_id)
+                self._trim_memory()
+
+    def _trim_memory(self) -> None:
+        """Bound rejection memory by ``session_capacity``.
+
+        Held sessions keep their memory (eviction and ``close_session`` drop it). A turn that halts
+        before its session is committed leaves a memory the runtime no longer holds a session for;
+        the oldest such memories are dropped first.
+        """
+        mem = self.actions.memory
+        excess = len(mem) - self.session_capacity
+        if excess <= 0:
+            return
+        for sid in [s for s in mem if s not in self.sessions][:excess]:
+            del mem[sid]
 
     # ------------------------------------------------------------------ prompt building
     def render(self, messages: Sequence[Mapping[str, Any]], tools: Optional[Sequence[Mapping[str, Any]]] = None

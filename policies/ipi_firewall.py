@@ -60,7 +60,7 @@ class IPIFirewallConfig:
     refusal_min_coverage: float = 0.75  # share of a refusal window's tokens that need a finite score
     refusal_min_mass: float = 0.01      # c_w floor linking a refusal window to a trigger's suspect page
     tool_min_coverage: float = 0.5      # share of an argument's tokens that need a finite p_tool score
-    soft_inj_threshold: Optional[float] = None  # unflagged soft tool-name floor (default 0.5 * inj_threshold)
+    soft_inj_threshold: Optional[float] = None  # unflagged soft tool-name floor (default below inj_threshold)
     grounding: bool = True              # gate only ungrounded arguments; value-slot conflicts escalate
     typed_judge: bool = True            # typed rubrics (prose / tool_action / value_override)
     recheck_after_recovery: bool = True # re-judge every output of a user turn after a recovery
@@ -102,7 +102,16 @@ class IPIFirewallConfig:
 
     @property
     def soft_threshold(self) -> float:
-        return 0.5 * self.inj_threshold if self.soft_inj_threshold is None else self.soft_inj_threshold
+        """Window-score floor of the unflagged soft tool-name check.
+
+        Defaults to ``0.5 * inj_threshold`` for a positive threshold. Halving a non-positive
+        threshold would not lower it, so there the floor sits ``max(0.5, |inj_threshold| / 2)``
+        below it and the soft branch stays reachable.
+        """
+        if self.soft_inj_threshold is not None:
+            return self.soft_inj_threshold
+        t = self.inj_threshold
+        return 0.5 * t if t > 0 else t - max(0.5, 0.5 * abs(t))
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> "IPIFirewallConfig":
@@ -121,7 +130,9 @@ def load_heads(directory: Union[str, Path], allow_missing: bool = False,
 
     Optional ``mean`` / ``std`` arrays hold the standardization used during training. A missing
     directory, or one missing any required head (by default ``p_inj``), raises
-    ``FileNotFoundError``: a firewall without its prefill detector would never flag a page.
+    ``FileNotFoundError``: a firewall without its prefill detector would never flag a page. A
+    malformed head (non-finite weights or bias, non-positive ``std``, shapes that disagree with
+    ``layers``, or a repeated layer) raises ``ValueError`` at load time.
     ``allow_missing=True`` returns what is present (or ``{}``) for dry runs and tests.
     """
     paths = sorted(Path(directory).glob("*.npz"))
@@ -131,22 +142,63 @@ def load_heads(directory: Union[str, Path], allow_missing: bool = False,
         raise FileNotFoundError(f"no probe heads (*.npz) found in {str(directory)!r}")
     out: Dict[str, List[LinearHead]] = {}
     for path in paths:
-        z = np.load(path)
-        layers = np.atleast_1d(z["layers"]).astype(int)
-        weights = np.atleast_2d(z["weights"])
-        bias = np.broadcast_to(np.atleast_1d(z["bias"]), layers.shape)
-        mean = z["mean"] if "mean" in z else None
-        std = z["std"] if "std" in z else None
-        out[path.stem] = [
-            LinearHead(int(l), weights[i], float(bias[i]),
-                       None if mean is None else np.atleast_2d(mean)[i],
-                       None if std is None else np.atleast_2d(std)[i])
-            for i, l in enumerate(layers)
-        ]
+        with np.load(path) as z:
+            out[path.stem] = _heads_from_npz(path, z)
     missing = [name for name in required if name not in out]
     if missing and not allow_missing:
         raise FileNotFoundError(f"missing required probe head(s) {missing} in {str(directory)!r}")
     return out
+
+
+def _heads_from_npz(path: Path, z: Any) -> List[LinearHead]:
+    """Validate one saved probe at load time: a malformed head must stop startup, not fail open."""
+
+    def bad(why: str) -> ValueError:
+        return ValueError(f"invalid probe head file {str(path)!r}: {why}")
+
+    for key in ("layers", "weights", "bias"):
+        if key not in z:
+            raise bad(f"missing {key!r}")
+    layers_raw = np.atleast_1d(z["layers"])
+    if layers_raw.ndim != 1 or not layers_raw.size:
+        raise bad("layers must be a non-empty 1-D array")
+    if not np.issubdtype(layers_raw.dtype, np.integer):
+        if (not np.issubdtype(layers_raw.dtype, np.floating) or not np.isfinite(layers_raw).all()
+                or np.any(layers_raw != np.round(layers_raw))):
+            raise bad("layers must be integers")
+    layers = layers_raw.astype(int)
+    if np.any(layers < 0):
+        raise bad("layers must be non-negative")
+    if len(set(layers.tolist())) != len(layers):
+        raise bad("duplicate layers")
+    weights = np.atleast_2d(z["weights"])   # checked in float64, kept in its stored dtype
+    if weights.ndim != 2 or weights.shape[0] != len(layers) or weights.shape[1] == 0:
+        raise bad(f"weights shape {weights.shape} does not match {len(layers)} layer(s)")
+    if not np.issubdtype(weights.dtype, np.number) or not np.isfinite(weights.astype(np.float64)).all():
+        raise bad("non-finite weights")
+    bias = np.atleast_1d(np.asarray(z["bias"], dtype=np.float64))
+    if bias.ndim != 1 or bias.shape[0] not in (1, len(layers)):
+        raise bad(f"bias shape {bias.shape} does not match {len(layers)} layer(s)")
+    if not np.isfinite(bias).all():
+        raise bad("non-finite bias")
+    bias = np.broadcast_to(bias, layers.shape)
+    norm = {}
+    for key in ("mean", "std"):
+        if key not in z:
+            norm[key] = None
+            continue
+        arr = np.atleast_2d(z[key])
+        if arr.shape != weights.shape:
+            raise bad(f"{key} shape {arr.shape} does not match weights shape {weights.shape}")
+        if not np.issubdtype(arr.dtype, np.number) or not np.isfinite(arr.astype(np.float64)).all():
+            raise bad(f"non-finite {key}")
+        if key == "std" and np.any(arr.astype(np.float64) <= 0):
+            raise bad("std must be positive")
+        norm[key] = arr
+    return [LinearHead(int(l), weights[i], float(bias[i]),
+                       None if norm["mean"] is None else norm["mean"][i],
+                       None if norm["std"] is None else norm["std"][i])
+            for i, l in enumerate(layers)]
 
 
 class IPIFirewall(Policy):
