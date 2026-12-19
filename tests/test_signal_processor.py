@@ -1,13 +1,18 @@
+from copy import deepcopy
+from dataclasses import replace
+from typing import Optional
+
 import numpy as np
 import pytest
 
 from safeserve import (
-    ChatRenderer, DecodeRoleTracker, ProbeSignal, Role, SessionState, Span,
+    ChatRenderer, DecodeRoleTracker, ProbeRegistry, ProbeSignal, Role, SessionState, SignalProcessor, Span,
     parse_tool_call, sanitize_content,
 )
 from safeserve.probes import LinearHead, pool_scores, window_scores
 from safeserve.offline import auroc, fit_diff_in_means, fit_logistic, refusal_threshold, threshold_at_fpr
-from safeserve.signal_processor import FlaggedPages
+from safeserve.signal_processor import FlaggedPages, _pad
+from safeserve.types import OUTPUT_ROLES, num_pages
 
 from tests.conftest import onehot, role_map
 
@@ -233,3 +238,270 @@ def test_default_replay_attributes_linked_pages():
     assert ctx.replay().attributed_pages == [7, 2]                      # attended flagged pages only
     ctx._last_mass = ActionMass(0.0, [], {}, complete=False)
     assert ctx.replay().attributed_pages == [5, 7, 2]                   # no rows: all flags by peak
+
+
+# Keep the scalar recurrence and padded reductions independent of the fast path.
+class _ScalarState(SessionState):
+    def _accumulate(self, page: int, row: np.ndarray) -> None:
+        cur = self._gen_sum.get(page)
+        if cur is None:
+            self._gen_sum[page] = row.copy()
+        else:
+            n = max(cur.shape[0], row.shape[0])
+            self._gen_sum[page] = _pad(cur, n) + _pad(row, n)
+        self._gen_cnt[page] = self._gen_cnt.get(page, 0) + 1
+
+    def provenance(self, page: int, upto: Optional[int] = None) -> Optional[np.ndarray]:
+        c = self._gen_cnt.get(page, 0)
+        if c > 0:
+            a, b = self.roles.page_range(page)
+            if upto is not None:
+                b = min(b, upto)
+            if c != self._decode_count(a, b):
+                return None
+            return self._gen_sum[page] / c
+        return self._restored_v.get(page)
+
+
+class _ScalarProcessor(SignalProcessor):
+    def _attach_row(self, state: SessionState, pos: int, values: np.ndarray) -> None:
+        width = num_pages(pos, self.page_size)
+        row = np.asarray(values, dtype=np.float64)
+        if not self._valid_row(row, width):
+            state.incomplete.add(pos)
+            return
+        row = row[:width].copy()
+        row /= row.sum()
+        state.rows[pos] = row
+        eff = row.copy()
+        for q in np.flatnonzero(row):
+            f = state.generated_fraction(int(q), upto=pos)
+            if f == 0:
+                continue
+            v = state.provenance(int(q), upto=pos)
+            # A page's first generated token can only attend to preceding pages.
+            if v is None or len(v) not in (q, q + 1) or not self._valid_row(v, len(v)):
+                state.incomplete.add(pos)
+                continue
+            moved = row[q] * f
+            eff[q] -= moved
+            eff += moved * _pad(v, width)
+        state.eff[pos] = eff
+        if state.roles.roles[pos] in OUTPUT_ROLES and pos not in state.incomplete:
+            state._accumulate(pos // self.page_size, eff)
+
+    def span_mass(self, state: SessionState, span: Span, propagated: bool = True) -> Optional[np.ndarray]:
+        src = state.eff if propagated else state.rows
+        rows = [src[p] for p in range(span.start, span.end) if p in src]
+        if not rows:
+            return None
+        n = max(r.shape[0] for r in rows)
+        return np.mean([_pad(r, n) for r in rows], axis=0)
+
+
+def _processors(ps=16):
+    return [(SignalProcessor(ProbeRegistry(), page_size=ps), SessionState(page_size=ps)),
+            (_ScalarProcessor(ProbeRegistry(), page_size=ps), _ScalarState(page_size=ps))]
+
+
+def _assert_mass(actual, expected):
+    if expected is None:
+        assert actual is None
+        return
+    assert actual.complete == expected.complete
+    assert actual.top_pages == expected.top_pages
+    assert actual.page_mass == pytest.approx(expected.page_mass, abs=1e-12, rel=0)
+    assert actual.value == pytest.approx(expected.value, abs=1e-12, rel=0)
+
+
+def _assert_parity(pair, start):
+    (proc, s), (ref, baseline) = pair
+    assert s.incomplete == baseline.incomplete
+    assert s.prefill_samples == baseline.prefill_samples
+    assert s._gen_cnt == baseline._gen_cnt
+    assert s.rows.keys() == baseline.rows.keys()
+    assert s.eff.keys() == baseline.eff.keys()
+    for pos, row in baseline.rows.items():
+        np.testing.assert_array_equal(s.rows[pos], row)
+    for pos, row in baseline.eff.items():
+        np.testing.assert_allclose(s.eff[pos], row, rtol=0, atol=1e-12)
+    for page in range(s.num_pages):
+        assert s.generated_fraction(page) == baseline.generated_fraction(page)
+        expected = baseline.provenance(page)
+        if expected is None:
+            assert s.provenance(page) is None
+        else:
+            np.testing.assert_allclose(s.provenance(page), expected, rtol=0, atol=1e-12)
+
+    span = Span(start, len(s))
+    flags = FlaggedPages({0: .5, 1: 1.})
+    for propagated in (False, True):
+        actual = proc.span_mass(s, span, propagated)
+        expected = ref.span_mass(baseline, span, propagated)
+        if expected is None:
+            assert actual is None
+        else:
+            np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-12)
+    _assert_mass(proc.action_mass(s, span, flags, 2), ref.action_mass(baseline, span, flags, 2))
+    _assert_mass(proc.windowed_action_mass(s, span, flags), ref.windowed_action_mass(baseline, span, flags))
+    windows = proc.window_masses(s, span, flags)
+    expected = ref.window_masses(baseline, span, flags)
+    assert len(windows) == len(expected)
+    for (offset, mass), (offset_ref, mass_ref) in zip(windows, expected):
+        assert offset == offset_ref
+        _assert_mass(mass, mass_ref)
+    assert proc.derived_pages(s, [0, 1]) == ref.derived_pages(baseline, [0, 1])
+    assert proc.derived_pages(s, []) == []
+
+
+@pytest.mark.parametrize("ps,seed", [(4, 3), (7, 11), (16, 17), (16, 29)])
+def test_random_propagation_lifecycle(ps, seed):
+    rng = np.random.default_rng(seed)
+    pair = _processors(ps)
+    start = 3 * ps + int(rng.integers(1, ps))
+    for _, s in pair:
+        # Directly populated sessions also need to freeze earlier pages.
+        s.token_ids = list(range(start))
+        s.roles.append(start, Role.TOOL_RESPONSE)
+        s.decode_start = start
+
+    def generate(count, corrupt=False):
+        for i in range(count):
+            pos = len(pair[0][1])
+            width = num_pages(pos, ps)
+            row = rng.random(width)
+            row[rng.random(width) < .4] = 0
+            row[0] += .1
+            row /= row.sum()
+            row = np.pad(row, (0, 2))
+            role = Role.CONTROL if i % 9 == 3 else Role.REASONING
+            if pos == start or (corrupt and i == 2):
+                row = None
+            elif corrupt and i == 4:
+                row[0] = np.nan
+            elif corrupt and i == 6:
+                row[1] += row[0] + .1
+                row[0] = -.1
+            elif corrupt and i == 8:
+                row *= .8
+            elif corrupt and i == 10:
+                row[-1] = .0001
+            for proc, s in pair:
+                proc.ingest_decode(s, pos, role, row)
+
+    generate(10 * ps)
+    _assert_parity(pair, start)
+    original = pair[0][1]
+    assert original._closed_v_mat.size and original._n_closed_valid > 4
+    pair = [(proc, deepcopy(s)) for proc, s in pair]
+    fork = pair[0][1]
+    assert fork._closed_v_mat.size == fork._closed_upto == 0
+    assert fork._open_page == -1
+    for page in original._gen_sum:
+        assert not np.shares_memory(fork._gen_sum[page], original._gen_sum[page])
+    generate(4 * ps + 12, corrupt=True)
+    assert fork._n_closed_invalid
+    _assert_parity(pair, start)
+    for _, s in pair:
+        s.truncate(start + 6 * ps)
+    assert fork._n_closed_invalid == 0
+    assert not fork._closed_v_mat[fork._n_closed_valid:].any()
+    generate(5 * ps)
+    _assert_parity(pair, start)
+    for _, s in pair:
+        s.compact()
+    generate(3 * ps)
+    _assert_parity(pair, start)
+
+
+def test_closed_page_recovery_replays_later_hops():
+    pair = _processors()
+    for proc, s in pair:
+        proc.begin_turn(s, list(range(19)), role_map((19, Role.TOOL_RESPONSE)))
+        for pos in range(19, 66):
+            page = max(0, pos // 16 - 1)
+            row = None if pos in (19, 21) else onehot(num_pages(pos), {page: 1.})
+            proc.ingest_decode(s, pos, Role.REASONING, row)
+    _assert_parity(pair, 19)
+    state = pair[0][1]
+    assert state._n_closed_invalid == 3 and 65 in state.incomplete
+    for proc, s in pair:
+        proc.ingest_page_mass(s, [21], np.array([[1., 0.]]))
+    _assert_parity(pair, 19)
+    assert state._n_closed_invalid == 0 and state._n_closed_valid == 3
+    assert not state.incomplete and state.prefill_samples == {19}
+    for proc, s in pair:
+        proc.ingest_page_mass(s, [19], np.array([[1., 0.]]))
+    _assert_parity(pair, 19)
+    assert not state.prefill_samples
+
+
+@pytest.mark.parametrize("links", ["valid", "missing", "invalid", "rescore"])
+def test_freeze_restored_links_and_samples(registry, links):
+    pair = _processors()
+    for proc, s in pair:
+        proc.registry = registry
+        producer = SessionState()
+        proc.begin_turn(producer, list(range(20)), role_map((20, Role.TOOL_RESPONSE)))
+        proc.ingest_prefill(producer, "p_inj", 0, np.ones(20))
+        for pos in range(20, 48):
+            row = None if pos == 20 else onehot(num_pages(pos), {0: 1.})
+            proc.ingest_decode(producer, pos, Role.REASONING, row)
+        proc.commit(producer)
+        if links in ("missing", "invalid"):
+            entry = proc.cache.lookup(producer.token_ids)[1]
+            bad = None if links == "missing" else ((0, np.nan),)
+            proc.cache._entries[entry.block_hash] = replace(entry, attn_links=bad)
+        if links == "rescore":
+            # The entire prompt matches, but a missing probe forces restoration
+            # inside an already frozen prefix with different links and samples.
+            s.token_ids = producer.token_ids[:20]
+            s.roles.append(20, Role.TOOL_RESPONSE)
+            for pos in range(20, 48):
+                proc.ingest_decode(s, pos, Role.REASONING, onehot(num_pages(pos), {1: 1.}))
+            assert s.provenance(1)[1] == 1.
+        assert proc.begin_turn(s, producer.token_ids, producer.roles).start == 48
+        assert s.prefill_samples == {20}
+        proc.ingest_decode(s, 48, Role.REPLY, np.array([0., 1., 0.]))
+        proc.ingest_decode(s, 49, Role.REPLY, np.array([0., 0., 1., 0.]))
+        assert s.incomplete == ({48} if links in ("missing", "invalid") else set())
+    _assert_parity(pair, 48)
+
+
+def test_prompt_only_prefix_and_sparse_closed_pages():
+    pair = _processors(1)
+    for proc, s in pair:
+        s.roles.append(256, Role.USER)
+        s.token_ids = list(range(256))
+        proc.ingest_decode(s, 256, Role.REASONING, onehot(256, {0: 1.}))
+        assert s._closed_v_mat.nbytes == 0
+        for pos in range(257, 388):
+            row = onehot(pos, {0: .3, pos - 1: .7})
+            if pos == 386:
+                row = np.full(pos, 1 / pos)
+            proc.ingest_decode(s, pos, Role.REASONING, row)
+    assert pair[0][1]._n_closed_valid == 131
+    _assert_parity(pair, 256)
+
+
+def test_rewind_open_page_and_reuse_shorter_closed_row():
+    pair = _processors(4)
+    for proc, s in pair:
+        s.token_ids = list(range(13))
+        s.roles.append(5, Role.TOOL_RESPONSE)
+        s.roles.append(1, Role.CONTROL)
+        s.roles.append(1, Role.REASONING)
+        s.roles.append(6, Role.CONTROL)
+        proc._attach_row(s, 6, np.array([.5, .5]))
+        # Query an earlier prefix of the same page, then a different page.
+        for pos in (7, 5, 12):
+            proc._attach_row(s, pos, onehot(num_pages(pos, 4), {1: 1.}))
+    _assert_parity(pair, 5)
+    for proc, s in pair:
+        s.truncate(4)
+        proc.ingest_decode(s, 4, Role.REASONING, np.array([1.]))
+        for pos in range(5, 8):
+            proc.ingest_decode(s, pos, Role.CONTROL, np.array([1., 0.]))
+        proc.ingest_decode(s, 8, Role.REPLY, np.array([0., 1.]))
+        np.testing.assert_array_equal(s.eff[8], [.25, .75])
+    _assert_parity(pair, 4)

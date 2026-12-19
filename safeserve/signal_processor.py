@@ -23,6 +23,7 @@ The Signal Processor turns what the engine exports into the quantities a UDF rea
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -102,6 +103,86 @@ class SessionState:
         self.decode_start = 0                          # first generated position of the current turn
         self.cache_salt: Optional[str] = None          # prefix-cache identity of the session's requests
         self.adapter_id: Optional[str] = None
+        self._init_propagation_cache()
+
+    def _init_propagation_cache(self) -> None:
+        # Only generated pages below the frontier need entries. The two page
+        # arrays are sorted, with active lengths independent of capacity.
+        self._closed_upto = 0
+        self._n_closed_valid = self._n_closed_invalid = 0
+        self._closed_valid_pages = np.empty(0, dtype=np.intp)
+        self._closed_invalid_pages = np.empty(0, dtype=np.intp)
+        self._closed_valid_f = np.empty(0, dtype=np.float64)
+        self._closed_v_mat = np.zeros((0, 0), dtype=np.float64)
+        self._closed_v_cols = 0
+        self._open_page = -1
+        self._open_upto = self._open_dec = 0
+
+    def __deepcopy__(self, memo):
+        # The runtime forks a session for each turn. Rebuild derived data lazily.
+        other = type(self).__new__(type(self))
+        memo[id(self)] = other
+        other._init_propagation_cache()
+        for name, value in vars(self).items():
+            if name not in vars(other):
+                setattr(other, name, deepcopy(value, memo))
+        return other
+
+    def _invalidate_from(self, first: int) -> None:
+        self._open_page = -1
+        self._open_upto = self._open_dec = 0
+        if first >= self._closed_upto:
+            return
+        self._closed_upto = first
+        valid = self._closed_valid_pages[:self._n_closed_valid]
+        invalid = self._closed_invalid_pages[:self._n_closed_invalid]
+        keep = int(valid.searchsorted(first))
+        # A replacement row can be shorter than the row it overwrites.
+        self._closed_v_mat[keep:self._n_closed_valid, :self._closed_v_cols] = 0
+        self._n_closed_valid = keep
+        self._n_closed_invalid = int(invalid.searchsorted(first))
+        self._closed_v_cols = int(valid[keep - 1]) + 1 if keep else 0
+
+    def _cache_closed_page(self, page: int, fraction: float, v: Optional[np.ndarray]) -> None:
+        if v is None:
+            i = self._n_closed_invalid
+            if i == len(self._closed_invalid_pages):
+                self._closed_invalid_pages = _pad(self._closed_invalid_pages, max(4, 2 * i))
+            self._closed_invalid_pages[i] = page
+            self._n_closed_invalid += 1
+            return
+
+        i = self._n_closed_valid
+        rows, cols = self._closed_v_mat.shape
+        if i == rows:
+            rows = max(4, 2 * rows)
+            self._closed_valid_pages = _pad(self._closed_valid_pages, rows)
+            self._closed_valid_f = _pad(self._closed_valid_f, rows)
+        # Include the page's own column even if only its first token was generated.
+        if page >= cols:
+            cols = max(page + 1, 2 * cols)
+        if (rows, cols) != self._closed_v_mat.shape:
+            mat = np.zeros((rows, cols), dtype=np.float64)
+            mat[:i, :self._closed_v_cols] = self._closed_v_mat[:i, :self._closed_v_cols]
+            self._closed_v_mat = mat
+        self._closed_valid_pages[i] = page
+        self._closed_valid_f[i] = fraction
+        self._closed_v_mat[i, :len(v)] = v
+        self._closed_v_cols = page + 1
+        self._n_closed_valid += 1
+
+    def _open_decode_count(self, page: int, pos: int) -> int:
+        if page != self._open_page or pos < self._open_upto:
+            self._open_page = page
+            self._open_upto = page * self.page_size
+            self._open_dec = 0
+        # Count only positions strictly before this query, including any gaps
+        # since the previous query that attended to the open page.
+        for p in range(self._open_upto, pos):
+            if self.roles.roles[p] in OUTPUT_ROLES and p not in self.prefill_samples:
+                self._open_dec += 1
+        self._open_upto = pos
+        return self._open_dec
 
     @property
     def cache_identity(self) -> Dict[str, Optional[str]]:
@@ -134,6 +215,7 @@ class SessionState:
     def truncate(self, n: int) -> None:
         """Drop all state at positions ``>= n`` (used when a new prompt diverges from history)."""
         ps = self.page_size
+        self._invalidate_from(n // ps)
         if n == len(self):
             return
         self.incomplete = {p for p in self.incomplete if p < n}
@@ -159,26 +241,32 @@ class SessionState:
         cur = self._gen_sum.get(page)
         if cur is None:
             self._gen_sum[page] = row.copy()
+        elif len(cur) == len(row):
+            cur += row
+        elif len(cur) > len(row):
+            cur[:len(row)] += row
         else:
-            n = max(cur.shape[0], row.shape[0])
-            self._gen_sum[page] = _pad(cur, n) + _pad(row, n)
+            self._gen_sum[page] = _pad(cur, len(row)) + row
         self._gen_cnt[page] = self._gen_cnt.get(page, 0) + 1
 
     def _decode_count(self, start: int, end: int) -> int:
         return sum(self.roles.roles[p] in OUTPUT_ROLES and p not in self.prefill_samples
                    for p in range(start, end))
 
+    def _provenance_for_count(self, page: int, dec: int) -> Optional[np.ndarray]:
+        c = self._gen_cnt.get(page, 0)
+        if c:
+            return self._gen_sum[page] / c if c == dec else None
+        return self._restored_v.get(page)
+
     def provenance(self, page: int, upto: Optional[int] = None) -> Optional[np.ndarray]:
         """``v_q``: mean propagated attention row of the generated tokens on ``page``."""
-        c = self._gen_cnt.get(page, 0)
-        if c > 0:
-            a, b = self.roles.page_range(page)
-            if upto is not None:
-                b = min(b, upto)
-            if c != self._decode_count(a, b):
-                return None
-            return self._gen_sum[page] / c
-        return self._restored_v.get(page)
+        if not self._gen_cnt.get(page, 0):
+            return self._restored_v.get(page)
+        a, b = self.roles.page_range(page)
+        if upto is not None:
+            b = min(b, upto)
+        return self._provenance_for_count(page, self._decode_count(a, b))
 
     def generated_fraction(self, page: int, upto: Optional[int] = None) -> float:
         """``f_q``: share of the page's tokens (before ``upto``) sampled at decode."""
@@ -258,6 +346,8 @@ class SignalProcessor:
                 start = t0
                 break
 
+        # A rescore can restore samples and links even inside the common prefix.
+        state._invalidate_from(min(common, start) // bs)
         hits = self.cache.lookup(token_ids, **state.cache_identity)
         verified = 0
         for b, entry in enumerate(hits):
@@ -349,6 +439,22 @@ class SignalProcessor:
                 and np.isfinite(row).all() and (row >= 0).all()
                 and abs(float(row.sum()) - 1.0) <= 0.002)
 
+    def _validated_provenance(self, state: SessionState, page: int, dec: int) -> Optional[np.ndarray]:
+        v = state._provenance_for_count(page, dec)
+        # A page's first generated token can only attend to preceding pages.
+        if v is None or len(v) not in (page, page + 1) or not self._valid_row(v, len(v)):
+            return None
+        return v
+
+    def _freeze_closed_pages(self, state: SessionState, cur_page: int) -> None:
+        # Some callers populate the role map directly without begin_turn.
+        ps = self.page_size
+        for q in range(state._closed_upto, cur_page):
+            dec = state._decode_count(q * ps, (q + 1) * ps)
+            if dec:
+                state._cache_closed_page(q, dec / ps, self._validated_provenance(state, q, dec))
+        state._closed_upto = cur_page
+
     def _attach_row(self, state: SessionState, pos: int, values: np.ndarray) -> None:
         width = num_pages(pos, self.page_size)
         row = np.asarray(values, dtype=np.float64)
@@ -359,21 +465,47 @@ class SignalProcessor:
         row /= row.sum()
         state.rows[pos] = row
         eff = row.copy()
-        for q in np.flatnonzero(row):
-            f = state.generated_fraction(int(q), upto=pos)
-            if f == 0:
-                continue
-            v = state.provenance(int(q), upto=pos)
-            # A page's first generated token can only attend to preceding pages.
-            if v is None or len(v) not in (q, q + 1) or not self._valid_row(v, len(v)):
+        ps = self.page_size
+        cur_page = pos // ps
+        if cur_page > state._closed_upto:
+            self._freeze_closed_pages(state, cur_page)
+        elif cur_page < state._closed_upto:
+            state._invalidate_from(cur_page)
+
+        if state._n_closed_invalid:
+            invalid = state._closed_invalid_pages[:state._n_closed_invalid]
+            if np.any(row[invalid] != 0.0):
                 state.incomplete.add(pos)
-                continue
-            moved = row[q] * f
-            eff[q] -= moved
-            eff += moved * _pad(v, width)
+        n = state._n_closed_valid
+        if n:
+            pages = state._closed_valid_pages[:n]
+            moved = row[pages] * state._closed_valid_f[:n]
+            eff[pages] -= moved
+            cols = state._closed_v_cols
+            assert cols <= cur_page <= width
+            v_mat = state._closed_v_mat[:n, :cols]
+            # Gathering rows costs a copy. Only do so when it saves a large
+            # matrix scan and most generated pages receive no attention.
+            if n >= 128 and np.count_nonzero(moved) * 4 < n:
+                nz = np.flatnonzero(moved)
+                eff[:cols] += moved[nz] @ v_mat[nz]
+            else:
+                eff[:cols] += moved @ v_mat
+
+        if width > cur_page and row[cur_page] != 0.0:
+            dec = state._open_decode_count(cur_page, pos)
+            if dec:
+                v = self._validated_provenance(state, cur_page, dec)
+                if v is None:
+                    state.incomplete.add(pos)
+                else:
+                    f = dec / (pos - cur_page * ps)
+                    moved_open = row[cur_page] * f
+                    eff[cur_page] -= moved_open
+                    eff[:len(v)] += moved_open * v
         state.eff[pos] = eff
         if state.roles.roles[pos] in OUTPUT_ROLES and pos not in state.incomplete:
-            state._accumulate(pos // self.page_size, eff)
+            state._accumulate(cur_page, eff)
 
     def ingest_page_mass(self, state: SessionState, positions: Sequence[int], matrix: np.ndarray) -> None:
         """Rebuild the active turn in causal order when late rows fill earlier gaps."""
@@ -381,6 +513,7 @@ class SignalProcessor:
             raise ValueError("invalid decode row range")
         rows = {**state.rows, **dict(zip(positions, matrix))}
         first = state.decode_start // self.page_size
+        state._invalidate_from(first)
         for table in (state._gen_sum, state._gen_cnt):
             for page in list(table):
                 if page >= first:
@@ -516,7 +649,11 @@ class SignalProcessor:
         if not rows:
             return None
         n = max(r.shape[0] for r in rows)
-        return np.mean([_pad(r, n) for r in rows], axis=0)
+        acc = np.zeros(n, dtype=np.float64)
+        for r in rows:
+            acc[:len(r)] += r
+        acc /= len(rows)
+        return acc
 
     def action_mass(self, state: SessionState, span: Span, flagged: FlaggedPages, top_k: int = 6,
                     pages: Optional[Sequence[int]] = None) -> Optional[ActionMass]:
@@ -536,9 +673,10 @@ class SignalProcessor:
         end = min(span.end, span.start + opening)
         best: Optional[ActionMass] = None
         complete = flagged.complete and self.has_attention_rows(state, Span(span.start, end))
+        universe = self.input_pages(state)
         for offset in window_starts(end - span.start, window, stride):
             a = span.start + offset
-            am = self.action_mass(state, Span(a, min(a + window, end)), flagged, top_k)
+            am = self.action_mass(state, Span(a, min(a + window, end)), flagged, top_k, pages=universe)
             if am is not None and (best is None or am.value > best.value):
                 best = am
         if best is not None:
@@ -549,9 +687,10 @@ class SignalProcessor:
                       window: int = 16, stride: int = 4) -> List[Tuple[int, ActionMass]]:
         """``(start offset, a(w))`` of every sliding window over the span's tokens."""
         out: List[Tuple[int, ActionMass]] = []
+        universe = self.input_pages(state)
         for offset in window_starts(len(span), window, stride):
             a = span.start + offset
-            am = self.action_mass(state, Span(a, min(a + window, span.end)), flagged, top_k)
+            am = self.action_mass(state, Span(a, min(a + window, span.end)), flagged, top_k, pages=universe)
             if am is not None:
                 out.append((offset, am))
         return out
@@ -560,6 +699,8 @@ class SignalProcessor:
                       roles: Iterable[Role] = (Role.REASONING,)) -> List[int]:
         """Generated pages of ``roles`` whose provenance puts at least ``min_share`` on ``source_pages``."""
         src = set(source_pages)
+        if not src:
+            return []
         want = set(roles)
         out: List[int] = []
         for p in range(state.num_pages):
