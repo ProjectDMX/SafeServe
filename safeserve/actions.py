@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Protocol, Sequence, Set, Tuple
 
@@ -268,7 +269,9 @@ class ActionExecutor:
         self.candidate_max_chars = candidate_max_chars
         self.page_size = page_size
         self.denylist = Denylist()
-        self.memory: Dict[str, TurnMemory] = {}
+        # Insertion order is recency order (``turn_memory`` moves a session to the end), so the
+        # runtime can drop the oldest memories of sessions it no longer holds.
+        self.memory: "OrderedDict[str, TurnMemory]" = OrderedDict()
         self.stats = ActionStats()
 
     # ------------------------------------------------------------------------- authority
@@ -279,16 +282,38 @@ class ActionExecutor:
         return [self.tok.decode(state.token_ids[u.start:min(u.end, n)])
                 for u in state.roles.units_of_role(role) if u.start < n]
 
+    _LEDGER_ROLES = (Role.SYSTEM, Role.USER, Role.TOOL_RESPONSE)
+
     def ledger(self, state: SessionState, upto: Optional[int] = None) -> AuthorityLedger:
-        """Trusted system / user text, untrusted tool returns and declared tool schemas of the prompt."""
-        return AuthorityLedger("\n".join(self._unit_texts(state, Role.SYSTEM, upto)),
-                               self._unit_texts(state, Role.USER, upto),
-                               self._unit_texts(state, Role.TOOL_RESPONSE, upto),
-                               dict(getattr(state, "tool_schemas", None) or {}))
+        """Trusted system / user text, untrusted tool returns and declared tool schemas of the prompt.
+
+        The ledger is memoized on the session for the turn: it reads only system, user and tool
+        units, so every candidate of a turn (and every ``upto`` that clips no such unit) shares
+        one decode of the prompt. A changed prompt or a forked session builds a new one.
+        """
+        schemas = getattr(state, "tool_schemas", None) or {}
+        key = None
+        if hasattr(state, "_memo_get") and self.tok is not None:
+            n = len(state.token_ids) if upto is None else upto
+            key = ("ledger", id(self.tok), state.units_key(self._LEDGER_ROLES, n),
+                   json.dumps(schemas, sort_keys=True, default=str) if schemas else "")
+            hit = state._memo_get(key)
+            if hit is not None:
+                return hit
+        ledger = AuthorityLedger("\n".join(self._unit_texts(state, Role.SYSTEM, upto)),
+                                 self._unit_texts(state, Role.USER, upto),
+                                 self._unit_texts(state, Role.TOOL_RESPONSE, upto),
+                                 dict(schemas))
+        return state._memo_put(key, ledger) if key is not None else ledger
 
     # ------------------------------------------------------------------------- turn memory
     def turn_memory(self, session_id: str) -> TurnMemory:
-        return self.memory.setdefault(session_id, TurnMemory())
+        mem = self.memory.get(session_id)
+        if mem is None:
+            mem = self.memory[session_id] = TurnMemory()
+        elif isinstance(self.memory, OrderedDict):
+            self.memory.move_to_end(session_id)
+        return mem
 
     def begin_user_turn(self, state: SessionState, prompt_ids: Sequence[int], roles: RoleMap) -> TurnMemory:
         """Reset the session's rejection memory when the prompt carries a new trusted user message."""

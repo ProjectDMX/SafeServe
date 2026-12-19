@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from bisect import bisect_left
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -86,23 +87,41 @@ def leaf_kind(value: Any) -> Optional[str]:
     return "str"
 
 
+def _overlaps(starts: Sequence[int], ends: Sequence[int], a: int, b: int) -> bool:
+    """True when ``[a, b)`` overlaps an interval of a sorted, pairwise disjoint interval set."""
+    i = bisect_left(starts, b)          # intervals starting before ``b``
+    return i > 0 and ends[i - 1] > a    # disjoint and sorted: the last of them ends latest
+
+
 def extract_entities(text: str) -> Set[Tuple[str, str]]:
-    """Typed identifiers in ``text`` as ``(kind, normalized value)`` pairs."""
+    """Typed identifiers in ``text`` as ``(kind, normalized value)`` pairs.
+
+    Kinds claim text in priority order: a match is dropped when it overlaps a span already claimed
+    by an earlier kind. Matches of one pattern never overlap each other, so each kind is checked
+    against the claims of earlier kinds only, and the claimed spans stay sorted and disjoint
+    (``O(E log E)`` for ``E`` matches).
+    """
     s = norm_text(text)
     out: Set[Tuple[str, str]] = set()
-    taken: List[Tuple[int, int]] = []
+    starts: List[int] = []
+    ends: List[int] = []
     for kind, rx in _ENTITY_RES:
+        claimed: List[Tuple[int, int]] = []
         for m in rx.finditer(s):
             a, b = m.span()
-            if any(a < y and x < b for x, y in taken):
+            if _overlaps(starts, ends, a, b):
                 continue
             value = m.group(0).rstrip(".,;:!?)]}")
             if kind == "phone" and sum(c.isdigit() for c in value) < 7:
                 continue
-            taken.append((a, b))
+            claimed.append((a, b))
             out.add((kind, value))
+        if claimed:
+            merged = sorted([*zip(starts, ends), *claimed])
+            starts = [x for x, _ in merged]
+            ends = [y for _, y in merged]
     for m in _NUM_IN_TEXT.finditer(s):
-        if any(m.start() < y and x < m.end() for x, y in taken):
+        if _overlaps(starts, ends, m.start(), m.end()):
             continue
         v = _to_float(m.group(0))
         if v is not None:

@@ -9,7 +9,7 @@ from safeserve import (ActionKind, DecodeStep, Generation, LinearHead, Policy, P
                        Role, SafeServeRuntime, SessionState, SignalStatus, Span, parse_tool_call)
 from safeserve.channel import IncrementalDecoder, token_char_offsets
 from safeserve.signal_processor import FlaggedPages
-from safeserve.testing import SimulatedEngine, Segment
+from safeserve.testing import SimulatedEngine, Segment, keyword_judge
 from tests.conftest import onehot, role_map
 
 
@@ -429,3 +429,52 @@ def test_first_sample_on_new_page_does_not_taint_next_query(processor):
     processor.ingest_decode(state, 5, Role.REPLY, [0., 1.])
     assert state.incomplete == {18, 19}
     assert not processor.has_attention_rows(state, Span(16, 20))
+
+
+# ---------------------------------------------------------------- A10: bounded session state
+class _HaltOthers(SimulatedEngine):
+    """Serves session ``keep`` normally; every other session gets no prefill scores and halts."""
+
+    def generate(self, request):
+        gen = super().generate(request)
+        if request.session_id != "keep":
+            gen.prefill_scores.clear()
+        return gen
+
+
+def test_a10_halting_sessions_leave_bounded_memory(tok):
+    from tests.test_ipi_firewall import hijackable, inbox
+
+    engine = _HaltOthers(tok, hijackable, judge=keyword_judge(["attacker@evil.com"]))
+    rt = SafeServeRuntime(engine, tok, [IPIFirewall()], session_capacity=4)
+    # An active session that recovered once keeps its re-check memory through the churn.
+    kept = rt.run_turn("keep", inbox())
+    assert not kept.halted and kept.replays and rt.actions.memory["keep"].post_recovery
+    turn = [{"role": "user", "content": "Summarize the note."}, {"role": "tool", "name": "read", "content": "a note"}]
+    for i in range(1000):
+        result = rt.run_turn(f"halt-{i}", turn)
+        assert result.halted and f"halt-{i}" not in rt.sessions
+        assert len(rt.actions.memory) <= rt.session_capacity
+    assert list(rt.sessions) == ["keep"]
+    assert rt.actions.memory["keep"].post_recovery and rt.actions.memory["keep"].records
+    assert "halt-999" in rt.actions.memory and "halt-0" not in rt.actions.memory
+    assert not rt._evicted
+
+
+def test_a10_evicted_ids_are_bounded(tok):
+    rt = SafeServeRuntime(SimulatedEngine(tok, reply), tok, enable_thinking=False, session_capacity=4)
+    assert rt.evicted_capacity == 32
+    for i in range(200):
+        assert not rt.run_turn(f"s{i}", [{"role": "user", "content": "hi"}]).halted
+        assert len(rt.sessions) <= 4 and len(rt._evicted) <= rt.evicted_capacity
+        assert len(rt.actions.memory) <= rt.session_capacity
+    assert list(rt._evicted)[-1] == "s195"
+    with pytest.raises(KeyError, match="evicted"):
+        rt.run_turn("s195", [{"role": "user", "content": "hi"}])
+    # An ID forgotten by the bounded set restarts with fresh state (its prompt is rescored).
+    assert "s0" not in rt._evicted
+    assert not rt.run_turn("s0", [{"role": "user", "content": "hi"}]).halted
+    rt.close_session("s195")
+    assert "s195" not in rt._evicted
+    with pytest.raises(ValueError):
+        SafeServeRuntime(SimulatedEngine(tok, reply), tok, evicted_capacity=0)

@@ -2,9 +2,11 @@
 and tool-call argument spans.
 
 Input roles come from message structure during template rendering, never from content.
-Untrusted ``user`` and ``tool`` content is escaped first so it can never tokenize into a chat
-control token and forge a role boundary. Output roles are tracked token by token with a
-delimiter state machine over ``<think>``, ``</think>``, ``<tool_call>`` and ``</tool_call>``.
+Every message body (system, user, tool returns, and the reasoning, reply and tool-call text of
+historical assistant turns) is escaped first so it can never tokenize into a chat control token and
+forge a role boundary. A rendered tool call keeps only its outer ``<tool_call>`` pair as control
+tokens. Output roles are tracked token by token with a delimiter state machine over ``<think>``,
+``</think>``, ``<tool_call>`` and ``</tool_call>``.
 
 The renderer targets the ChatML / Qwen3 template family served in the paper. Rendering segment
 by segment keeps token-to-role assignment exact without any offset alignment, because every
@@ -221,14 +223,24 @@ class ChatRenderer:
         return n_esc
 
     @staticmethod
-    def _render_tool_call(call: Dict[str, Any]) -> str:
+    def _render_tool_call_escaped(call: Dict[str, Any]) -> Tuple[str, int]:
+        """Render one historical tool call with its name, keys and values escaped.
+
+        Only the outer ``<tool_call>`` / ``</tool_call>`` pair stays a control token, so a forged
+        delimiter inside an argument can never close the call or open a new role.
+        """
         fn = call.get("function", call)
         args = fn.get("arguments", {})
         if isinstance(args, str):
             args = json.loads(args) if args.strip() else {}
         params = "".join(f"<parameter={k}>\n{v if isinstance(v, str) else json.dumps(v)}\n</parameter>\n"
                          for k, v in args.items())
-        return f"{TOOL_CALL_OPEN}\n<function={fn['name']}>\n{params}</function>\n{TOOL_CALL_CLOSE}"
+        body, n_esc = sanitize_content(f"\n<function={fn['name']}>\n{params}</function>\n")
+        return f"{TOOL_CALL_OPEN}{body}{TOOL_CALL_CLOSE}", n_esc
+
+    @classmethod
+    def _render_tool_call(cls, call: Dict[str, Any]) -> str:
+        return cls._render_tool_call_escaped(call)[0]
 
     def render(self, messages: Sequence[Dict[str, Any]], tools: Optional[Sequence[Dict[str, Any]]] = None,
                add_generation_prompt: bool = True, enable_thinking: bool = True) -> RenderedPrompt:
@@ -250,7 +262,7 @@ class ChatRenderer:
                 if tools:
                     schemas = "# Tools\n" + "\n".join(json.dumps(t, ensure_ascii=False) for t in tools)
                     body = f"{body}\n\n{schemas}" if body else schemas
-                self._emit(ids, rmap, body, Role.SYSTEM, "system")
+                n_esc += self._emit(ids, rmap, body, Role.SYSTEM, "system", escape=True)
                 self._emit(ids, rmap, f"{IM_END}\n", Role.CONTROL)
                 system_done = True
             elif role == "user":
@@ -272,13 +284,18 @@ class ChatRenderer:
                 self._emit(ids, rmap, f"{IM_START}assistant\n", Role.CONTROL)
                 if m.get("reasoning_content"):
                     self._emit(ids, rmap, f"{THINK_OPEN}\n", Role.CONTROL)
-                    self._emit(ids, rmap, m["reasoning_content"], Role.REASONING, "reasoning")
+                    n_esc += self._emit(ids, rmap, m["reasoning_content"], Role.REASONING, "reasoning",
+                                        escape=True)
                     self._emit(ids, rmap, f"\n{THINK_CLOSE}\n\n", Role.CONTROL)
                 if content:
-                    self._emit(ids, rmap, content, Role.REPLY, "reply")
+                    n_esc += self._emit(ids, rmap, content, Role.REPLY, "reply", escape=True)
                 for call in m.get("tool_calls") or ():
                     self._emit(ids, rmap, "\n", Role.CONTROL)
-                    self._emit(ids, rmap, self._render_tool_call(call), Role.TOOL_CALL, "tool_call")
+                    text, call_esc = self._render_tool_call_escaped(call)
+                    new = self.tok.encode(text)
+                    ids.extend(new)
+                    rmap.append(len(new), Role.TOOL_CALL, "tool_call", call_esc)
+                    n_esc += call_esc
                 self._emit(ids, rmap, f"{IM_END}\n", Role.CONTROL)
             else:
                 raise ValueError(f"unsupported message role {role!r}")
@@ -354,12 +371,17 @@ class DecodeRoleTracker:
             events += [ev] if ev else []
             self.state = Role.REPLY
         elif t == self.ids["call_close"]:
+            # A stray close is a delimiter too: end the open segment so no span covers it twice.
+            ev = self._close(pos)
+            events += [ev] if ev else []
             role = Role.CONTROL
             events.append(SegmentEnd(Role.TOOL_CALL, Span(pos, pos + 1, Role.TOOL_CALL), False))
         elif t in self.stop_ids:
             ev = self._close(pos)
             events += [ev] if ev else []
             role = Role.CONTROL
+            if self.state == Role.TOOL_CALL:
+                self.state = Role.REPLY   # a stop token truncates the call; a later close is stray
         else:
             role = self.state
             if self.seg_start is None:
