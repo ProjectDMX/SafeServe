@@ -14,7 +14,7 @@ runtime:
 
 model:
   name: flash-next-125b
-  engine: bigrabbit                 # https://github.com/ProjectDMX/BigRabbit
+  engine: bigrabbit
   moe_cpu_offload: true
   heads: heads/flash-next-125b
 

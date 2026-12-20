@@ -7,8 +7,8 @@ This integration adds two signal paths to vLLM and a host-side `EngineClient`:
 | `csrc/` | Page-mass emitter for the FlashAttention split-KV decode kernel, the step-end FP64 reducer, and `build.py` (stage, patch, compile) |
 | `plugin.py` | `vllm.general_plugins` entry point. Plans each step from vLLM's batch, wraps monitored attention layers, reduces page mass at step end, and stages rows through a pinned host ring |
 | `qsa_plugin.py` | QSA backend. Hooks `Qwen4ExpQSAAttention` layers (`impl.forward_qsa`) and routes their sparse decode through the observing Triton kernel from `integrations/bigrabbit/qsa_pagemass.py` |
-| `worker.py` | MISO worker wrapper (`make_worker_class`). Installs probe heads with `dmx_inline_register` and turns MISO's ring batches into role-scoped scores |
-| `vllm_worker.py` | Importable `SafeServeWorker` subclass of `miso.vllm_worker.MonitoringWorker` for `LLM(worker_cls=...)` |
+| `worker.py` | Inline probe worker wrapper (`make_worker_class`). Installs probe heads with `dmx_inline_register` and turns DMI ring batches into role-scoped scores |
+| `vllm_worker.py` | Importable `SafeServeWorker` wrapper (subclasses `MonitoringWorker` when the optional MISO worker package is installed) for `LLM(worker_cls=...)` |
 | `shm_sink.py` | Shared-memory channel from TP rank 0 to the SafeServe host runtime |
 | `client.py` | `VLLMEngineClient`, the `EngineClient` used by `SafeServeRuntime` |
 
@@ -65,9 +65,12 @@ all-reduce combines complete results, and rank 0 exports. The resulting row `alp
 
 ## Build
 
-Follow the [MISO serving setup](https://github.com/ProjectDMX/MISO#setup) first. Install its
-pinned vLLM, build DMI against the same PyTorch environment, and install DMI-vLLM-Integration
-and MISO. The V1 runner is required for in-process sinks and selective capture.
+Install vLLM with [DMI](https://github.com/ProjectDMX/DMI) and
+[DMI-vLLM-Integration](https://github.com/ProjectDMX/DMI-vLLM-Integration) built against the same
+PyTorch environment (vLLM V1 runner is required for in-process sinks and selective capture). The
+FlashAttention page-mass emitter (`csrc/`) and `plugin.py` / `qsa_plugin.py` build and run directly
+on top of vLLM without requiring an external MISO checkout; `vllm_worker.py` additionally imports
+`MonitoringWorker` when inline GPU probe scoring is enabled.
 
 ```bash
 # Patch the vendored FlashAttention tree that vLLM builds against, then compile
@@ -84,7 +87,6 @@ compiled out) for paired measurements.
 ## Run
 
 ```bash
-source /path/to/MISO/env.sh
 export VLLM_USE_V2_MODEL_RUNNER=0
 export VLLM_ENABLE_V1_MULTIPROCESSING=0
 pip install -e '.[vllm,yaml]'

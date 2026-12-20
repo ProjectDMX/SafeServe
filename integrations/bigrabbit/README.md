@@ -1,41 +1,40 @@
 # SafeServe on BigRabbit
 
-[BigRabbit](https://github.com/ProjectDMX/BigRabbit) serves large MoE models on one consumer GPU
-with Qwen Sparse Attention (QSA) and MoE CPU offloading. SafeServe runs Flash-Next 125B on a 24 GB
-RTX 4090 at batch size 1.
+BigRabbit serves large MoE models on one consumer GPU with Qwen Sparse Attention (QSA) and MoE CPU
+offloading. SafeServe runs Flash-Next 125B on a single 24 GB RTX 4090 alongside Qwen4-35B-A3B and
+GLM-5.3-Flash.
+
+## Native Integration (Recommended)
+
+Current BigRabbit releases bundle SafeServe, the native [DMI](https://github.com/ProjectDMX/DMI)
+payload ring, inline probe workers, and pre-calibrated guard plans directly inside the BigRabbit
+runtime wheel — **no separate MISO or DMI checkout is required**. Launch any checkpoint with a
+bundled guard directly via BigRabbit (`br serve --model <checkpoint>`) and pair it with interactive
+approval (`br launch dsh -y`).
+
+## Standalone Kernel & External Overlay Reference
+
+This directory keeps the standalone Triton QSA page-mass kernel and HTTP client/overlay reference
+used when wiring SafeServe into a custom BigRabbit server process:
 
 | File | Role |
 | --- | --- |
-| `qsa_pagemass.py` | Triton QSA sparse decode kernel with in-register page-mass capture, the split-K merge, the group-to-page epilogue |
-| `runtime_overlay.py` | Post-import overlay for the BigRabbit server. Swaps the observing kernel into monitored QSA layers, buffers opted-in rows, and adds the HTTP endpoints |
-| `sitecustomize.py` | Shim that calls `runtime_overlay.activate()` at interpreter start |
-| `client.py` | `BigRabbitEngineClient`, the host `EngineClient`: streamed generation over exact prompt token IDs, incremental page-mass polling, MISO score reader, isolated judge |
+| `qsa_pagemass.py` | Triton QSA sparse decode kernel with in-register page-mass capture, the split-K merge, and the group-to-page epilogue |
+| `runtime_overlay.py` | Post-import overlay that swaps the observing kernel into monitored QSA layers, buffers opted-in rows, and exposes `/v1/safeserve/*` HTTP endpoints |
+| `sitecustomize.py` | Optional shim that calls `runtime_overlay.activate()` at interpreter start |
+| `client.py` | `BigRabbitEngineClient`, an `EngineClient` implementation supporting streamed exact prompt token IDs, incremental page-mass polling, pluggable `score_reader`, and isolated judge calls |
 
-> **Integration note.** The QSA page-mass kernel hooks `bigrabbit.attention.qsa_sparse` and
-> `bigrabbit.engine.engine` directly. The HTTP `/v1/safeserve/*` routes and streamed `token_ids`
-> attach to MISO's BigRabbit server modules (`miso.bigrabbit_app`, `miso.bigrabbit_serve`,
-> `miso.bigrabbit_engine`), which ship in [ProjectDMX/MISO](https://github.com/ProjectDMX/MISO)
-> `main` and run on [ProjectDMX/DMI-BigRabbit-Integration](https://github.com/ProjectDMX/DMI-BigRabbit-Integration).
-> MISO serves request IDs as BigRabbit's decimal uid (response IDs `cmpl-<uid>`), the form
-> `uid_from_rid` maps back to the engine, and every score page carries the request's
-> `incarnation`. Use the same tokenizer and monitor versions on both sides.
+> **External overlay note.** `qsa_pagemass.py` hooks `bigrabbit.attention.qsa_sparse` and
+> `bigrabbit.engine.engine` directly. `runtime_overlay.py` targets servers exposing the
+> OpenAI-compatible streaming loop and request-UID mapping (`cmpl-<uid>`), and `client.py` accepts
+> any `score_reader` implementing the paginated score-event contract below (no separate MISO repo
+> clone is needed for standalone use). Use the same tokenizer and monitor versions on both sides.
 
-## Setup
-
-Clone the four BigRabbit-stack repositories inside the MISO checkout and install them as
-described in MISO's [`docs/bigrabbit.md`](https://github.com/ProjectDMX/MISO/blob/main/docs/bigrabbit.md)
-(one Python 3.12 environment with torch 2.11 and CUDA 13.0):
+## Setup (Standalone Reference)
 
 ```bash
-git clone git@github.com:ProjectDMX/MISO.git && cd MISO
-git clone git@github.com:ProjectDMX/BigRabbit.git BigRabbit
-git clone git@github.com:ProjectDMX/DMI.git DMI
-git clone git@github.com:ProjectDMX/DMI-BigRabbit-Integration.git DMI-BigRabbit-Integration
-git -C BigRabbit checkout 5c28a0b && git -C DMI checkout 86e937b
-git -C DMI-BigRabbit-Integration checkout 2d29c5d
-# install BigRabbit, DMI (with its native build) and the integration: see MISO docs/bigrabbit.md
-MISO_ENGINE=bigrabbit source env.sh        # MISO, DMI, DMI-BigRabbit-Integration, BigRabbit on PYTHONPATH
-export PYTHONPATH=/path/to/SafeServe:/path/to/SafeServe/integrations/bigrabbit:$PYTHONPATH
+pip install -e '.[bigrabbit]'
+export PYTHONPATH=$PWD:$PWD/integrations/bigrabbit:$PYTHONPATH
 ```
 
 ## Sparse page mass
@@ -49,14 +48,15 @@ split-K merge produces the final log-sum-exp, an epilogue rescales each group by
 scales with the top-k budget rather than context length. Outputs and LSE match the
 non-observing kernel bitwise.
 
-## Run
+## Run (External Overlay)
+
+When running an external server that loads `sitecustomize.py` / `runtime_overlay.py`, enable
+page-mass capture with:
 
 ```bash
 export SAFESERVE_SERVE=1            # /v1/safeserve/* routes and streamed token IDs
 export SAFESERVE_PAGEMASS=1         # in-kernel QSA page-mass capture
 export SAFESERVE_QSA_LAYERS=15,19,23
-export MISO_API_KEY=...             # edit "model" in the config to your local checkpoint first
-python -m miso.serve --config configs/miso_qwen38_flash_next_bigrabbit.json
 ```
 
 The client opts in with `x-safeserve-pagemass: 1` and a fresh 32-byte hex `x-safeserve-owner` secret. GET and DELETE require the same owner header. `BigRabbitEngineClient(api_key=...)` (default: `MISO_API_KEY` from the environment) sends `Authorization: Bearer <key>` on the stream, page-mass GET / DELETE and judge requests. Every streamed chunk then carries
