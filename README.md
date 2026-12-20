@@ -9,6 +9,10 @@
   </p>
 </div>
 
+<p align="center">
+  <img alt="SafeServe catches indirect prompt injection inside the serving engine using internal signals and attention linking" src="assets/safeserve-hero.svg" width="92%">
+</p>
+
 Run multiple runtime guardrails (from indirect prompt injection firewalls to reasoning-drift and risky-command checks) directly inside vLLM and BigRabbit by reading live model internals, with **< 5% benign latency overhead** and **bitwise-identical attention outputs**.
 
 ## About
