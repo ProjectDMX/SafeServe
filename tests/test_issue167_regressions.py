@@ -281,3 +281,121 @@ def test_issue167_a60_scale_sparse_view_under_one_second():
     assert ok and mass is not None and abs(float(mass.sum()) - 1.0) < 1e-6
     assert ok_d and isinstance(derived, list)
     assert elapsed < 1.0, f"A60-scale sparse backward propagation took {elapsed:.2f}s (expected < 1.0s)"
+
+
+def _check_sparse_segment(view, sp, state, rows, span, *, invalid):
+    inputs = sp.input_pages(state)
+    flagged = FlaggedPages(weights={p: 0.75 for p in inputs}, status=SignalStatus.COMPLETE)
+    assert view.ready(state, rows) is not invalid
+    complete = view.has_attention_rows(state, rows, span)
+    assert complete is (None if invalid else sp.has_attention_rows(state, span))
+    for propagated in (False, True):
+        ok, mass = view.span_mass(state, rows, span, propagated)
+        assert ok is not invalid
+        ref = sp.span_mass(state, span, propagated)
+        if invalid or ref is None:
+            assert mass is None
+        else:
+            np.testing.assert_allclose(mass, ref, atol=1e-13, rtol=0)
+
+    ok, windows = view.window_masses(state, rows, span, flagged, 2, 7, 3, inputs)
+    assert ok is not invalid
+    expected = [] if invalid else sp.window_masses(state, span, flagged, 2, 7, 3)
+    assert len(windows) == len(expected)
+    for (off, got), (start, ref) in zip(windows, expected):
+        assert off == start and got.complete == ref.complete and got.top_pages == ref.top_pages
+        assert got.value == pytest.approx(ref.value, abs=1e-13)
+        assert got.page_mass == pytest.approx(ref.page_mass, abs=1e-13)
+
+    ok, derived = view.derived_pages(state, rows, inputs[:1])
+    assert ok is not invalid
+    assert derived == ([] if invalid else sp.derived_pages(state, inputs[:1]))
+
+
+@pytest.mark.parametrize("seed", range(256))
+def test_sparse_segment_schedules_match_eager(seed):
+    rng = np.random.default_rng(seed)
+    prompt = int(rng.integers(33, 76))
+    sp = SignalProcessor(ProbeRegistry())
+    state = SessionState()
+    state.decode_start = prompt
+    state.token_ids = [0] * prompt
+    state.roles.append(16, Role.USER)
+    state.roles.append(prompt - 16, Role.TOOL_RESPONSE)
+    rows = []
+    view = SparseAttentionView()
+    invalid = False
+    for segment in range(4):
+        start = len(state)
+        gap = int(rng.integers(4))
+        output = (Role.REPLY, Role.REASONING, Role.TOOL_CALL)[(seed + segment) % 3]
+        for i in range(gap + int(rng.integers(1, 29))):
+            pos = len(state)
+            role = Role.CONTROL if i < gap else output
+            draw = rng.random()
+            faulty = draw < (0.25 if role == Role.CONTROL else 0.025)
+            row = None
+            if not (faulty and draw < 0.015) and not (pos == prompt and seed % 3 == 0):
+                row = rng.random(num_pages(pos))
+                row /= row.sum()
+                if faulty:
+                    row *= np.nan if seed % 2 else 0.5
+                rows.append((pos, dict(enumerate(row))))
+            sp.ingest_decode(state, 0, role, row)
+            if role != Role.CONTROL and pos in state.incomplete:
+                invalid = True
+        _check_sparse_segment(view, sp, state, rows, Span(start, len(state)), invalid=invalid)
+
+
+@pytest.mark.parametrize("bad_pos", [34, 37])
+def test_invalid_open_page_retains_self_attention_on_eager_fallback(bad_pos):
+    sp, state, _, rows = _build_session(
+        32, [(Role.CONTROL, 2), (Role.REPLY, 10)], seed=16, invalid_positions=(bad_pos,)
+    )
+    assert bad_pos + 1 in state.incomplete
+    assert state.eff[bad_pos + 1][2] == state.rows[bad_pos + 1][2] > 0
+    _check_sparse_segment(SparseAttentionView(), sp, state, rows, Span(34, 44), invalid=True)
+
+
+def test_late_rows_and_replaced_suffix_rebuild_sparse_cache():
+    sp, state, _, rows = _build_session(32, [(Role.REASONING, 35)], drop_positions=(32, 41))
+    view = SparseAttentionView()
+    span = Span(32, 67)
+    _check_sparse_segment(view, sp, state, rows, span, invalid=True)
+    for pos in (41, 32):
+        rows.append((pos, {0: 1.0}))
+        row = np.zeros(num_pages(pos))
+        row[0] = 1
+        sp.ingest_page_mass(state, [pos], [row])
+        _check_sparse_segment(view, sp, state, rows, span, invalid=False)
+
+    # Regrow to the same length before the next read, reusing the list.
+    state.truncate(40)
+    rows[:] = [(p, r) for p, r in rows if p < 40]
+    for pos in range(40, 67):
+        row = np.zeros(num_pages(pos))
+        row[1] = 1
+        sp.ingest_decode(state, 0, Role.REPLY, row)
+        rows.append((pos, {1: 1.0}))
+    _check_sparse_segment(view, sp, state, rows, span, invalid=False)
+
+
+def test_missing_trailing_control_does_not_widen_span_mass():
+    sp, state, _, rows = _build_session(
+        32, [(Role.REPLY, 17), (Role.CONTROL, 2)], drop_positions=(49, 50)
+    )
+    _check_sparse_segment(SparseAttentionView(), sp, state, rows, Span(46, 51), invalid=False)
+
+
+def test_sparse_falls_back_at_ambiguous_share_threshold():
+    _, state, _, rows = _build_session(32, [(Role.REASONING, 1)])
+    view = SparseAttentionView()
+    share = state.provenance(2)[0]
+    assert view.derived_pages(state, rows, [0], min_share=share) == (False, [])
+
+
+def test_initial_gap_requires_a_prefill_sample():
+    _, state, _, rows = _build_session(32, [(Role.REASONING, 8)], drop_positions=(32,))
+    state.prefill_samples.clear()
+    state.incomplete.add(32)
+    assert not SparseAttentionView().ready(state, rows)
