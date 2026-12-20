@@ -20,7 +20,7 @@ from .policy import Policy, PolicyContext, PolicyExecutor, ProbeSignal, udf
 from .probes import LinearHead, ObservationPlan, ProbeRegistry, ProbeSpec, SignalStatus
 from .runtime import DecodeStep, EngineClient, Generation, GenerationRequest, SafeServeRuntime, TurnResult
 from .signal_cache import SignalCache
-from .signal_processor import FlaggedPages, SessionState, SignalProcessor
+from .signal_processor import FlaggedPages, SessionState, SignalProcessor, SparseAttentionView
 from .types import (
     PAGE_SIZE, Action, ActionKind, Candidate, EvidenceSlice, JudgeResult, PageMeta, PolicyDecision, Rejection,
     ReplayPlan, Role, SinkType, Span, ToolCall, TurnMemory, Verdict,
@@ -36,6 +36,6 @@ __all__ = [
     "GenerationRequest", "HFTokenizer", "JUDGE_SYSTEM_PROMPT", "LinearHead", "ObservationPlan", "OutputGate",
     "PageMeta", "Policy", "PolicyContext", "PolicyDecision", "PolicyExecutor", "ProbeRegistry", "ProbeSignal",
     "ProbeSpec", "ReplayPlan", "Role", "RoleMap", "SafeServeRuntime", "SessionState", "SignalCache",
-    "SignalProcessor", "SignalStatus", "Span", "ToolCall", "TurnResult", "Verdict",
+    "SignalProcessor", "SignalStatus", "Span", "SparseAttentionView", "ToolCall", "TurnResult", "Verdict",
     "parse_tool_call", "parse_verdict", "sanitize_content", "udf",
 ]
