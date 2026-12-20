@@ -101,6 +101,7 @@ class SessionState:
         self._restored_v: Dict[int, np.ndarray] = {}   # page -> v_q restored from the Signal Cache
         self.tags: Dict[int, Set[str]] = {}            # page -> sticky tags
         self.cached_blocks = 0                         # leading blocks whose cache entries are current
+        self._attention_epoch = object()  # identifies this append-only history across sparse reads
         self.decode_start = 0                          # first generated position of the current turn
         self.cache_salt: Optional[str] = None          # prefix-cache identity of the session's requests
         self.adapter_id: Optional[str] = None
@@ -261,6 +262,7 @@ class SessionState:
         self._invalidate_from(n // ps)
         if n == len(self):
             return
+        self._attention_epoch = object()
         self.incomplete = {p for p in self.incomplete if p < n}
         self.prefill_samples = {p for p in self.prefill_samples if p < n}
         del self.token_ids[n:]
@@ -873,9 +875,9 @@ class SparseAttentionView:
     Instead of forward-propagating a dense ``(gen_pages, total_pages)`` matrix for every decode
     token (``O(T * G * P)``), this view resolves only intra-page open-page dependencies per page
     (``O(T * nnz)``) and sweeps any queried span or window backward across closed pages in
-    ``O(G * P)``. When a closed page is invalid (corrupted or missing output row) or prior-turn
-    restored provenance is present, ``ready()`` returns ``False`` so callers can fall back to
-    eager forward propagation.
+    ``O(G * P)``. Invalid output rows on either open or closed pages, and prior-turn generated
+    history, require eager propagation. Supply an append-only sequence of immutable rows.
+    Append late corrections by position, or call ``reset()`` after editing rows in place.
     """
 
     def __init__(self, page_size: int = PAGE_SIZE) -> None:
@@ -883,6 +885,9 @@ class SparseAttentionView:
         self.reset()
 
     def reset(self) -> None:
+        self._epoch = None
+        self._attention = None
+        self._prior_output = False
         self._decode_start = -1
         self._closed_upto = 0
         self._r_closed: Dict[int, np.ndarray] = {}
@@ -893,14 +898,24 @@ class SparseAttentionView:
         self._by_pos: Dict[int, Mapping[int, float]] = {}
         self._indexed_len = 0
 
-    def _sync_index(self, attention: Sequence[Tuple[int, Mapping[int, float]]]) -> None:
-        n = len(attention)
-        if n < self._indexed_len:
+    def _sync_index(self, state: SessionState, attention: Sequence[Tuple[int, Mapping[int, float]]]) -> None:
+        # A late row can repair a missing output, replace a prefill sample or
+        # change a cached CONTROL row. Rebuild all dependent summaries together.
+        if (self._epoch is not state._attention_epoch or self._attention is not attention
+                or self._decode_start != state.decode_start or len(attention) < self._indexed_len
+                or len(state) < self._closed_upto * self.page_size
+                or any(attention[i][0] < self._closed_upto * self.page_size
+                       for i in range(self._indexed_len, len(attention)))):
             self.reset()
-        for i in range(self._indexed_len, n):
+            self._epoch = state._attention_epoch
+            self._attention = attention
+            self._decode_start = state.decode_start
+            self._closed_upto = state.decode_start // self.page_size
+            self._prior_output = any(r in OUTPUT_ROLES for r in state.roles.roles[:state.decode_start])
+        for i in range(self._indexed_len, len(attention)):
             pos, mapping = attention[i]
             self._by_pos[pos] = mapping
-        self._indexed_len = n
+        self._indexed_len = len(attention)
 
     @staticmethod
     def _validate_sparse(mapping: Mapping[int, float], width: int) -> Optional[Tuple[List[Tuple[int, float]], float]]:
@@ -938,7 +953,6 @@ class SparseAttentionView:
         start = max(p0, decode_start)
         open_sum: Optional[np.ndarray] = None
         open_cnt = 0
-        page_invalid = False
         kept: Dict[int, np.ndarray] = {}
         incomplete: Set[int] = set()
         prefill: Set[int] = set()
@@ -953,14 +967,14 @@ class SparseAttentionView:
                 else:
                     incomplete.add(pos)
                     if is_out:
-                        page_invalid = True
+                        return None, 0, True, {}, incomplete, prefill
                 continue
             width = num_pages(pos, ps)
             parsed = self._validate_sparse(mapping, width)
             if parsed is None:
                 incomplete.add(pos)
                 if is_out:
-                    page_invalid = True
+                    return None, 0, True, {}, incomplete, prefill
                 continue
             items, inv = parsed
             open_row: Optional[np.ndarray] = None
@@ -971,11 +985,6 @@ class SparseAttentionView:
                     break
 
             if self_w != 0.0 and open_cnt > 0:
-                if page_invalid:
-                    incomplete.add(pos)
-                    if is_out:
-                        page_invalid = True
-                    continue
                 f_open = open_cnt / (pos - p0)
                 moved = self_w * f_open
                 scale = moved / open_cnt
@@ -1008,8 +1017,8 @@ class SparseAttentionView:
                         open_sum[p] += m * inv
                     open_cnt += 1
 
-        r_page = None if (page_invalid or open_cnt == 0 or open_sum is None) else (open_sum / open_cnt)
-        return r_page, open_cnt, page_invalid, kept, incomplete, prefill
+        r_page = None if open_sum is None else open_sum / open_cnt
+        return r_page, open_cnt, False, kept, incomplete, prefill
 
     def ready(
         self,
@@ -1017,15 +1026,18 @@ class SparseAttentionView:
         attention: Sequence[Tuple[int, Mapping[int, float]]],
         upto: Optional[int] = None,
     ) -> bool:
-        """Advance closed-page intra-page summaries up to ``upto``. Returns False if fallback is needed."""
-        if state._restored_v:
+        """Cache closed pages and validate the partial page through the query boundary."""
+        if state._restored_v or self.page_size != state.page_size:
             return False
         limit = len(state) if upto is None else min(upto, len(state))
-        if self._decode_start != state.decode_start or len(state) < self._closed_upto * self.page_size:
-            self.reset()
-            self._decode_start = state.decode_start
-            self._closed_upto = state.decode_start // self.page_size
-        self._sync_index(attention)
+        self._sync_index(state, attention)
+        if self._prior_output:
+            return False
+        # ingest_decode marks a missing initial row as a prefill sample.
+        # A gap supplied through ingest_page_mass alone has no such exemption.
+        if (state.decode_start < limit and state.decode_start not in self._by_pos
+                and state.decode_start not in state.prefill_samples):
+            return False
         ps = self.page_size
         target_closed = limit // ps
         roles = state.roles.roles
@@ -1043,7 +1055,14 @@ class SparseAttentionView:
                 if open_cnt == ps:
                     self._full_closed.add(q)
         self._closed_upto = max(self._closed_upto, target_closed)
-        return not self._has_invalid_closed
+        if self._has_invalid_closed:
+            return False
+        # Eager propagation retains incomplete rows with unpropagated self mass.
+        # An invalid page cannot be summarized, even before its first valid row.
+        if limit % ps and target_closed == self._closed_upto:
+            _, _, invalid, _, _, _ = self._resolve_page(roles, state.decode_start, target_closed, limit)
+            return not invalid
+        return True
 
     def has_attention_rows(
         self,
@@ -1102,19 +1121,22 @@ class SparseAttentionView:
 
         if not propagated:
             acc = np.zeros(max_width, dtype=np.float64)
+            width = 0
             cnt = 0
             for pos in range(span.start, limit):
                 mapping = self._by_pos.get(pos)
                 if mapping is None:
                     continue
-                parsed = self._validate_sparse(mapping, num_pages(pos, ps))
+                row_width = num_pages(pos, ps)
+                parsed = self._validate_sparse(mapping, row_width)
                 if parsed is None:
                     continue
                 items, inv = parsed
                 for p, m in items:
                     acc[p] += m * inv
                 cnt += 1
-            return True, (acc / cnt if cnt else None)
+                width = row_width
+            return True, (acc[:width] / cnt if cnt else None)
 
         span_by_page: Dict[int, np.ndarray] = {}
         cnt = 0
@@ -1146,7 +1168,10 @@ class SparseAttentionView:
             if q in span_by_page:
                 pa = span_by_page[q]
                 x[:len(pa)] += pa
-        return True, x / cnt
+        # Missing trailing CONTROL rows can leave the last contributing
+        # token on the previous side of a page boundary.
+        width = len(span_by_page[max(span_by_page)])
+        return True, x[:min(width, max_width)] / cnt
 
     def window_masses(
         self,
@@ -1163,7 +1188,7 @@ class SparseAttentionView:
         limit = min(span.end, len(state))
         if limit <= span.start:
             return True, []
-        if span.start < state.decode_start:
+        if span.start < state.decode_start or span.end > len(state):
             return False, []
         if not self.ready(state, attention, limit):
             return False, []
@@ -1287,6 +1312,10 @@ class SparseAttentionView:
                 fq = self._f_closed[q]
                 eff_share[q] = (1.0 - fq) * (1.0 if q in src else 0.0) + fq * v_share
             t0, t1 = state.roles.page_range(q)
+            # Eager divides by the dense provenance sum. Roundoff at the
+            # threshold can otherwise change a discrete policy decision.
+            if min_share > 0 and abs(v_share - min_share) <= 1e-13:
+                return False, []
             if v_share >= min_share and any(r in want for r in all_roles[t0:t1]):
                 out.append(q)
         return True, out
