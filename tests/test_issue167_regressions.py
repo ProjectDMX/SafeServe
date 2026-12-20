@@ -234,6 +234,23 @@ def test_sparse_view_triggers_fallback_on_invalid_closed_page_and_restored_v():
     assert not view2.ready(st_ok, sparse_ok)
 
 
+def test_sparse_view_interior_closed_pages_and_control_incomplete():
+    # Long multi-page span hitting interior _full_closed cache, plus CONTROL token with missing row
+    segs = [(Role.REASONING, 32), (Role.CONTROL, 4), (Role.TOOL_CALL, 160)]
+    sp, st_eager, _, sparse_rows = _build_session(32, segs, seed=42, drop_positions=(65,))
+    view = SparseAttentionView()
+    # Closed page 4 has a missing CONTROL token at pos 65 -> ready() stays True, has_attention_rows() is False on [64, 68)
+    assert view.ready(st_eager, sparse_rows)
+    assert view.has_attention_rows(st_eager, sparse_rows, Span(64, 68)) is False
+    assert view.has_attention_rows(st_eager, sparse_rows, Span(68, 228)) is True
+    assert view.has_attention_rows(st_eager, sparse_rows, Span(68, len(st_eager) + 1)) is False
+    for span in (Span(68, 228), Span(64, 228), Span(80, 200)):
+        ok, got = view.span_mass(st_eager, sparse_rows, span, propagated=True)
+        assert ok
+        ref = sp.span_mass(st_eager, span, propagated=True)
+        np.testing.assert_allclose(got, ref, atol=1e-13, rtol=0.0)
+
+
 def test_issue167_a60_scale_sparse_view_under_one_second():
     """Reproduce A60 scale: prompt=16,061, completion=21,767, tool_call=[37716, 37826)."""
     rng = np.random.default_rng(167)
