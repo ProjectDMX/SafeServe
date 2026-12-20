@@ -887,6 +887,8 @@ class SparseAttentionView:
         self._closed_upto = 0
         self._r_closed: Dict[int, np.ndarray] = {}
         self._f_closed: Dict[int, float] = {}
+        self._full_closed: Set[int] = set()
+        self._incomplete_closed: Dict[int, Set[int]] = {}
         self._has_invalid_closed = False
         self._by_pos: Dict[int, Mapping[int, float]] = {}
         self._indexed_len = 0
@@ -1028,12 +1030,18 @@ class SparseAttentionView:
         target_closed = limit // ps
         roles = state.roles.roles
         for q in range(self._closed_upto, target_closed):
-            r_page, open_cnt, page_invalid, _, _, _ = self._resolve_page(roles, state.decode_start, q, (q + 1) * ps)
+            r_page, open_cnt, page_invalid, _, incomplete, _ = self._resolve_page(
+                roles, state.decode_start, q, (q + 1) * ps
+            )
+            if incomplete:
+                self._incomplete_closed[q] = incomplete
             if page_invalid:
                 self._has_invalid_closed = True
             elif open_cnt > 0 and r_page is not None:
                 self._r_closed[q] = r_page
                 self._f_closed[q] = open_cnt / ps
+                if open_cnt == ps:
+                    self._full_closed.add(q)
         self._closed_upto = max(self._closed_upto, target_closed)
         return not self._has_invalid_closed
 
@@ -1046,6 +1054,10 @@ class SparseAttentionView:
         """Exact completeness check for ``span`` without forward propagation; None means fallback."""
         if span.end <= span.start:
             return True
+        if span.end > len(state):
+            return False
+        if span.start < state.decode_start:
+            return None
         if not self.ready(state, attention, span.end):
             return None
         ps = self.page_size
@@ -1053,10 +1065,15 @@ class SparseAttentionView:
         limit = min(span.end, len(state))
         q0 = max(span.start, state.decode_start) // ps
         q1 = (limit - 1) // ps
-        if span.start < state.decode_start:
-            return None
         for q in range(q0, q1 + 1):
-            _, _, _, _, incomplete, _ = self._resolve_page(roles, state.decode_start, q, min((q + 1) * ps, limit))
+            if q < self._closed_upto:
+                incomplete = self._incomplete_closed.get(q)
+                if not incomplete:
+                    continue
+            else:
+                _, _, _, _, incomplete, _ = self._resolve_page(
+                    roles, state.decode_start, q, min((q + 1) * ps, limit)
+                )
             for pos in incomplete:
                 if span.start <= pos < limit:
                     return False
@@ -1102,11 +1119,16 @@ class SparseAttentionView:
         span_by_page: Dict[int, np.ndarray] = {}
         cnt = 0
         for q in range(q0, q1 + 1):
+            if q in self._full_closed and q * ps >= span.start and (q + 1) * ps <= limit:
+                span_by_page[q] = self._r_closed[q] * ps
+                cnt += ps
+                continue
             _, _, _, kept, _, _ = self._resolve_page(
                 roles, state.decode_start, q, min((q + 1) * ps, limit), keep_positions=(span.start, limit)
             )
             if kept:
-                page_acc = np.zeros(max_width, dtype=np.float64)
+                w = max(len(row) for row in kept.values())
+                page_acc = np.zeros(w, dtype=np.float64)
                 for row in kept.values():
                     page_acc[:len(row)] += row
                 span_by_page[q] = page_acc
@@ -1122,7 +1144,8 @@ class SparseAttentionView:
                 rq = self._r_closed[q]
                 x[:len(rq)] += moved * rq
             if q in span_by_page:
-                x += span_by_page[q]
+                pa = span_by_page[q]
+                x[:len(pa)] += pa
         return True, x / cnt
 
     def window_masses(
