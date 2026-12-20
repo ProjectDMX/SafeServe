@@ -13,10 +13,10 @@ Run multiple runtime guardrails (from indirect prompt injection firewalls to rea
 
 ## About
 
-SafeServe is a programmable introspective serving runtime for [vLLM](https://github.com/vllm-project/vllm) and [BigRabbit](https://github.com/ProjectDMX/BigRabbit). It exposes live model internals (hidden states and page-level attention) as first-class runtime signals so operators can write multi-policy guardrails in Python over **signals**, host-side **user-defined functions (UDFs)**, and **actions**, without changing model weights or engine schedulers. Even when an agent fails across long contexts and multi-turn reasoning (for example, when reasoning reframes an injected instruction into a routine tool call), internal activations and attention retain early cues that SafeServe captures inside the forward pass:
+SafeServe is a programmable introspective serving runtime for [vLLM](https://github.com/vllm-project/vllm) and BigRabbit. It exposes live model internals (hidden states and page-level attention) as first-class runtime signals so operators can write multi-policy guardrails in Python over **signals**, host-side **user-defined functions (UDFs)**, and **actions**, without changing model weights or engine schedulers. Even when an agent fails across long contexts and multi-turn reasoning (for example, when reasoning reframes an injected instruction into a routine tool call), internal activations and attention retain early cues that SafeServe captures inside the forward pass:
 
 - **Multi-Policy Programmable Runtime**: Host multiple operator-defined guardrails concurrently (such as indirect prompt injection firewalls, reasoning-drift monitors, and risky-command checks) over one shared forward pass.
-- **Graph-Safe Role-Scoped Probes**: Runs frozen linear probes on GPU inside static CUDA graphs via [MISO](https://github.com/ProjectDMX/MISO) and [DMI](https://github.com/ProjectDMX/DMI), scoped to agent roles (`tool_response`, `tool_call`, `reply`, `reasoning`).
+- **Graph-Safe Role-Scoped Probes**: Runs frozen linear probes on GPU inside static CUDA graphs via [DMI](https://github.com/ProjectDMX/DMI) inline head hooks, scoped to agent roles (`tool_response`, `tool_call`, `reply`, `reasoning`).
 - **In-Kernel Attention Capture**: Sums per-page attention mass in registers inside fused FlashAttention split-KV and Triton QSA decode kernels with bitwise-identical attention outputs.
 - **Prefix-Aligned Signal Cache & Recovery**: Caches probe scores and multi-hop attention links alongside KV prefix blocks across turns, supporting bounded isolated verification (`slice`, `llm_judge`) and clean-prefix `replay`.
 
@@ -26,12 +26,25 @@ SafeServe is a programmable introspective serving runtime for [vLLM](https://git
 
 ## Getting Started
 
-### vLLM
+### Standalone Python Runtime & Policy Development (CPU-only, zero external engine deps)
 
-Install [MISO](https://github.com/ProjectDMX/MISO#setup) (vLLM, DMI, DMI-vLLM-Integration, and MISO), build the FlashAttention page-mass emitter, and install SafeServe:
+SafeServe's core runtime (`safeserve/`), built-in policies (`policies/`), and pretrained probe heads (`heads/`) depend only on NumPy (no MISO or external engine checkout required):
 
 ```bash
-source /path/to/MISO/env.sh
+pip install -e '.[dev]'
+CUDA_VISIBLE_DEVICES="" python -m pytest -q
+CUDA_VISIBLE_DEVICES="" python examples/quickstart_cpu.py
+```
+
+### BigRabbit (single GPU, built-in native integration)
+
+BigRabbit integrates SafeServe, its native DMI payload ring, probe worker, and bundled model guards directly — no separate MISO checkout is required. See [`integrations/bigrabbit/README.md`](integrations/bigrabbit/README.md) for the standalone Triton QSA page-mass capture kernel and HTTP client contract.
+
+### vLLM
+
+Install [vLLM](https://github.com/vllm-project/vllm) with [DMI](https://github.com/ProjectDMX/DMI) and [DMI-vLLM-Integration](https://github.com/ProjectDMX/DMI-vLLM-Integration) (plus a `MonitoringWorker`-compatible probe runner for `SafeServeWorker`), build the FlashAttention page-mass emitter, and install SafeServe:
+
+```bash
 export VLLM_USE_V2_MODEL_RUNNER=0
 export VLLM_ENABLE_V1_MULTIPROCESSING=0
 
@@ -79,27 +92,11 @@ res = rt.run_turn("session-0", [
 ])
 ```
 
-### BigRabbit (single GPU)
-
-Run Flash-Next 125B locally on a single 24 GB RTX 4090 with QSA sparse attention and MoE CPU offloading:
-
-```bash
-pip install -e '.[bigrabbit]'
-export PYTHONPATH=$PWD:$PWD/integrations/bigrabbit:$PYTHONPATH
-SAFESERVE_SERVE=1 SAFESERVE_PAGEMASS=1 SAFESERVE_QSA_LAYERS=15,19,23 \
-    python -m miso.serve --config configs/miso_qwen38_flash_next_bigrabbit.json
-```
-
-### Training Probes & Running Tests
+### Training Probes
 
 ```bash
 # Fit and calibrate frozen linear probe heads (<probe>.npz)
 python scripts/train_probes.py --data train.npz --val val.npz --name p_inj --out-dir heads/qwen3.5-27b --fpr 0.05
-
-# Run the offline CPU test suite (and optional no-GPU walkthrough)
-pip install -e '.[dev]'
-CUDA_VISIBLE_DEVICES="" python -m pytest -q
-CUDA_VISIBLE_DEVICES="" python examples/quickstart_cpu.py
 ```
 
 For more details:
