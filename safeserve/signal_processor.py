@@ -102,6 +102,7 @@ class SessionState:
         self.tags: Dict[int, Set[str]] = {}            # page -> sticky tags
         self.cached_blocks = 0                         # leading blocks whose cache entries are current
         self._attention_epoch = object()  # identifies this append-only history across sparse reads
+        self._compacted_at = 0            # token offset through which compact() cleared rows
         self.decode_start = 0                          # first generated position of the current turn
         self.cache_salt: Optional[str] = None          # prefix-cache identity of the session's requests
         self.adapter_id: Optional[str] = None
@@ -254,6 +255,7 @@ class SessionState:
         self.rows.clear()
         self.eff = {p: row for p, row in self.eff.items() if p >= keep}
         self.incomplete = {p for p in self.incomplete if p >= keep}
+        self._compacted_at = max(self._compacted_at, len(self))
 
     def truncate(self, n: int) -> None:
         """Drop all state at positions ``>= n`` (used when a new prompt diverges from history)."""
@@ -263,6 +265,7 @@ class SessionState:
         if n == len(self):
             return
         self._attention_epoch = object()
+        self._compacted_at = min(self._compacted_at, n)
         self.incomplete = {p for p in self.incomplete if p < n}
         self.prefill_samples = {p for p in self.prefill_samples if p < n}
         del self.token_ids[n:]
@@ -1012,7 +1015,7 @@ class SparseAttentionView:
                     kept[pos] = open_row
                 if is_out:
                     if open_sum is None:
-                        open_sum = np.zeros(page + 1, dtype=np.float64)
+                        open_sum = np.zeros(num_pages(p1 - 1, ps), dtype=np.float64)
                     for p, m in items:
                         open_sum[p] += m * inv
                     open_cnt += 1
@@ -1075,7 +1078,7 @@ class SparseAttentionView:
             return True
         if span.end > len(state):
             return False
-        if span.start < state.decode_start:
+        if span.start < state.decode_start or span.start < state._compacted_at:
             return None
         if not self.ready(state, attention, span.end):
             return None
@@ -1109,7 +1112,7 @@ class SparseAttentionView:
         limit = min(span.end, len(state))
         if limit <= span.start:
             return True, None
-        if span.start < state.decode_start:
+        if span.start < state.decode_start or span.start < state._compacted_at:
             return False, None
         if not self.ready(state, attention, limit):
             return False, None
@@ -1188,7 +1191,7 @@ class SparseAttentionView:
         limit = min(span.end, len(state))
         if limit <= span.start:
             return True, []
-        if span.start < state.decode_start or span.end > len(state):
+        if span.start < state.decode_start or span.start < state._compacted_at or span.end > len(state):
             return False, []
         if not self.ready(state, attention, limit):
             return False, []

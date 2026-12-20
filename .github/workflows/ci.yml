@@ -1,6 +1,19 @@
 name: CPU tests
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * *'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -12,7 +25,25 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - run: python -m pip install ruff==0.17.3
+      - run: ruff check --select E9,F63,F7,F82 --exclude demo .
       - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
       - run: python -m pip install ".[dev]"
       - run: python -m pytest -m "not gpu"
       - run: python examples/quickstart_cpu.py
+
+  nightly:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      SAFESERVE_FUZZ_SEEDS: "2000"
+      SAFESERVE_FUZZ_START: ${{ github.run_number }}0000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install ".[dev]"
+      - name: Compare sparse and eager schedules and time A60 propagation
+        run: python -m pytest -q tests/test_issue167_regressions.py -k "sparse_segment_schedules or a60_scale"
