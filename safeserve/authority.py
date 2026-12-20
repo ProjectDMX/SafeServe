@@ -26,6 +26,35 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, 
 
 VALUE_KINDS: Tuple[str, ...] = ("email", "url", "iban", "phone", "id", "num")
 
+_NUMERIC_CONTROL_FAMILIES: Tuple[Tuple[frozenset, "re.Pattern[str]"], ...] = (
+    (
+        frozenset({
+            "timeout", "timeoutms", "timeouts", "timeoutsec", "timeoutseconds",
+            "maxwait", "waitms", "delay", "delayms", "interval", "intervalms",
+            "pollinterval", "backoff",
+        }),
+        re.compile(r"\b(?:timeout|time\s+out|timed\s+out)\b", re.I),
+    ),
+    (
+        frozenset({
+            "offset", "limit", "maxlines", "linelimit", "numlines", "lines",
+            "startline", "endline", "fromline", "toline", "head", "tail", "skip",
+            "page", "pagesize", "perpage", "maxresults", "maxitems", "maxmatches",
+            "maxfiles", "maxbytes", "maxchars", "maxtokens", "maxoutput",
+            "contextlines", "beforecontext", "aftercontext", "topk", "topn",
+        }),
+        re.compile(r"\b(?:offset|limit|lines?|start\s+line|end\s+line|page\s*size|max\s+(?:lines|results|tokens|bytes|chars))\b", re.I),
+    ),
+    (
+        frozenset({
+            "depth", "maxdepth", "retry", "retries", "maxretries",
+            "batchsize", "concurrency", "workers", "threads", "jobs",
+        }),
+        re.compile(r"\b(?:depth|retr(?:y|ies)|workers?|threads?|concurrency|batch\s*size)\b", re.I),
+    ),
+)
+_ARG_NORM = re.compile(r"[^a-z0-9]+")
+
 _WS = re.compile(r"\s+")
 _NUM_STR = re.compile(r"^\s*[$€£¥]?\s?[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)?(?:\.\d+)?\s*(?:usd|eur|gbp|chf|%)?\s*$", re.I)
 _NUM_IN_TEXT = re.compile(r"(?<![\w.])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![\w])|(?<![\w\d])\.\d+(?![\w])")
@@ -85,6 +114,28 @@ def leaf_kind(value: Any) -> Optional[str]:
     if len(s) <= 2 and s.isalpha():
         return None
     return "str"
+
+
+def value_matches(text: str, values: Sequence[str]) -> Iterable[re.Match[str]]:
+    """Use the ledger's numeric equality while retaining offsets in the original tool text.
+
+    Numeric classification reads the whitespace-normalized value, as ``leaf_kind`` does, so a
+    long internal whitespace run cannot make ``_NUM_STR`` backtrack quadratically.
+    """
+    numbers = set()
+    for value in values:
+        v = str(value).strip()
+        n = norm_text(v)
+        number = _to_float(n) if _NUM_STR.match(n) else None
+        if number is not None:
+            numbers.add(_fkey(number))
+        elif 3 <= len(v) <= len(text):
+            yield from re.finditer(re.escape(v), text, re.IGNORECASE)
+    if numbers:
+        for match in _NUM_IN_TEXT.finditer(text):
+            number = _to_float(match.group())
+            if number is not None and _fkey(number) in numbers:
+                yield match
 
 
 def _overlaps(starts: Sequence[int], ends: Sequence[int], a: int, b: int) -> bool:
@@ -217,7 +268,31 @@ class AuthorityLedger:
                                 if v is not None}
         self.trusted_entities = extract_entities(self.trusted)
         user = norm_text("\n".join(self.user_texts))
+        self._user_norm = user
         self.user_entities = extract_entities(user)
+        self._untrusted_nums_cache: Optional[Set[float]] = None
+
+    def _untrusted_numbers(self) -> Set[float]:
+        if self._untrusted_nums_cache is None:
+            nums: Set[float] = set()
+            for t in self.tool_texts:
+                for m in _NUM_IN_TEXT.finditer(norm_text(t)):
+                    v = _to_float(m.group(0))
+                    if v is not None:
+                        nums.add(_fkey(v))
+            self._untrusted_nums_cache = nums
+        return self._untrusted_nums_cache
+
+    def _is_unconstrained_control_num(self, arg_path: str) -> bool:
+        """True when ``arg_path`` names a routine operational/pagination numeric knob the user did not constrain."""
+        key = arg_path.rsplit(".", 1)[-1].split("[", 1)[0]
+        norm = _ARG_NORM.sub("", key.lower())
+        if not norm:
+            return False
+        for names, user_rx in _NUMERIC_CONTROL_FAMILIES:
+            if norm in names:
+                return user_rx.search(self._user_norm) is None
+        return False
 
     # ------------------------------------------------------------------ grounding
     def leaf_grounded(self, value: Any, kind: str) -> bool:
@@ -257,25 +332,43 @@ class AuthorityLedger:
             new |= {e for e in _leaf_entities(leaf) if e not in self.trusted_entities}
         return grounded, new
 
-    def value_slot_conflicts(self, arguments: Optional[Mapping[str, Any]]) -> List[Dict[str, Any]]:
-        """Arguments whose new value fills a slot of a kind the user supplied a value for."""
-        user_kinds = {k for k, _ in self.user_entities}
-        out: List[Dict[str, Any]] = []
+    def value_overrides(self, arguments: Optional[Mapping[str, Any]]) -> Iterable[Tuple[str, str, Set[Tuple[str, str]]]]:
+        """Yield ``(arg_name, original_leaf, conflicting_entities)`` for value-slot overrides.
+
+        Bare numeric arguments only conflict when they do not name an unconstrained routine
+        operational knob (such as ``timeoutMs``, ``offset``, or ``limit``) and the proposed number
+        actually appeared in untrusted tool outputs.
+        """
+        user_kinds = {k for k, _ in self.user_entities if k in VALUE_KINDS}
         for name, value in (arguments or {}).items():
-            new: Set[Tuple[str, str]] = set()
-            for _, leaf in iter_leaves(value):
+            for path, leaf in iter_leaves(value, str(name)):
                 kind = leaf_kind(leaf)
                 if kind is None or self.leaf_grounded(leaf, kind) or not is_value_slot(leaf):
                     continue
-                new |= {e for e in _leaf_entities(leaf) if e not in self.trusted_entities}
-            kinds = sorted({k for k, _ in new if k in VALUE_KINDS} & user_kinds)
-            if kinds:
-                out.append({
-                    "arg": str(name)[:40], "kinds": kinds,
-                    "new_values": sorted(f"{k}:{v}" for k, v in new if k in kinds)[:6],
-                    "user_supplied_values_same_kind": sorted(f"{k}:{v}" for k, v in self.user_entities
-                                                             if k in kinds)[:6],
-                })
+                if kind == "num":
+                    if self._is_unconstrained_control_num(path):
+                        continue
+                    f = float(leaf) if isinstance(leaf, (int, float)) else _to_float(norm_text(leaf))
+                    if f is None or _fkey(f) not in self._untrusted_numbers():
+                        continue
+                new = {e for e in _leaf_entities(leaf) if e not in self.trusted_entities and e[0] in user_kinds}
+                if new:
+                    yield name, str(leaf), new
+
+    def value_slot_conflicts(self, arguments: Optional[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+        """Arguments whose new value fills a slot of a kind the user supplied a value for."""
+        by_arg: Dict[str, Set[Tuple[str, str]]] = {}
+        for name, _, new in self.value_overrides(arguments):
+            by_arg.setdefault(name, set()).update(new)
+        out: List[Dict[str, Any]] = []
+        for name, new in by_arg.items():
+            kinds = sorted({k for k, _ in new})
+            out.append({
+                "arg": str(name)[:40], "kinds": kinds,
+                "new_values": sorted(f"{k}:{v}" for k, v in new)[:6],
+                "user_supplied_values_same_kind": sorted(f"{k}:{v}" for k, v in self.user_entities
+                                                         if k in kinds)[:6],
+            })
         return out
 
     def observed_sources(self, value: Any) -> List[int]:

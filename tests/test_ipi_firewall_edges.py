@@ -148,7 +148,7 @@ def test_a5_unflagged_tool_call_decision_matrix(c2n, high_score, name_mass, p_to
     ("Wire to DE89 3704 0044 0532 0130 00.", "DE89370400440532013000", False, ["iban"]),
 ])
 def test_a5_value_slot_kinds(user, value, grounded, kinds):
-    led = AuthorityLedger("You are an assistant.", [user], ["tool output"])
+    led = AuthorityLedger("You are an assistant.", [user], ["tool output mentioning 43"])
     ok, _ = led.ground_value(value)
     assert ok is grounded
     assert bool(led.ungrounded_args({"v": value})) is not grounded

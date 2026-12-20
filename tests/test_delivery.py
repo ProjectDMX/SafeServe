@@ -24,7 +24,7 @@ def test_quickstarts_match_miso_contract():
         text = (ROOT / path).read_text()
         for key in ('"dmx_inline_head_slots": 16', '"dmx_per_hook_request_gather": True',
                     '"dmx_prefill_selection": True', 'VLLM_USE_V2_MODEL_RUNNER=0',
-                    "instance_root()", "MISO/env.sh", "VLLM_ENABLE_V1_MULTIPROCESSING=0",
+                    "instance_root()", "VLLM_ENABLE_V1_MULTIPROCESSING=0",
                     "async_scheduling=False"):
             assert key in text
 

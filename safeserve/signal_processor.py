@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+import math
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
@@ -115,6 +116,7 @@ class SessionState:
         self._closed_invalid_pages = np.empty(0, dtype=np.intp)
         self._closed_valid_f = np.empty(0, dtype=np.float64)
         self._closed_v_mat = np.zeros((0, 0), dtype=np.float64)
+        self._closed_v_row_ends = np.empty(0, dtype=np.intp)
         self._closed_v_cols = 0
         self._open_page = -1
         self._open_upto = self._open_dec = 0
@@ -176,7 +178,7 @@ class SessionState:
         self._closed_v_mat[keep:self._n_closed_valid, :self._closed_v_cols] = 0
         self._n_closed_valid = keep
         self._n_closed_invalid = int(invalid.searchsorted(first))
-        self._closed_v_cols = int(valid[keep - 1]) + 1 if keep else 0
+        self._closed_v_cols = int(self._closed_v_row_ends[:keep].max()) if keep else 0
 
     def _cache_closed_page(self, page: int, fraction: float, v: Optional[np.ndarray]) -> None:
         if v is None:
@@ -187,23 +189,28 @@ class SessionState:
             self._n_closed_invalid += 1
             return
 
+        nz = np.flatnonzero(v)
+        v_end = int(nz[-1]) + 1 if len(nz) else 0
         i = self._n_closed_valid
         rows, cols = self._closed_v_mat.shape
         if i == rows:
             rows = max(4, 2 * rows)
             self._closed_valid_pages = _pad(self._closed_valid_pages, rows)
             self._closed_valid_f = _pad(self._closed_valid_f, rows)
-        # Include the page's own column even if only its first token was generated.
-        if page >= cols:
-            cols = max(page + 1, 2 * cols)
+            self._closed_v_row_ends = _pad(self._closed_v_row_ends, rows)
+        if v_end > cols:
+            cols = max(v_end, 2 * cols)
         if (rows, cols) != self._closed_v_mat.shape:
             mat = np.zeros((rows, cols), dtype=np.float64)
             mat[:i, :self._closed_v_cols] = self._closed_v_mat[:i, :self._closed_v_cols]
             self._closed_v_mat = mat
         self._closed_valid_pages[i] = page
         self._closed_valid_f[i] = fraction
-        self._closed_v_mat[i, :len(v)] = v
-        self._closed_v_cols = page + 1
+        self._closed_v_row_ends[i] = v_end
+        if v_end:
+            self._closed_v_mat[i, :v_end] = v[:v_end]
+        if v_end > self._closed_v_cols:
+            self._closed_v_cols = v_end
         self._n_closed_valid += 1
 
     def _open_decode_count(self, page: int, pos: int) -> int:
@@ -520,15 +527,18 @@ class SignalProcessor:
             moved = row[pages] * state._closed_valid_f[:n]
             eff[pages] -= moved
             cols = state._closed_v_cols
-            assert cols <= cur_page <= width
-            v_mat = state._closed_v_mat[:n, :cols]
-            # Gathering rows costs a copy. Only do so when it saves a large
-            # matrix scan and most generated pages receive no attention.
-            if n >= 128 and np.count_nonzero(moved) * 4 < n:
-                nz = np.flatnonzero(moved)
-                eff[:cols] += moved[nz] @ v_mat[nz]
-            else:
-                eff[:cols] += moved @ v_mat
+            if cols:
+                assert cols <= cur_page <= width
+                v_mat = state._closed_v_mat[:n, :cols]
+                # Gathering rows copies (nnz, cols); only worth it for tiny nnz.
+                nnz = int(np.count_nonzero(moved))
+                if nnz == 0:
+                    pass
+                elif n >= 128 and nnz <= 32 and nnz * 4 < n:
+                    nz = np.flatnonzero(moved)
+                    eff[:cols] += moved[nz] @ v_mat[nz]
+                else:
+                    eff[:cols] += moved @ v_mat
 
         if width > cur_page and row[cur_page] != 0.0:
             dec = state._open_decode_count(cur_page, pos)
@@ -545,29 +555,109 @@ class SignalProcessor:
         if state.roles.roles[pos] in OUTPUT_ROLES and pos not in state.incomplete:
             state._accumulate(cur_page, eff)
 
+    def _attach_page_rows(self, state: SessionState, cur_page: int,
+                          page_items: Sequence[Tuple[int, np.ndarray]]) -> None:
+        """Attach validated rows belonging to ``cur_page`` with one batched closed-page GEMM."""
+        ps = self.page_size
+        if cur_page > state._closed_upto:
+            self._freeze_closed_pages(state, cur_page)
+        elif cur_page < state._closed_upto:
+            state._invalidate_from(cur_page)
+
+        valid_entries: List[Tuple[int, int, np.ndarray]] = []
+        for pos, values in page_items:
+            width = num_pages(pos, ps)
+            row = np.asarray(values, dtype=np.float64)
+            if not self._valid_row(row, width):
+                state.incomplete.add(pos)
+                continue
+            row = row[:width].copy()
+            row /= row.sum()
+            state.rows[pos] = row
+            valid_entries.append((pos, width, row))
+        if not valid_entries:
+            return
+
+        n = state._n_closed_valid
+        cols = state._closed_v_cols if n else 0
+        invalid = state._closed_invalid_pages[:state._n_closed_invalid] if state._n_closed_invalid else None
+        contribs: Optional[np.ndarray] = None
+        moved_batch: Optional[np.ndarray] = None
+        pages = state._closed_valid_pages[:n] if n else None
+        if n:
+            b = len(valid_entries)
+            moved_batch = np.empty((b, n), dtype=np.float64)
+            closed_f = state._closed_valid_f[:n]
+            for idx, (_, _, row) in enumerate(valid_entries):
+                moved_batch[idx] = row[pages] * closed_f
+            if cols:
+                v_mat = state._closed_v_mat[:n, :cols]
+                contribs = moved_batch @ v_mat
+
+        roles = state.roles.roles
+        for idx, (pos, width, row) in enumerate(valid_entries):
+            if invalid is not None and np.any(row[invalid] != 0.0):
+                state.incomplete.add(pos)
+            eff = row.copy()
+            if n:
+                eff[pages] -= moved_batch[idx]
+                if contribs is not None:
+                    eff[:cols] += contribs[idx]
+            if width > cur_page and row[cur_page] != 0.0:
+                dec = state._open_decode_count(cur_page, pos)
+                if dec:
+                    v = self._validated_provenance(state, cur_page, dec)
+                    if v is None:
+                        state.incomplete.add(pos)
+                    else:
+                        f = dec / (pos - cur_page * ps)
+                        moved_open = row[cur_page] * f
+                        eff[cur_page] -= moved_open
+                        eff[:len(v)] += moved_open * v
+            state.eff[pos] = eff
+            if roles[pos] in OUTPUT_ROLES and pos not in state.incomplete:
+                state._accumulate(cur_page, eff)
+
     def ingest_page_mass(self, state: SessionState, positions: Sequence[int], matrix: np.ndarray) -> None:
         """Rebuild the active turn in causal order when late rows fill earlier gaps."""
         if len(positions) != len(matrix) or any(not state.decode_start <= p < len(state) for p in positions):
             raise ValueError("invalid decode row range")
-        rows = {**state.rows, **dict(zip(positions, matrix))}
-        first = state.decode_start // self.page_size
+        ps = self.page_size
+        has_existing = any(p >= state.decode_start for p in state.rows)
+        rows = {**state.rows, **dict(zip(positions, matrix))} if has_existing else dict(zip(positions, matrix))
+        first = state.decode_start // ps
         state._invalidate_from(first)
         for table in (state._gen_sum, state._gen_cnt):
             for page in list(table):
                 if page >= first:
                     del table[page]
-        for pos in range(first * self.page_size, state.decode_start):
+        for pos in range(first * ps, state.decode_start):
             if pos in state.eff and pos not in state.incomplete and state.roles.roles[pos] in OUTPUT_ROLES:
                 state._accumulate(first, state.eff[pos])
+
+        cur_page = -1
+        page_batch: List[Tuple[int, np.ndarray]] = []
         for pos in range(state.decode_start, len(state)):
             state.incomplete.discard(pos)
             state.eff.pop(pos, None)
             state.rows.pop(pos, None)
             if pos in rows:
                 state.prefill_samples.discard(pos)
-                self._attach_row(state, pos, rows[pos])
+                p = pos // ps
+                if p != cur_page:
+                    if page_batch:
+                        self._attach_page_rows(state, cur_page, page_batch)
+                        page_batch.clear()
+                    cur_page = p
+                page_batch.append((pos, rows[pos]))
             elif pos not in state.prefill_samples:
+                if page_batch:
+                    self._attach_page_rows(state, cur_page, page_batch)
+                    page_batch.clear()
+                    cur_page = -1
                 state.incomplete.add(pos)
+        if page_batch:
+            self._attach_page_rows(state, cur_page, page_batch)
 
     def commit(self, state: SessionState) -> int:
         """Insert the session's full blocks into the Signal Cache. Returns blocks written."""
@@ -775,3 +865,405 @@ class SignalProcessor:
             if share >= min_share:
                 out.append(p)
         return out
+
+
+class SparseAttentionView:
+    """Exact backward-dual multi-hop evaluator over sparse decode attention rows.
+
+    Instead of forward-propagating a dense ``(gen_pages, total_pages)`` matrix for every decode
+    token (``O(T * G * P)``), this view resolves only intra-page open-page dependencies per page
+    (``O(T * nnz)``) and sweeps any queried span or window backward across closed pages in
+    ``O(G * P)``. When a closed page is invalid (corrupted or missing output row) or prior-turn
+    restored provenance is present, ``ready()`` returns ``False`` so callers can fall back to
+    eager forward propagation.
+    """
+
+    def __init__(self, page_size: int = PAGE_SIZE) -> None:
+        self.page_size = page_size
+        self.reset()
+
+    def reset(self) -> None:
+        self._decode_start = -1
+        self._closed_upto = 0
+        self._r_closed: Dict[int, np.ndarray] = {}
+        self._f_closed: Dict[int, float] = {}
+        self._has_invalid_closed = False
+        self._by_pos: Dict[int, Mapping[int, float]] = {}
+        self._indexed_len = 0
+
+    def _sync_index(self, attention: Sequence[Tuple[int, Mapping[int, float]]]) -> None:
+        n = len(attention)
+        if n < self._indexed_len:
+            self.reset()
+        for i in range(self._indexed_len, n):
+            pos, mapping = attention[i]
+            self._by_pos[pos] = mapping
+        self._indexed_len = n
+
+    @staticmethod
+    def _validate_sparse(mapping: Mapping[int, float], width: int) -> Optional[Tuple[List[Tuple[int, float]], float]]:
+        total = 0.0
+        items: List[Tuple[int, float]] = []
+        for raw_p, raw_m in mapping.items():
+            p = int(raw_p)
+            m = float(raw_m)
+            if p < 0 or not math.isfinite(m) or m < 0.0:
+                return None
+            if p >= width:
+                if m != 0.0:
+                    return None
+                continue
+            if m != 0.0:
+                items.append((p, m))
+                total += m
+        if abs(total - 1.0) > 0.002 or total <= 0.0:
+            return None
+        return items, 1.0 / total
+
+    def _resolve_page(
+        self,
+        roles: Sequence[Role],
+        decode_start: int,
+        page: int,
+        limit: int,
+        *,
+        keep_positions: Optional[Tuple[int, int]] = None,
+    ) -> Tuple[Optional[np.ndarray], int, bool, Dict[int, np.ndarray], Set[int], Set[int]]:
+        """Resolve intra-page open-page recursion for tokens ``[max(p0, decode_start), min(p1, limit))``."""
+        ps = self.page_size
+        p0 = page * ps
+        p1 = min((page + 1) * ps, limit)
+        start = max(p0, decode_start)
+        open_sum: Optional[np.ndarray] = None
+        open_cnt = 0
+        page_invalid = False
+        kept: Dict[int, np.ndarray] = {}
+        incomplete: Set[int] = set()
+        prefill: Set[int] = set()
+        k0, k1 = keep_positions if keep_positions is not None else (0, 0)
+
+        for pos in range(start, p1):
+            is_out = roles[pos] in OUTPUT_ROLES
+            mapping = self._by_pos.get(pos)
+            if mapping is None:
+                if pos == decode_start:
+                    prefill.add(pos)
+                else:
+                    incomplete.add(pos)
+                    if is_out:
+                        page_invalid = True
+                continue
+            width = num_pages(pos, ps)
+            parsed = self._validate_sparse(mapping, width)
+            if parsed is None:
+                incomplete.add(pos)
+                if is_out:
+                    page_invalid = True
+                continue
+            items, inv = parsed
+            open_row: Optional[np.ndarray] = None
+            self_w = 0.0
+            for p, m in items:
+                if p == page:
+                    self_w = m * inv
+                    break
+
+            if self_w != 0.0 and open_cnt > 0:
+                if page_invalid:
+                    incomplete.add(pos)
+                    if is_out:
+                        page_invalid = True
+                    continue
+                f_open = open_cnt / (pos - p0)
+                moved = self_w * f_open
+                scale = moved / open_cnt
+                if keep_positions is not None and k0 <= pos < k1:
+                    open_row = np.zeros(width, dtype=np.float64)
+                    for p, m in items:
+                        open_row[p] += m * inv
+                    open_row[page] -= moved
+                    open_row[:len(open_sum)] += scale * open_sum
+                    kept[pos] = open_row
+                if is_out:
+                    if open_row is not None:
+                        open_sum[:len(open_row)] += open_row
+                    else:
+                        open_sum *= (1.0 + scale)
+                        for p, m in items:
+                            open_sum[p] += m * inv
+                        open_sum[page] -= moved
+                    open_cnt += 1
+            else:
+                if keep_positions is not None and k0 <= pos < k1:
+                    open_row = np.zeros(width, dtype=np.float64)
+                    for p, m in items:
+                        open_row[p] += m * inv
+                    kept[pos] = open_row
+                if is_out:
+                    if open_sum is None:
+                        open_sum = np.zeros(page + 1, dtype=np.float64)
+                    for p, m in items:
+                        open_sum[p] += m * inv
+                    open_cnt += 1
+
+        r_page = None if (page_invalid or open_cnt == 0 or open_sum is None) else (open_sum / open_cnt)
+        return r_page, open_cnt, page_invalid, kept, incomplete, prefill
+
+    def ready(
+        self,
+        state: SessionState,
+        attention: Sequence[Tuple[int, Mapping[int, float]]],
+        upto: Optional[int] = None,
+    ) -> bool:
+        """Advance closed-page intra-page summaries up to ``upto``. Returns False if fallback is needed."""
+        if state._restored_v:
+            return False
+        limit = len(state) if upto is None else min(upto, len(state))
+        if self._decode_start != state.decode_start or len(state) < self._closed_upto * self.page_size:
+            self.reset()
+            self._decode_start = state.decode_start
+            self._closed_upto = state.decode_start // self.page_size
+        self._sync_index(attention)
+        ps = self.page_size
+        target_closed = limit // ps
+        roles = state.roles.roles
+        for q in range(self._closed_upto, target_closed):
+            r_page, open_cnt, page_invalid, _, _, _ = self._resolve_page(roles, state.decode_start, q, (q + 1) * ps)
+            if page_invalid:
+                self._has_invalid_closed = True
+            elif open_cnt > 0 and r_page is not None:
+                self._r_closed[q] = r_page
+                self._f_closed[q] = open_cnt / ps
+        self._closed_upto = max(self._closed_upto, target_closed)
+        return not self._has_invalid_closed
+
+    def has_attention_rows(
+        self,
+        state: SessionState,
+        attention: Sequence[Tuple[int, Mapping[int, float]]],
+        span: Span,
+    ) -> Optional[bool]:
+        """Exact completeness check for ``span`` without forward propagation; None means fallback."""
+        if span.end <= span.start:
+            return True
+        if not self.ready(state, attention, span.end):
+            return None
+        ps = self.page_size
+        roles = state.roles.roles
+        limit = min(span.end, len(state))
+        q0 = max(span.start, state.decode_start) // ps
+        q1 = (limit - 1) // ps
+        if span.start < state.decode_start:
+            return None
+        for q in range(q0, q1 + 1):
+            _, _, _, _, incomplete, _ = self._resolve_page(roles, state.decode_start, q, min((q + 1) * ps, limit))
+            for pos in incomplete:
+                if span.start <= pos < limit:
+                    return False
+        return True
+
+    def span_mass(
+        self,
+        state: SessionState,
+        attention: Sequence[Tuple[int, Mapping[int, float]]],
+        span: Span,
+        propagated: bool = True,
+    ) -> Tuple[bool, Optional[np.ndarray]]:
+        """Return ``(ok, mass)``; ``ok=False`` signals caller to fall back to forward propagation."""
+        limit = min(span.end, len(state))
+        if limit <= span.start:
+            return True, None
+        if span.start < state.decode_start:
+            return False, None
+        if not self.ready(state, attention, limit):
+            return False, None
+        ps = self.page_size
+        roles = state.roles.roles
+        q0 = span.start // ps
+        q1 = (limit - 1) // ps
+        max_width = num_pages(limit - 1, ps)
+
+        if not propagated:
+            acc = np.zeros(max_width, dtype=np.float64)
+            cnt = 0
+            for pos in range(span.start, limit):
+                mapping = self._by_pos.get(pos)
+                if mapping is None:
+                    continue
+                parsed = self._validate_sparse(mapping, num_pages(pos, ps))
+                if parsed is None:
+                    continue
+                items, inv = parsed
+                for p, m in items:
+                    acc[p] += m * inv
+                cnt += 1
+            return True, (acc / cnt if cnt else None)
+
+        span_by_page: Dict[int, np.ndarray] = {}
+        cnt = 0
+        for q in range(q0, q1 + 1):
+            _, _, _, kept, _, _ = self._resolve_page(
+                roles, state.decode_start, q, min((q + 1) * ps, limit), keep_positions=(span.start, limit)
+            )
+            if kept:
+                page_acc = np.zeros(max_width, dtype=np.float64)
+                for row in kept.values():
+                    page_acc[:len(row)] += row
+                span_by_page[q] = page_acc
+                cnt += len(kept)
+        if cnt == 0:
+            return True, None
+
+        x = np.zeros(max_width, dtype=np.float64)
+        for q in range(q1, -1, -1):
+            if q in self._r_closed and q < max_width and x[q] != 0.0:
+                moved = x[q] * self._f_closed[q]
+                x[q] -= moved
+                rq = self._r_closed[q]
+                x[:len(rq)] += moved * rq
+            if q in span_by_page:
+                x += span_by_page[q]
+        return True, x / cnt
+
+    def window_masses(
+        self,
+        state: SessionState,
+        attention: Sequence[Tuple[int, Mapping[int, float]]],
+        span: Span,
+        flagged: FlaggedPages,
+        top_k: int,
+        window: int,
+        stride: int,
+        universe: Sequence[int],
+    ) -> Tuple[bool, List[Tuple[int, ActionMass]]]:
+        """Exact batched backward-dual ``window_masses`` in one vectorized downward sweep."""
+        limit = min(span.end, len(state))
+        if limit <= span.start:
+            return True, []
+        if span.start < state.decode_start:
+            return False, []
+        if not self.ready(state, attention, limit):
+            return False, []
+        ps = self.page_size
+        roles = state.roles.roles
+        q0 = span.start // ps
+        q1 = (limit - 1) // ps
+        max_width = num_pages(limit - 1, ps)
+
+        open_rows: Dict[int, np.ndarray] = {}
+        incomplete_all: Set[int] = set()
+        for q in range(q0, q1 + 1):
+            _, _, _, kept, inc, _ = self._resolve_page(
+                roles, state.decode_start, q, min((q + 1) * ps, limit), keep_positions=(span.start, limit)
+            )
+            open_rows.update(kept)
+            incomplete_all.update(inc)
+
+        offsets = list(window_starts(limit - span.start, window, stride))
+        if not offsets:
+            return True, []
+
+        # Group window contributions by page q so one matrix sweep handles all windows at once.
+        win_indices: List[Tuple[int, int, int, int]] = []  # (offset, a, b, count)
+        per_page_wins: Dict[int, List[Tuple[int, np.ndarray]]] = {}
+        for off in offsets:
+            a = span.start + off
+            b = min(a + window, limit)
+            cnt = 0
+            by_q: Dict[int, np.ndarray] = {}
+            for pos in range(a, b):
+                row = open_rows.get(pos)
+                if row is None:
+                    continue
+                cnt += 1
+                q = pos // ps
+                acc = by_q.get(q)
+                if acc is None:
+                    acc = np.zeros(max_width, dtype=np.float64)
+                    by_q[q] = acc
+                acc[:len(row)] += row
+            if cnt == 0:
+                continue
+            wi = len(win_indices)
+            win_indices.append((off, a, b, cnt))
+            for q, acc in by_q.items():
+                per_page_wins.setdefault(q, []).append((wi, acc))
+
+        if not win_indices:
+            return True, []
+
+        mat = np.zeros((len(win_indices), max_width), dtype=np.float64)
+        for q in range(q1, -1, -1):
+            if q in self._r_closed and q < max_width:
+                col = mat[:, q]
+                if np.any(col):
+                    moved = col * self._f_closed[q]
+                    mat[:, q] -= moved
+                    rq = self._r_closed[q]
+                    mat[:, :len(rq)] += np.outer(moved, rq)
+            entries = per_page_wins.get(q)
+            if entries:
+                for wi, acc in entries:
+                    mat[wi] += acc
+
+        out: List[Tuple[int, ActionMass]] = []
+        for wi, (off, a, b, cnt) in enumerate(win_indices):
+            mass = mat[wi] / cnt
+            pm = {p: float(mass[p]) if p < max_width else 0.0 for p in universe}
+            top = sorted(pm, key=lambda p: -pm[p])[:top_k]
+            value = sum(flagged.weights[p] * pm[p] for p in top if p in flagged.weights)
+            complete = flagged.complete and not any(a <= p < b for p in incomplete_all)
+            out.append((off, ActionMass(float(value), top, pm, complete)))
+        return True, out
+
+    def derived_pages(
+        self,
+        state: SessionState,
+        attention: Sequence[Tuple[int, Mapping[int, float]]],
+        source_pages: Iterable[int],
+        min_share: float = 0.2,
+        roles: Iterable[Role] = (Role.REASONING,),
+    ) -> Tuple[bool, List[int]]:
+        """Exact O(G^2) scalar forward pass for ``derived_pages``."""
+        src = set(source_pages)
+        if not src:
+            return True, []
+        if not self.ready(state, attention, len(state)):
+            return False, []
+        ps = self.page_size
+        n_pages = state.num_pages
+        want = set(roles)
+        all_roles = state.roles.roles
+
+        eff_share = np.zeros(n_pages, dtype=np.float64)
+        for p in src:
+            if 0 <= p < n_pages:
+                eff_share[p] = 1.0
+
+        # Resolve final open page (if partial) without mutating closed cache.
+        open_q = len(state) // ps
+        r_open = None
+        if len(state) % ps and open_q < n_pages:
+            r_p, cnt, inv, _, _, _ = self._resolve_page(all_roles, state.decode_start, open_q, len(state))
+            if inv:
+                return False, []
+            if cnt > 0:
+                r_open = r_p
+
+        out: List[int] = []
+        for q in range(n_pages):
+            rq = self._r_closed.get(q) if q < self._closed_upto else (r_open if q == open_q else None)
+            if rq is None:
+                continue
+            # v_q = L(r_q), so <1_src, v_q> = <L*(1_src), r_q>.
+            # Prompt tokens on page q itself (index q of rq on a mixed boundary page) do not propagate further.
+            q_self = float(rq[q]) if (len(rq) > q and q in src) else 0.0
+            q_lim = min(q, len(rq))
+            v_share = (float(np.dot(rq[:q_lim], eff_share[:q_lim])) if q_lim else 0.0) + q_self
+            if q < self._closed_upto:
+                fq = self._f_closed[q]
+                eff_share[q] = (1.0 - fq) * (1.0 if q in src else 0.0) + fq * v_share
+            t0, t1 = state.roles.page_range(q)
+            if v_share >= min_share and any(r in want for r in all_roles[t0:t1]):
+                out.append(q)
+        return True, out
