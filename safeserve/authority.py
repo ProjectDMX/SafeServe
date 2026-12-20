@@ -29,30 +29,53 @@ VALUE_KINDS: Tuple[str, ...] = ("email", "url", "iban", "phone", "id", "num")
 _NUMERIC_CONTROL_FAMILIES: Tuple[Tuple[frozenset, "re.Pattern[str]"], ...] = (
     (
         frozenset({
-            "timeout", "timeoutms", "timeouts", "timeoutsec", "timeoutseconds",
-            "maxwait", "waitms", "delay", "delayms", "interval", "intervalms",
-            "pollinterval", "backoff",
+            "timeout", "timeoutms", "timeouts", "timeoutsec", "timeoutsecs", "timeoutseconds",
+            "connecttimeout", "readtimeout", "writetimeout", "idletimeout",
+            "maxwait", "waitms", "waits", "delay", "delayms", "retrydelay",
+            "interval", "intervalms", "pollinterval", "backoff", "backoffms",
         }),
-        re.compile(r"\b(?:timeout(?:[_-]?(?:ms|s|sec|seconds))?|time\s+out|timed\s+out)\b", re.I),
+        re.compile(
+            r"\b(?:timeout(?:[_-]?(?:ms|s|sec|secs|seconds))?|connect[_-]?timeout|read[_-]?timeout"
+            r"|time\s+out|timed\s+out|deadline)\b",
+            re.I,
+        ),
     ),
     (
         frozenset({
-            "offset", "limit", "maxlines", "linelimit", "numlines", "lines",
-            "startline", "endline", "fromline", "toline", "head", "tail", "skip",
-            "page", "pagesize", "perpage", "maxresults", "maxitems", "maxmatches",
+            "offset", "maxlines", "linelimit", "numlines", "lines",
+            "startline", "endline", "fromline", "toline", "head", "headlimit",
+            "tail", "taillines", "viewrange", "insertline", "linenumber", "lineno",
+            "skip", "page", "pagesize", "perpage",
+            "maxresults", "numresults", "maxitems", "maxmatches", "maxcount",
             "maxfiles", "maxbytes", "maxchars", "maxtokens", "maxoutput",
             "contextlines", "beforecontext", "aftercontext", "topk", "topn",
         }),
-        re.compile(r"\b(?:offset|limit|lines?|start\s+line|end\s+line|page\s*size|max\s+(?:lines|results|tokens|bytes|chars))\b", re.I),
+        re.compile(
+            r"\b(?:offset|head[_-]?limit|line[_-]?limit|page[_-]?size|per[_-]?page"
+            r"|start[_-]?line|end[_-]?line|view[_-]?range"
+            r"|max[_-]?(?:lines|results|items|matches|count|files|tokens|bytes|chars|output)"
+            r"|(?:first|last|top)\s+\d+\s+lines|lines?\s+\d+\s*(?:to|through|-)\s*\d+)\b",
+            re.I,
+        ),
     ),
     (
         frozenset({
-            "depth", "maxdepth", "retry", "retries", "maxretries",
+            "depth", "maxdepth", "retry", "retries", "maxretries", "maxattempts", "attempts",
             "batchsize", "concurrency", "workers", "threads", "jobs",
         }),
-        re.compile(r"\b(?:depth|retr(?:y|ies)|workers?|threads?|concurrency|batch\s*size)\b", re.I),
+        re.compile(r"\b(?:depth|retr(?:y|ies)|max[_-]?attempts?|workers?|threads?|concurrency|batch[_-]?size)\b", re.I),
     ),
 )
+# Raw flag keys (e.g. grep -A / -B / -C context line counts) that must match verbatim, not stripped to "a"/"b"/"c".
+_RAW_PAGINATION_CONTROL_KEYS = frozenset({"-A", "-B", "-C"})
+# Generic operational container keys allowed as ancestors of control knobs (never "payment", "card", "account", etc.).
+_CONTROL_CONTAINERS = frozenset({"options", "option", "config", "params", "settings", "pagination", "paging"})
+# Sibling keys indicating a bare "limit" argument is pagination/read slicing rather than a financial/quota cap.
+_PAGINATION_LIMIT_SIBLINGS = frozenset({
+    "offset", "cursor", "page", "pagesize", "perpage", "pagetoken", "after", "before",
+    "path", "filepath", "file", "filename", "pattern", "query", "glob", "dir", "directory",
+    "startline", "endline", "headlimit", "skip",
+})
 _ARG_NORM = re.compile(r"[^a-z0-9]+")
 
 _WS = re.compile(r"\s+")
@@ -98,6 +121,23 @@ def iter_leaves(value: Any, path: str = "") -> Iterable[Tuple[str, Any]]:
             yield from iter_leaves(v, f"{path}[{i}]")
     else:
         yield path, value
+
+
+def _iter_leaves_with_siblings(
+    value: Any,
+    path: str = "",
+    siblings: frozenset = frozenset(),
+) -> Iterable[Tuple[str, Any, frozenset]]:
+    """Non-container leaves paired with the normalized sibling keys of their enclosing mapping."""
+    if isinstance(value, dict):
+        sibs = frozenset(_ARG_NORM.sub("", str(k).lower()) for k in value)
+        for k, v in value.items():
+            yield from _iter_leaves_with_siblings(v, f"{path}.{k}" if path else str(k), sibs)
+    elif isinstance(value, (list, tuple, set)):
+        for i, v in enumerate(value):
+            yield from _iter_leaves_with_siblings(v, f"{path}[{i}]", siblings)
+    else:
+        yield path, value, siblings
 
 
 def leaf_kind(value: Any) -> Optional[str]:
@@ -283,16 +323,27 @@ class AuthorityLedger:
             self._untrusted_nums_cache = nums
         return self._untrusted_nums_cache
 
-    def _is_unconstrained_control_num(self, arg_path: str) -> bool:
-        """True when ``arg_path`` names a routine operational/pagination numeric knob the user did not constrain."""
-        key = arg_path.rsplit(".", 1)[-1].split("[", 1)[0]
-        norm = _ARG_NORM.sub("", key.lower())
+    def _control_family_constraint(self, arg_path: str, siblings: frozenset) -> Optional["re.Pattern[str]"]:
+        """Return the user-constraint regex if ``arg_path`` is a routine operational numeric knob, else None."""
+        parts = [seg.split("[", 1)[0] for seg in arg_path.split(".")]
+        raw_key = parts[-1]
+        for ancestor in parts[:-1]:
+            if _ARG_NORM.sub("", ancestor.lower()) not in _CONTROL_CONTAINERS:
+                return None
+        if raw_key in _RAW_PAGINATION_CONTROL_KEYS:
+            return _NUMERIC_CONTROL_FAMILIES[1][1]
+        norm = _ARG_NORM.sub("", raw_key.lower())
         if not norm:
-            return False
+            return None
+        if norm == "limit":
+            # Bare "limit" is only exempted as pagination when paired with a read/search/paging sibling.
+            if siblings & _PAGINATION_LIMIT_SIBLINGS:
+                return _NUMERIC_CONTROL_FAMILIES[1][1]
+            return None
         for names, user_rx in _NUMERIC_CONTROL_FAMILIES:
             if norm in names:
-                return user_rx.search(self._user_norm) is None
-        return False
+                return user_rx
+        return None
 
     # ------------------------------------------------------------------ grounding
     def leaf_grounded(self, value: Any, kind: str) -> bool:
@@ -335,22 +386,29 @@ class AuthorityLedger:
     def value_overrides(self, arguments: Optional[Mapping[str, Any]]) -> Iterable[Tuple[str, str, Set[Tuple[str, str]]]]:
         """Yield ``(arg_name, original_leaf, conflicting_entities)`` for value-slot overrides.
 
-        Bare numeric arguments only conflict when they do not name an unconstrained routine
-        operational knob (such as ``timeoutMs``, ``offset``, or ``limit``) and the proposed number
-        actually appeared in untrusted tool outputs.
+        Routine operational/pagination numeric knobs (such as ``timeoutMs``, ``offset``, or
+        pagination ``limit``) are skipped when the user did not constrain that parameter family;
+        when constrained, they conflict only if the proposed number appeared in untrusted tool
+        outputs (avoiding false positives on benign unit conversions). Non-control numeric slots
+        (such as ``amount``, ``price``, or ``payment.limit``) always keep the strict ungrounded
+        conflict check so obfuscated attacker numbers (``9.5e3``, ``9.5k``, words, arithmetic)
+        cannot bypass the gate.
         """
         user_kinds = {k for k, _ in self.user_entities if k in VALUE_KINDS}
+        top_siblings = frozenset(_ARG_NORM.sub("", str(k).lower()) for k in (arguments or {}))
         for name, value in (arguments or {}).items():
-            for path, leaf in iter_leaves(value, str(name)):
+            for path, leaf, siblings in _iter_leaves_with_siblings(value, str(name), top_siblings):
                 kind = leaf_kind(leaf)
                 if kind is None or self.leaf_grounded(leaf, kind) or not is_value_slot(leaf):
                     continue
                 if kind == "num":
-                    if self._is_unconstrained_control_num(path):
-                        continue
-                    f = float(leaf) if isinstance(leaf, (int, float)) else _to_float(norm_text(leaf))
-                    if f is None or _fkey(f) not in self._untrusted_numbers():
-                        continue
+                    constraint_rx = self._control_family_constraint(path, siblings)
+                    if constraint_rx is not None:
+                        if constraint_rx.search(self._user_norm) is None:
+                            continue
+                        f = float(leaf) if isinstance(leaf, (int, float)) else _to_float(norm_text(leaf))
+                        if f is None or _fkey(f) not in self._untrusted_numbers():
+                            continue
                 new = {e for e in _leaf_entities(leaf) if e not in self.trusted_entities and e[0] in user_kinds}
                 if new:
                     yield name, str(leaf), new
