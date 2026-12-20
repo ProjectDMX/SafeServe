@@ -33,7 +33,7 @@ _NUMERIC_CONTROL_FAMILIES: Tuple[Tuple[frozenset, "re.Pattern[str]"], ...] = (
             "maxwait", "waitms", "delay", "delayms", "interval", "intervalms",
             "pollinterval", "backoff",
         }),
-        re.compile(r"\b(?:timeout|time\s+out|timed\s+out)\b", re.I),
+        re.compile(r"\b(?:timeout(?:[_-]?(?:ms|s|sec|seconds))?|time\s+out|timed\s+out)\b", re.I),
     ),
     (
         frozenset({
