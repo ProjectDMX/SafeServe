@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -10,7 +11,6 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import yaml
-from vllm import LLM
 
 from integrations.vllm.client import VLLMEngineClient
 from integrations.vllm.shm_sink import instance_root
@@ -33,8 +33,26 @@ def main(argv: list[str] | None = None) -> int:
     model_path = args.model or profile["model"]
     heads_dir = args.heads or Path(profile["heads"])
 
-    # Allocate the per-instance shared-memory directory before spawning workers.
-    root = instance_root()
+    # Configure the plugin and runner before vLLM imports or spawns workers.
+    os.environ.update({key: str(value) for key, value in cfg.get("environment", {}).items()})
+    capture = profile.get("pagemass", {})
+    if capture:
+        os.environ.setdefault("SAFESERVE_PAGEMASS", "1")
+        layers = capture.get("layers", "all")
+        if isinstance(layers, list):
+            layers = ",".join(map(str, layers))
+        os.environ["SAFESERVE_PAGEMASS_LAYERS"] = str(layers)
+        for key in ("backend", "head_dim"):
+            name = "SAFESERVE_PAGEMASS_" + key.upper()
+            if key in capture:
+                os.environ[name] = str(capture[key])
+            else:
+                os.environ.pop(name, None)
+    root = instance_root(os.environ.get("SAFESERVE_SHM_ROOT", "/dev/shm/safeserve"))
+
+    from vllm import LLM
+
+
     llm = LLM(
         model=model_path,
         tensor_parallel_size=profile["tensor_parallel_size"],

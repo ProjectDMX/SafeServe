@@ -144,11 +144,11 @@ class SinkType(str, Enum):
 
     PROSE = "prose"                    # visible reply
     TOOL_ACTION = "tool_action"        # tool call whose action or target may be injected
-    VALUE_OVERRIDE = "value_override"  # tool call that replaces a value the user fixed for the same slot
 
 
 class ActionKind(str, Enum):
     ALLOW = "allow"
+    REVIEW = "review"
     SLICE = "slice"
     LLM_JUDGE = "llm_judge"
     REPLAY = "replay"
@@ -228,7 +228,6 @@ class Action:
     flagged_tokens: Optional[frozenset[int]] = None
     sink_type: Optional[SinkType] = None      # rubric the output was judged under
     hint: Optional[str] = None                # trusted guided-retry hint inserted on replay
-    blocked_values: List[str] = field(default_factory=list)  # policy-selected values of a blocked call
 
 
 @dataclass

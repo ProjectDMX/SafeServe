@@ -19,7 +19,7 @@ model:
   heads: heads/flash-next-125b
 
 pagemass:
-  qsa_layers: [15, 19, 23]          # monitored QSA layers (SAFESERVE_QSA_LAYERS)
+  qsa_layers: [15, 19, 23]          # monitored QSA layers
   max_rows: 128
   max_pages: 2048                   # 32K tokens at 16 tokens per page
 
@@ -41,9 +41,3 @@ policy:                             # offline-calibrated on benign sessions (zer
   reply_window: 16
   reply_stride: 4
   reply_opening_tokens: 256
-
-environment:                        # read by integrations/bigrabbit/runtime_overlay.py
-  SAFESERVE_SERVE: "1"              # /v1/safeserve/* routes and streamed token IDs
-  SAFESERVE_PAGEMASS: "1"           # in-kernel QSA page-mass capture
-  SAFESERVE_QSA_LAYERS: "15,19,23"
-  SAFESERVE_MAX_PAGES: "2048"

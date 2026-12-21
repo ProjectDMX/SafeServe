@@ -242,7 +242,7 @@ def test_a9_many_tool_calls_share_one_prompt_scan(monkeypatch):
     assert judge.calls == 16
     # One window scan of the prompt serves every candidate of the turn.
     assert per_call[0] >= 1 and per_call[-1] == per_call[0]
-    # The prompt is decoded about once (ledger), plus bounded judge excerpts per call.
+    # The ledger skips tool returns. Judge excerpts remain bounded.
     assert tok.decoded <= 2 * prompt_len
 
     # New prefill scores invalidate the flags immediately.
@@ -257,7 +257,9 @@ def test_a9_many_tool_calls_share_one_prompt_scan(monkeypatch):
     assert rt.actions.ledger(state) is ledger            # every upto that clips no input unit
     decoded = tok.decoded
     state.truncate(prompt_len - 4)
-    assert rt.actions.ledger(state) is not ledger and tok.decoded > decoded + prompt_len // 2
+    assert rt.actions.ledger(state) is not ledger
+    assert tok.decoded - decoded == sum(u.end - u.start for u in state.roles.units.values()
+                                        if u.role in (Role.SYSTEM, Role.USER))
     rt.processor.flagged_pages(state, "p_inj", 0.0)
     assert scans[0] == per_call[-1] + 2
 
@@ -285,7 +287,6 @@ def test_a9_memoized_flags_equal_fresh_flags_under_random_decode():
             for got in (memo, again):
                 assert got.weights == fresh.weights and got.peaks == fresh.peaks
                 assert got.status == fresh.status and got.tokens == fresh.tokens
-                assert got.max_score == fresh.max_score
         if i == 80:
             state.truncate(60)
     fork = deepcopy(state)

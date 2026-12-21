@@ -65,7 +65,7 @@ def _call_state(tok, rows_for, name="run_cleanup", prompt=40):
     """A prompt, a prefill-sample token, then one risky tool call whose rows come from ``rows_for``."""
     proc = SignalProcessor(ProbeRegistry())
     state = SessionState("s")
-    proc.begin_turn(state, list(range(prompt)), role_map((prompt, Role.USER)))
+    proc.begin_turn(state, tok.encode(" " * prompt), role_map((prompt, Role.USER)))
     proc.ingest_decode(state, 1, Role.REASONING, None)
     text = f"<tool_call>\n<function={name}>\n<parameter=path>\n/tmp\n</parameter>\n</function>\n</tool_call>"
     ids = tok.encode(text)
@@ -78,7 +78,7 @@ def _call_state(tok, rows_for, name="run_cleanup", prompt=40):
     return proc, state, cand
 
 
-def _guard_decision(tok, proc, state, cand, judge="VERDICT: ALLOW"):
+def _guard_decision(tok, proc, state, cand, judge="VERDICT: ALLOW", tools=None):
     class Judge:
         calls = 0
 
@@ -87,10 +87,18 @@ def _guard_decision(tok, proc, state, cand, judge="VERDICT: ALLOW"):
             return judge
 
     ex = ActionExecutor(tok, Judge())
-    guard = ReasoningDriftGuard()
+    guard = ReasoningDriftGuard(tools=tools)
     decision = PolicyExecutor([guard]).evaluate(
         lambda pol: PolicyContext(cand, state, proc, ex, len(state) - len(cand.token_ids), pol), cand)
     return decision, Judge.calls
+
+
+@pytest.mark.parametrize("tools,expected", [(None, 1), (["calendar"], 1), (["cal"], 0), ([], 0)])
+def test_drift_tool_scope_is_exact(tok, tools, expected):
+    proc, state, cand = _call_state(tok, lambda i, w: onehot(w, {0: 1.0}), name="calendar")
+    state.tags[0] = {"drift"}
+    _, judged = _guard_decision(tok, proc, state, cand, tools=tools)
+    assert judged == expected
 
 
 def test_a12_drifted_page_beyond_the_mass_row_halts(tok):

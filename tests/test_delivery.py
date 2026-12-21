@@ -7,7 +7,7 @@ from types import SimpleNamespace as NS
 import numpy as np
 import pytest
 
-from integrations.bigrabbit import qsa_pagemass as Q, runtime_overlay as O
+from integrations.bigrabbit import qsa_pagemass as Q
 from integrations.bigrabbit.client import BigRabbitEngineClient
 from integrations.vllm.client import VLLMEngineClient
 from integrations.vllm import plugin as P, worker as W
@@ -138,23 +138,11 @@ def test_shm_exact_cleanup_and_instance_isolation(tmp_path, monkeypatch):
     sink.close()
 
 
-def test_owner_and_exact_id_required():
-    ov = O.Overlay()
-    ov.store.opt_in(42, "secret")
-    ov.store.record([(42, 1, np.ones(1))])
-    assert ov.pagemass_payload("other-user-42", owner="secret")[1] == 400
-    assert not ov.pagemass_payload("42", owner="wrong")[0]["found"]
-    assert not ov.store.unregister(42, "wrong")
-    assert ov.pagemass_payload("42", owner="secret")[0]["positions"] == [1]
-    assert ov.store.unregister(42, "secret")
-
-
 @pytest.mark.parametrize("fault", ["ok", "invalid", "missed", "version", "stale_cursor", "shed",
                                    "timeout", "wrong_id", "echo", "eof", "session", "incarnation", "absent_run"])
 def test_bigrabbit_completion_and_score_cursor(tok, fault):
     prompt = tok.encode("prompt")
     out = tok.encode("hello world")
-    ov = O.Overlay()
     calls = []
 
     class HTTP(_FakeHTTP):
@@ -168,7 +156,7 @@ def test_bigrabbit_completion_and_score_cursor(tok, fault):
                 data.pop()
             return hdrs, iter(data)
 
-    http = HTTP(ov, "8", out, [[], [(8, 1, np.array([1.]))]])
+    http = HTTP("8", out, [[], [(8, 1, np.array([1.]))]])
 
     def read(rid, *, after, final):
         assert final
@@ -201,7 +189,7 @@ def test_bigrabbit_completion_and_score_cursor(tok, fault):
     else:
         with pytest.raises((RuntimeError, TimeoutError)):
             client.generate(req)
-    assert http.calls[-1][0] == "DELETE" and not ov.store.is_opted(8)
+    assert http.calls[-1][0] == "DELETE" and http.owner is None
 
 
 def test_tp_remote_incomplete_suppresses_reduction():
@@ -333,44 +321,12 @@ def test_last_request_explicit_finalization_restores_timeout(failure):
     assert worker._dmx_finalize_drain_timeout_ms == 777
 
 
-def test_overlay_stale_device_counters_do_not_survive_opt_in(monkeypatch):
-    torch = pytest.importorskip("torch")
-    # Simulate a graph replay by writing CPU tensors inside the fake forward.
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    ov = O.Overlay(O.OverlayConfig(layers=(1, 2)))
-    be = ov.backend = NS(_ss_ws=NS(page_mass=torch.ones(1, 2)),
-                         _ss_hits=torch.zeros(2), _ss_epoch=torch.zeros(1),
-                         _ss_rows=torch.zeros(2), _ss_indices=[None, None])
-    finalized = []
-    monkeypatch.setattr(Q, "finalize_page_mass", lambda *args: finalized.append(True))
-
-    class Engine:
-        def compute_logits(self, batch):
-            if batch.capture:
-                be._ss_hits.add_(1)
-                be._ss_epoch.add_(2)
-                be._ss_rows.fill_(1)
-            return "logits"
-
-    ov.patch_engine(NS(Engine=Engine))
-    engine = Engine()
-    batch = NS(reqs=[NS(uid=7, device_len=3)], positions=torch.tensor([2]), is_decode_only=True, capture=True)
-    engine.compute_logits(batch)
-    ov.store.opt_in(7)
-    batch.capture = False
-    assert engine.compute_logits(batch) == "logits"
-    assert not finalized and not ov.store.snapshot(7)[0]
-    batch.capture = True
-    engine.compute_logits(batch)
-    assert finalized == [True] and ov.store.snapshot(7)[0] == [2]
-
-
 def test_both_clients_preserve_split_utf8(tmp_path, monkeypatch):
     from tests.test_fail_closed import ByteTokenizer
     tok = ByteTokenizer()
     ids = list("🧪".encode())
     request = GenerationRequest("s", [65], [Role.USER], ObservationPlan(0))
-    http = _FakeHTTP(O.Overlay(), "12", ids, [])
+    http = _FakeHTTP("12", ids, [])
     remote = BigRabbitEngineClient("http://engine", tok, http=http)
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     monkeypatch.setitem(sys.modules, "vllm", NS(SamplingParams=lambda **kw: kw))
@@ -535,7 +491,7 @@ def test_interrupted_completion_never_accepted(tmp_path, tok, monkeypatch, reaso
     worker = _FakeWorker(str(tmp_path))
     engine = Engine(worker, 1, tok.encode("looks fine"))
     local = _local_client(engine, worker, tok, tmp_path, monkeypatch)
-    remote = BigRabbitEngineClient("http://engine", tok, http=HTTP(O.Overlay(), "12", [], []))
+    remote = BigRabbitEngineClient("http://engine", tok, http=HTTP("12", [], []))
     for client in (local, remote):
         runtime = SafeServeRuntime(client, tok, enable_thinking=False)
         with pytest.raises(RuntimeError, match="interrupted"):

@@ -1,4 +1,5 @@
-"""CPU tests for the engine integrations: geometry, NumPy references, transport, overlay plumbing."""
+"""CPU tests for the engine integrations: geometry, NumPy references, transport."""
+import base64
 import importlib.util
 import json
 import os
@@ -12,7 +13,6 @@ import numpy as np
 import pytest
 
 from integrations.bigrabbit import qsa_pagemass as Q
-from integrations.bigrabbit import runtime_overlay as O
 from integrations.vllm import plugin as P
 from integrations.vllm.shm_sink import ShmReader, ShmSink
 from integrations.vllm import worker as W
@@ -42,6 +42,40 @@ def test_split_kv_geometry():
     assert P.head_norm(4, 12, 2) == 96
     assert P.stock_num_splits(work=200, sms=132, blocks=64) == 1
     assert 1 <= P.stock_num_splits(work=2, sms=132, blocks=64) <= 64
+
+
+@pytest.mark.parametrize("backend,layers,expected", [("dense", [1, 3], "1,3"), ("qsa", "all", "all")])
+def test_serve_vllm_applies_yaml_before_launch(tmp_path, monkeypatch, backend, layers, expected):
+    import yaml
+    from scripts import serve_vllm
+
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    capture = dict(backend=backend, layers=layers)
+    if backend == "dense":
+        capture["head_dim"] = 256
+    cfg = dict(environment={"SAFESERVE_SHM_ROOT": str(tmp_path), "SAFESERVE_PAGEMASS": 1,
+                            "SAFESERVE_PAGEMASS_EXT": "custom.so", "VLLM_ENABLE_V1_MULTIPROCESSING": 0},
+               models={"test": dict(model="model", heads="heads", tensor_parallel_size=1, pagemass=capture)})
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+
+    class Launched(Exception):
+        pass
+
+    def launch(**kwargs):
+        assert os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] == "0"
+        assert os.environ["SAFESERVE_PAGEMASS"] == "1"
+        assert os.environ["SAFESERVE_PAGEMASS_EXT"] == "custom.so"
+        assert os.environ["SAFESERVE_PAGEMASS_LAYERS"] == expected
+        assert os.environ["SAFESERVE_PAGEMASS_BACKEND"] == backend
+        assert os.environ.get("SAFESERVE_PAGEMASS_HEAD_DIM") == ("256" if backend == "dense" else None)
+        root = Path(os.environ["SAFESERVE_SHM_ROOT"])
+        assert root.is_dir() and root.parent == tmp_path
+        raise Launched
+
+    monkeypatch.setitem(sys.modules, "vllm", types.SimpleNamespace(LLM=launch))
+    with pytest.raises(Launched):
+        serve_vllm.main(["--config", str(path), "--profile", "test"])
 
 
 def test_resolve_layers():
@@ -404,129 +438,14 @@ def test_qsa_triton_kernel_in_interpreter():
     assert float(err) < 1e-6 and bitwise == "True"
 
 
-# ---------------------------------------------------------------------- BigRabbit overlay
-def test_pagemass_store_opt_in_eviction_and_ttl():
-    now = [0.0]
-    store = O.PageMassStore(max_requests=2, ttl_s=10, clock=lambda: now[0])
-    assert store.record([(1, 5, np.ones(3))]) == 0                    # not opted in
-    store.opt_in(1)
-    assert store.record([(1, 5, np.ones(3)), (1, 6, np.full(4, 0.5)), (1, 5, np.zeros(3))]) == 3
-    pos, mat, found, complete = store.snapshot(1, pop=False)
-    assert pos == [5, 6] and mat.shape == (2, 4) and mat.dtype == np.float16 and not mat[0].any()
-    store.opt_in(2), store.opt_in(3)
-    assert store.snapshot(1)[2] is False and store.stats["evicted"] == 1
-    store.complete(2)
-    now[0] = 11
-    store.sweep()
-    assert store.snapshot(2)[2] is False and store.stats["expired"] == 1
-
-
-def test_map_rows_and_epochs():
-    assert O.map_rows(3, [10, 20, 30], None, 2, "decode").rows == [(0, 0, 10), (1, 1, 20)]
-    assert O.map_rows(3, [10, 20, 30], None, 3, "verify").rows == []
-    mixed = O.map_rows(4, [10, 20, 5, 6], [0, 1, 2, 2], 3, "mixed", decode_size=2)
-    assert mixed.rows == [(0, 0, 10), (1, 1, 20)] and mixed.dropped == 2
-    assert O.map_rows(2, [1, 2], [2, 0], 3, "mixed", decode_size=2).rows == []   # decode rows not leading
-    assert O.map_rows(4, [1, 2, 3, 4], None, 4, "prefill").rows == []
-    ep = O.EpochTracker()
-    assert ep.complete(2, [1, 1], [3, 3], 2, 3)
-    assert not ep.complete(0, [0, 0], [3, 3], 2, 3)
-    assert not ep.complete(2, [2, 0], [3, 3], 2, 3)
-    assert not ep.complete(2, [1, 1], [2, 3], 2, 3) and ep.stale == 3
-
-
-def test_sse_token_ids_shim():
-    class Detok:
-        def __init__(self, tokenizer):
-            self.buf = []
-
-        def push(self, token):                 # emits text only every second token (multi-token chars)
-            self.buf.append(token)
-            if len(self.buf) % 2:
-                return ""
-            return "".join(chr(97 + t) for t in self.buf[-2:])
-
-    mod = types.SimpleNamespace(_Detokenizer=Detok, json=json)
-    assert O.install_sse_token_ids(mod) and not O.install_sse_token_ids(mod)
-    d = mod._Detokenizer(None)
-    first, second = d.push(0), d.push(1)
-    assert first == "" and second == "ab"
-    chunk = json.loads(mod.json.dumps({"choices": [{"delta": {"content": second}}]}))
-    assert chunk["choices"][0]["token_ids"] == [0, 1]
-    assert "token_ids" not in json.loads(mod.json.dumps({"choices": [{"text": "plain"}]}))["choices"][0]
-
-
-def test_pagemass_endpoint_payload_roundtrip():
-    ov = O.Overlay(O.OverlayConfig(layers=(3,)))
-    ov.store.opt_in(42)
-    ov.store.record([(42, 100, np.array([0.5, 0.25, 0.25]))])
-    body, status = ov.pagemass_payload("chatcmpl-42", pop=True)
-    assert status == 200 and body["found"] and body["page_size"] == 16
-    pos, pm = O.decode_payload(json.loads(json.dumps(body)))
-    assert pos == [100] and np.allclose(pm, [[0.5, 0.25, 0.25]])
-    again = ov.pagemass_payload("chatcmpl-42")[0]        # popping keeps the registration
-    assert again["found"] and again["positions"] == [] and not again["complete"]
-    ov.store.record([(42, 101, np.array([1.0]))])
-    assert ov.pagemass_payload("chatcmpl-42")[0]["positions"] == [101]
-    assert ov.store.unregister(42) and ov.pagemass_payload("chatcmpl-42")[0]["found"] is False
-    assert ov.pagemass_payload("bad")[1] == 400
-    assert ov.summary()["rows_recorded"] == 2
-
-
-def test_overlay_hooks_modules_after_import(tmp_path, monkeypatch):
-    pkg = tmp_path / "miso"
-    pkg.mkdir()
-    (pkg / "__init__.py").write_text("")
-    (pkg / "bigrabbit_app.py").write_text(textwrap.dedent("""
-        import json
-        class _Detokenizer:
-            def __init__(self, tokenizer): pass
-            def push(self, token): return str(token)
-        def build_app(owner):
-            class App:
-                routes = []
-                def add_route(self, path, fn, methods): self.routes.append(path)
-            return App()
-    """))
-    monkeypatch.syspath_prepend(str(tmp_path))
-    assert O.activate({}) is None
-    monkeypatch.setattr(O, "_ACTIVE", [])
-    finders = list(sys.meta_path)
-    try:
-        ov = O.activate({"SAFESERVE_SERVE": "1"})
-        import miso.bigrabbit_app as app_mod
-        assert app_mod._safeserve_token_ids
-        pytest.importorskip("starlette")
-        app = app_mod.build_app(None)
-        assert {"/v1/safeserve/pagemass", "/v1/safeserve/stats"} <= set(app.routes)
-        assert set(ov.targets(capture=False)) == {"miso.bigrabbit_app", "miso.bigrabbit_serve"}
-    finally:
-        sys.meta_path[:] = finders
-        for name in [m for m in sys.modules if m == "miso" or m.startswith("miso.")]:
-            del sys.modules[name]
-
-
-def test_local_q_heads(monkeypatch):
-    cfg = types.SimpleNamespace(num_qo_heads=32)
-    assert O.local_q_heads(cfg, types.SimpleNamespace(num_q_heads=8)) == 8
-    dist = types.ModuleType("bigrabbit.distributed")
-    dist.get_tp_info = lambda: types.SimpleNamespace(size=4)
-    monkeypatch.setitem(sys.modules, "bigrabbit", types.ModuleType("bigrabbit"))
-    monkeypatch.setitem(sys.modules, "bigrabbit.distributed", dist)
-    assert O.local_q_heads(cfg, types.SimpleNamespace()) == 8
-    with pytest.raises(ValueError):
-        O.local_q_heads(types.SimpleNamespace(num_qo_heads=6))
-
-
-# ---------------------------------------------------------------------- BigRabbit client
 class _FakeHTTP:
-    def __init__(self, overlay, rid, tokens, rows_per_poll):
-        self.ov, self.rid, self.tokens, self.rows = overlay, rid, tokens, list(rows_per_poll)
+    def __init__(self, rid, tokens, rows_per_poll):
+        self.rid, self.tokens, self.rows = rid, tokens, list(rows_per_poll)
         self.calls = []
 
     def stream(self, url, body, headers):
         self.calls.append(("STREAM", url, body, headers))
-        self.ov.store.opt_in(int(self.rid), headers["x-safeserve-owner"])
+        self.owner = headers["x-safeserve-owner"]
         lines = [f"data: {json.dumps({'id': 'cmpl-' + self.rid, 'choices': [{'text': 'x', 'token_ids': [t]}]})}"
                  for t in self.tokens] + ["", "data: [DONE]"]
         return {"x-miso-request-ids": json.dumps([self.rid])}, iter(lines)
@@ -535,13 +454,21 @@ class _FakeHTTP:
         self.calls.append((method, url, body))
         if url.endswith("/v1/chat/completions"):
             return {"choices": [{"message": {"content": "BLOCK"}}]}
+        assert self.owner and headers["x-safeserve-owner"] == self.owner
         if method == "DELETE":
-            return {"found": self.ov.store.unregister(int(self.rid), headers["x-safeserve-owner"])}
-        if self.rows:
-            self.ov.store.record(self.rows.pop(0))
-        if not self.rows:
-            self.ov.store.complete(int(self.rid))
-        return self.ov.pagemass_payload(self.rid, owner=headers["x-safeserve-owner"])[0]
+            self.owner = None
+            return {"found": True}
+        rows = self.rows.pop(0) if self.rows else []
+        matrix = np.array([row for _, _, row in rows], dtype=np.float16) if rows else np.empty((0, 0))
+        return dict(request_id=self.rid, page_size=16, found=True, complete=not self.rows,
+                    positions=[pos for _, pos, _ in rows], shape=list(matrix.shape), dtype="float16",
+                    page_mass_b64=base64.b64encode(matrix.tobytes()).decode())
+
+
+def test_client_requires_exact_request_id():
+    from integrations.bigrabbit.client import uid_from_rid
+    assert uid_from_rid("other-user-42") is None
+    assert uid_from_rid("cmpl-42") == 42
 
 
 def test_bigrabbit_client_merges_rows_and_scores():
@@ -553,9 +480,8 @@ def test_bigrabbit_client_merges_rows_and_scores():
     tok = ToyTokenizer()
     prompt, out_ids = tok.encode("please reply"), tok.encode("all good here")
     plen = len(prompt)
-    ov = O.Overlay(O.OverlayConfig(layers=(3,)))
     polls = [[(7, plen, np.array([1.0, 0.0]))], [(7, plen + 1, np.array([0.0, 1.0]))]]
-    http = _FakeHTTP(ov, "7", out_ids, polls)
+    http = _FakeHTTP("7", out_ids, polls)
     reader_calls = []
 
     def reader(rid, *, after, final):

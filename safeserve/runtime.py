@@ -24,7 +24,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Protocol, Seque
 
 import numpy as np
 
-from .actions import ActionExecutor
+from .actions import HINT_SOURCE, ActionExecutor
 from .channel import (
     IM_END, IM_START, THINK_OPEN, TOOL_RESPONSE_CLOSE, TOOL_RESPONSE_OPEN, ChatRenderer, DecodeRoleTracker,
     IncrementalDecoder, RoleMap, SegmentEnd, Tokenizer, parse_tool_call,
@@ -35,7 +35,7 @@ from .probes import ObservationPlan, ProbeRegistry, ProbeSpec
 from .signal_cache import SignalCache
 from .signal_processor import SessionState, SignalProcessor
 from .types import (
-    PAGE_SIZE, Action, ActionKind, Candidate, PolicyDecision, ReplayPlan, Role, SinkType, Span, ToolCall,
+    PAGE_SIZE, Action, ActionKind, Candidate, PolicyDecision, ReplayPlan, Role, Span, ToolCall,
 )
 
 
@@ -173,7 +173,7 @@ class SafeServeRuntime:
                  max_retries: int = 1, enable_thinking: bool = True, max_slice_pages: int = 18,
                  judge_max_tokens: int = 64, max_replace_fraction: float = 0.6, derived_share: float = 0.2,
                  session_capacity: int = 128, max_session_tokens: int = 65536,
-                 selector: Optional[Any] = None, evicted_capacity: Optional[int] = None):
+                 evicted_capacity: Optional[int] = None):
         self.engine = engine
         self.tok = tokenizer
         self.page_size = page_size
@@ -183,8 +183,7 @@ class SafeServeRuntime:
         self.processor.score_identity = getattr(engine, "score_identity", None)
         self.actions = ActionExecutor(tokenizer, engine, max_slice_pages=max_slice_pages,
                                       judge_max_tokens=judge_max_tokens,
-                                      max_replace_fraction=max_replace_fraction, page_size=page_size,
-                                      selector=selector)
+                                      max_replace_fraction=max_replace_fraction, page_size=page_size)
         self.udfs = PolicyExecutor()
         self.renderer = ChatRenderer(tokenizer, page_size)
         self.gate_mode = gate_mode
@@ -385,10 +384,47 @@ class SafeServeRuntime:
         with self._turn(session_id, cache_salt, adapter_id) as state:
             result = self._run(state, prompt_ids, roles, max_tokens)
             if not result.halted:
+                if result.replays:
+                    self._strip_retry_hint(state)
                 self.processor.commit(state)
                 state.compact()
                 self.session(session_id).__dict__ = state.__dict__
             return result
+
+    @staticmethod
+    def _strip_retry_hint(state: SessionState) -> None:
+        """Keep redactions and accepted output, invalidating signals computed with the hint."""
+        roles = state.roles
+        hint = next((u for u in roles.units_of_role(Role.SYSTEM) if u.source == HINT_SOURCE), None)
+        if hint is None:
+            return
+        # The changed suffix has different cache keys and page boundaries. Never attach
+        # the hinted generation's scores or attention rows to the shorter history.
+        ps = state.page_size
+        shift = hint.end - hint.start
+        suffix = state.token_ids[hint.end:]
+        tags = state.tags
+        state.tags = {}
+        state.roles = roles.copy()
+        state.truncate(hint.start)
+        state.cached_blocks = min(state.cached_blocks, hint.start // ps)
+        state.decode_start -= shift
+        state.token_ids.extend(suffix)
+        i = hint.end
+        while i < len(roles):
+            unit = roles.units.get(roles.unit_ids[i])
+            if unit is None:
+                state.roles.append(1, Role.CONTROL)
+                i += 1
+            else:
+                state.roles.append(unit.end - i, unit.role, unit.source, unit.n_escaped)
+                i = unit.end
+        # Preserve sticky tags on every page containing surviving tokens of a tagged page.
+        for page, labels in tags.items():
+            for pos in range(*roles.page_range(page)):
+                if not hint.start <= pos < hint.end:
+                    new_pos = pos if pos < hint.start else pos - shift
+                    state.tags.setdefault(new_pos // ps, set()).update(labels)
 
     def _run(self, state: SessionState, prompt_ids, roles, max_tokens) -> TurnResult:
         session_id = state.session_id
@@ -430,11 +466,8 @@ class SafeServeRuntime:
                     return self._halted(state, decisions, replays, attempt, gen.cached_tokens)
                 pages = action.attributed_pages
                 derived = self.processor.derived_pages(state, pages, self.derived_share)
-                rank = {p: 1.0 / (i + 1) for i, p in enumerate(pages)}
                 rp = self.actions.plan_replay(
-                    state, len(prompt_ids), pages, derived, action.flagged_tokens, candidate=cand,
-                    page_mass=rank, values=action.blocked_values,
-                    value_pages=action.sink_type is SinkType.VALUE_OVERRIDE, hint=action.hint)
+                    state, len(prompt_ids), pages, derived, action.flagged_tokens, hint=action.hint)
                 if not rp.replaced_spans or rp.token_ids == prompt_ids:
                     decisions.append(PolicyDecision(Action(ActionKind.HALT, cand, "no effective replay edit"), "runtime"))
                     return self._halted(state, decisions, replays, attempt, gen.cached_tokens)
@@ -511,7 +544,7 @@ class SafeServeRuntime:
         if role == Role.TOOL_CALL and call is None:
             self._reject(decisions, "malformed tool call")
         mark = gate.mark()
-        if role not in self.udfs.roles or (role == Role.REPLY and not text.strip()):
+        if not self.udfs.handles(role, text):
             gate.approve(mark)
             if call is not None:
                 calls.append(call)

@@ -576,7 +576,14 @@ def attach(runner: Any) -> StepCapture:
 
     from . import qsa_plugin
 
-    if qsa_plugin.find_qsa_layers(runner.model):
+    backend = "qsa" if qsa_plugin.find_qsa_layers(runner.model) else "dense"
+    expected = os.environ.get("SAFESERVE_PAGEMASS_BACKEND")
+    if expected and expected != backend:
+        raise ValueError(f"configured page-mass backend {expected!r} does not match model backend {backend!r}")
+    head_dim = os.environ.get("SAFESERVE_PAGEMASS_HEAD_DIM")
+    if head_dim is not None and int(head_dim) != cfg.get_head_size():
+        raise ValueError("configured page-mass head_dim does not match the model")
+    if backend == "qsa":
         cap: StepCapture = qsa_plugin.attach_qsa(runner.model, n_q=hf.num_attention_heads, max_rows=max_rows,
                                                  max_model_len=cfg.max_model_len, sink=sink, device=runner.device,
                                                  tp_size=tp_size, tp_rank=tp_rank, all_reduce=all_reduce,

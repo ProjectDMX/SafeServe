@@ -61,8 +61,6 @@ pip install -e '.[vllm,yaml]'
 Run a guarded session with [`scripts/serve_vllm.py`](scripts/serve_vllm.py):
 
 ```bash
-SAFESERVE_PAGEMASS=1 \
-SAFESERVE_PAGEMASS_EXT=integrations/vllm/csrc/_build/observer/safeserve_pagemass_observer.so \
 python scripts/serve_vllm.py --config configs/ipi_firewall_vllm.yaml --profile qwen3.5-27b
 ```
 
@@ -107,7 +105,7 @@ For more details:
 
 - [Pretrained probe heads](heads/README.md) (`heads/qwen3.5-27b/`, `heads/flash-next-125b/`)
 - [vLLM integration guide](integrations/vllm/README.md) (dense FlashAttention CUDA emitter and QSA plugin)
-- [BigRabbit integration guide](integrations/bigrabbit/README.md) (Triton QSA kernel and single-GPU overlay)
+- [BigRabbit integration guide](integrations/bigrabbit/README.md) (Triton QSA kernel and reference HTTP client)
 - [Runtime contracts and fail-closed notes](docs/runtime.md)
 - [Model configs](configs/ipi_firewall_vllm.yaml) (`configs/ipi_firewall_vllm.yaml`, `configs/ipi_firewall_bigrabbit.yaml`)
 

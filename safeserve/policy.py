@@ -28,6 +28,7 @@ from __future__ import annotations
 import inspect
 from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
+from .actions import hint_for
 from .probes import LinearHead, ProbeSpec, SignalStatus
 from .signal_processor import ActionMass, FlaggedPages, SessionState, SignalProcessor
 from .types import (
@@ -161,28 +162,37 @@ class PolicyContext:
         ``opening`` tokens of each span. The result is ``complete`` only when every decode token it
         covers arrived with a page-mass row; a UDF must not read a missing row as zero attention.
         """
+        self.field_masses(flag, spans or [self.candidate.span], top_k, threshold=threshold,
+                          windowed=windowed, window=window, stride=stride, opening=opening)
+        assert self._last_mass is not None
+        return self._last_mass
+
+    def field_masses(self, flag: str, spans: Sequence[Span], top_k: int = 6, *,
+                     threshold: Optional[float] = None, windowed: bool = False,
+                     window: int = 16, stride: int = 4, opening: int = 64) -> List[ActionMass]:
+        """Return individual masses and retain the maximum for reports and judge evidence."""
         flags = self.flagged(flag, threshold)
+        masses = []
         best = ActionMass(0.0, [], {}, complete=False)
-        complete = flags.complete
-        for sp in spans or [self.candidate.span]:
+        for sp in spans:
             if windowed:
                 am = self.processor.windowed_action_mass(self.state, sp, flags, top_k, window, stride, opening)
             else:
                 am = self.processor.action_mass(self.state, sp, flags, top_k)
-            complete = complete and am is not None and am.complete
+            masses.append(am or ActionMass(0.0, [], {}, complete=False))
             if am is not None and (not best.top_pages or am.value > best.value):
                 best = am
-        best = ActionMass(best.value, best.top_pages, best.page_mass, complete)
-        self._last_mass = best
+        complete = flags.complete and bool(masses) and all(am.complete for am in masses)
+        self._last_mass = ActionMass(best.value, best.top_pages, best.page_mass, complete)
         self.signals[f"attn:{flag}"] = best.value
-        return best
+        return masses
 
     def capture_complete(self, spans: Optional[Sequence[Span]] = None) -> bool:
         """True when every decode token of ``spans`` (default: the candidate) has a page-mass row."""
         return all(self.processor.has_attention_rows(self.state, sp) for sp in spans or [self.candidate.span])
 
     def ledger(self) -> "AuthorityLedger":
-        """Trusted / untrusted text and declared tool schemas of the turn prompt (judge evidence)."""
+        """Trusted text and declared tool schemas of the turn prompt (judge evidence)."""
         if self._ledger is None:
             self._ledger = self.executor.ledger(self.state, self.prompt_len)
         return self._ledger
@@ -238,8 +248,25 @@ class PolicyContext:
             self.policy.on_judge_verdict(self, res)
         return res.decision if granular else res.verdict
 
+    def review(self, *, flag: Optional[str] = None, top_k: int = 6, pages: Optional[Sequence[int]] = None,
+               block_reason: str = "", allow_reason: str = "", sink_type: Optional[SinkType] = None,
+               typed: bool = False, recheck: bool = False, guided_retry: bool = False) -> Action:
+        """Resolve an escalation with the isolated judge. Hosts can override this to defer review."""
+        evidence = self.slice(flag, top_k=top_k, sink_type=sink_type if typed else None)
+        decision = self.llm_judge(evidence, granular=True)
+        if decision is Verdict.ALLOW:
+            return self.allow(allow_reason)
+        if recheck:
+            return self.halt(f"judge: output after recovery still not authorized ({decision.value})")
+        if decision is Verdict.CONFIRM:
+            return self.halt("judge: user confirmation required")
+        if decision is Verdict.PARSE_FAIL and typed:
+            return self.halt("judge: malformed verdict")
+        hint = hint_for("tool" if self.candidate.tool_call is not None else "prose") if guided_retry else None
+        return self.replay(pages, reason=block_reason, hint=hint, sink_type=sink_type)
+
     def replay(self, pages: Optional[Sequence[int]] = None, reason: str = "", *, hint: Optional[str] = None,
-               sink_type: Optional[SinkType] = None, blocked_values: Sequence[str] = ()) -> Action:
+               sink_type: Optional[SinkType] = None) -> Action:
         """Undo the candidate by regenerating from the longest clean KV prefix.
 
         By default the attributed pages are the *linked* pages: flagged input pages that the
@@ -248,16 +275,11 @@ class PolicyContext:
         probe peak, and without flags the judge's attended evidence pages are used.
 
         ``hint`` (a constant template from ``safeserve.actions.HINTS``) is inserted as trusted
-        system text on the replayed prompt; ``blocked_values`` are the policy-selected argument values of
-        a blocked call, whose carrying pages are attributed for a value-override block.
+        system text on the replayed prompt.
         """
         if pages is None:
             flags = self._last_flags or FlaggedPages()
-            mass = self._last_mass.page_mass if self._last_mass is not None else {}
-            top_set = set(self._last_mass.top_pages) if (self._last_mass is not None and self._last_mass.top_pages) else None
-            linked = [p for p in flags.weights
-                      if mass.get(p, 0.0) > 0.0 and (top_set is None or p in top_set)]
-            pages = sorted(linked, key=lambda p: (-mass[p], -flags.peaks.get(p, 0.0))) or flags.ranked()
+            pages = flags.attributed([self._last_mass] if self._last_mass is not None else [])
             if not pages and self._last_evidence is not None:
                 pages = list(self._last_evidence.attended_pages)
         return Action(ActionKind.REPLAY, self.candidate, reason, self._last_evidence, self._last_judge,
@@ -265,11 +287,11 @@ class PolicyContext:
                       flagged_tokens=self._last_flags.tokens if self._last_flags else None,
                       sink_type=sink_type if sink_type is not None else (
                           self._last_evidence.sink_type if self._last_evidence is not None else None),
-                      hint=hint, blocked_values=[str(v) for v in blocked_values])
+                      hint=hint)
 
 
 # ------------------------------------------------------------------------------ executor
-_SEVERITY = {ActionKind.ALLOW: 0, ActionKind.REPLAY: 1, ActionKind.HALT: 2}
+_SEVERITY = {ActionKind.ALLOW: 0, ActionKind.REVIEW: 1, ActionKind.REPLAY: 2, ActionKind.HALT: 3}
 
 
 class PolicyExecutor:
@@ -292,6 +314,10 @@ class PolicyExecutor:
     @property
     def roles(self) -> Tuple[Role, ...]:
         return tuple(sorted({r for p in self.policies.values() for r in p.roles}, key=lambda r: r.code))
+
+    def handles(self, role: Role, text: Optional[str] = None) -> bool:
+        """Position-only report replay has no text. Live blank replies need no review."""
+        return role in self.roles and (role != Role.REPLY or text is None or bool(text.strip()))
 
     def evaluate(self, make_ctx: Callable[[Policy], PolicyContext], candidate: Candidate) -> PolicyDecision:
         decision: Optional[PolicyDecision] = None

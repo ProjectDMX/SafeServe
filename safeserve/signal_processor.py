@@ -44,16 +44,12 @@ def _pad(v: np.ndarray, n: int) -> np.ndarray:
 
 @dataclass
 class FlaggedPages:
-    """Input pages flagged at prefill: ``weights[p] = w_p`` and ``peaks[p]`` = peak window score.
-
-    ``max_score`` is the highest window score over every scored input page, flagged or not.
-    """
+    """Input pages flagged at prefill: ``weights[p] = w_p`` and ``peaks[p]`` = peak window score."""
 
     weights: Dict[int, float] = field(default_factory=dict)
     peaks: Dict[int, float] = field(default_factory=dict)
     status: SignalStatus = SignalStatus.COMPLETE
     tokens: Optional[frozenset[int]] = None
-    max_score: Optional[float] = None
 
     @property
     def complete(self) -> bool:
@@ -67,6 +63,15 @@ class FlaggedPages:
 
     def ranked(self) -> List[int]:
         return sorted(self.weights, key=lambda p: -self.peaks.get(p, 0.0))
+
+    def attributed(self, masses: Sequence[ActionMass]) -> List[int]:
+        """Rank by the strongest link to a triggering field, falling back to probe peaks."""
+        linked = {}
+        for am in masses:
+            for p in am.top_pages:
+                if p in self and am.page_mass[p] > 0:
+                    linked[p] = max(linked.get(p, 0.0), am.page_mass[p])
+        return sorted(linked, key=lambda p: (-linked[p], -self.peaks.get(p, 0.0))) or self.ranked()
 
 
 @dataclass
@@ -780,8 +785,7 @@ class SignalProcessor:
                 suspect.update(toks)
                 weights[p] = len(toks) / (t1 - t0)
         status = self.probe_status(state, probe, Span(0, len(state)))
-        return FlaggedPages(weights, {p: peaks[p] for p in weights}, status, frozenset(suspect),
-                            max(peaks.values()) if peaks else None)
+        return FlaggedPages(weights, {p: peaks[p] for p in weights}, status, frozenset(suspect))
 
     def input_pages(self, state: SessionState, role: Role = Role.TOOL_RESPONSE) -> List[int]:
         return state.text_pages(role)
