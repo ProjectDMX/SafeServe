@@ -38,3 +38,11 @@ These heads were fit on the decoder-layer output (`resid_post[L]`) of layers 31 
 > **Checkpoint note.** The `flash-next-125b` heads were fit on the mixed residual stream of the
 > 2-bit NoWAG Flash-Next 125B checkpoint (`bigrabbit-2bit`). If you deploy a different checkpoint
 > or quantization, recalibrate thresholds or refit heads with `scripts/train_probes.py`.
+
+## Training custom probes
+
+Fit and calibrate a frozen linear probe head (`<probe>.npz`) from extracted hidden states:
+
+```bash
+python scripts/train_probes.py --data train.npz --val val.npz --name p_inj --out-dir heads/qwen3.5-27b --fpr 0.05
+```
