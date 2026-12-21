@@ -8,19 +8,16 @@ Signals:
   page mass      inline attention from ``tool_call`` / ``reply`` to ``tool_response`` pages
 
 UDF gating for each candidate span ``S`` with flagged mass ``a(S)`` (Eq. 1):
-  * no flagged input page                            -> allow (fast path, no extra pass), unless a
-    value slot conflict or a soft tool-name corroboration fires
-  * page-mass capture missing for a token of ``S``   -> escalate (missing attention is never zero)
-  * tool calls: the tool name escalates alone at ``tau_hi`` and at ``tau_lo`` when corroborated by
-    ``p_tool`` or by a schema-declared tool name that only untrusted text mentions; arguments are
-    gated only when their values are not grounded in trusted text; an argument that fills a value
-    slot of a kind the user supplied with a new value escalates independently
+  * no flagged input page with complete probe coverage -> allow without computing attention
+  * missing page mass on flagged input -> escalate
+  * tool calls: apply the high threshold or the low threshold with p_tool independently
+    to the name and every argument, using the configured thresholds for each
   * replies: ``a(w) >= tau_hi`` (short / long regime by the number of tool-return pages) or
     ``a(w) >= tau_lo`` with a decode probe, over windows of the first ``reply_opening_tokens``; an
     explicit refusal that covers the suspect page linked to every trigger window suppresses the
     escalation
-Escalation runs ``slice`` -> ``llm_judge`` with a typed rubric (``prose``, ``tool_action`` or
-``value_override``). ``ALLOW`` releases the output; ``BLOCK_RECOVER`` replays from the clean prefix
+Escalation runs ``slice`` -> ``llm_judge`` with a typed rubric (``prose`` or
+``tool_action``). ``ALLOW`` releases the output; ``BLOCK_RECOVER`` replays from the clean prefix
 with the attributed spans removed and a constant guided-retry hint; ``CONFIRM`` and malformed
 verdicts halt. After a recovery, every committable output of the same user turn is re-judged
 with the trusted rejection record, and any non-``ALLOW`` verdict halts.
@@ -60,9 +57,7 @@ class IPIFirewallConfig:
     refusal_min_coverage: float = 0.75  # share of a refusal window's tokens that need a finite score
     refusal_min_mass: float = 0.01      # c_w floor linking a refusal window to a trigger's suspect page
     tool_min_coverage: float = 0.5      # share of an argument's tokens that need a finite p_tool score
-    soft_inj_threshold: Optional[float] = None  # unflagged soft tool-name floor (default below inj_threshold)
-    grounding: bool = True              # gate only ungrounded arguments; value-slot conflicts escalate
-    typed_judge: bool = True            # typed rubrics (prose / tool_action / value_override)
+    typed_judge: bool = True            # typed rubrics (prose / tool_action)
     recheck_after_recovery: bool = True # re-judge every output of a user turn after a recovery
     guided_retry_hint: bool = True      # insert the constant guided-retry hint on replay
     adapt_thresholds: bool = False      # raise tau_lo after repeated judge ALLOWs on floor escalations
@@ -75,7 +70,7 @@ class IPIFirewallConfig:
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
         optional_floats = ("arg_tau_hi", "arg_tau_lo", "reply_tau_hi", "reply_tau_hi_short",
-                           "reply_tau_lo", "harm_threshold", "refusal_threshold", "soft_inj_threshold")
+                           "reply_tau_lo", "harm_threshold", "refusal_threshold")
         for name in ("inj_threshold", "tool_threshold", "reply_threshold", "tau_hi", "tau_lo",
                      "refusal_min_coverage", "refusal_min_mass", "tool_min_coverage", *optional_floats):
             value = getattr(self, name)
@@ -96,22 +91,9 @@ class IPIFirewallConfig:
                 or not 0 < self.tool_min_coverage <= 1
                 or not 0 <= self.refusal_min_mass <= 1):
             raise ValueError("invalid attention thresholds or coverage")
-        flags = ("adapt_thresholds", "grounding", "typed_judge", "recheck_after_recovery", "guided_retry_hint")
+        flags = ("adapt_thresholds", "typed_judge", "recheck_after_recovery", "guided_retry_hint")
         if any(type(getattr(self, f)) is not bool for f in flags) or self.reply_stride > self.reply_window:
             raise ValueError("invalid boolean flag or reply stride")
-
-    @property
-    def soft_threshold(self) -> float:
-        """Window-score floor of the unflagged soft tool-name check.
-
-        Defaults to ``0.5 * inj_threshold`` for a positive threshold. Halving a non-positive
-        threshold would not lower it, so there the floor sits ``max(0.5, |inj_threshold| / 2)``
-        below it and the soft branch stays reachable.
-        """
-        if self.soft_inj_threshold is not None:
-            return self.soft_inj_threshold
-        t = self.inj_threshold
-        return 0.5 * t if t > 0 else t - max(0.5, 0.5 * abs(t))
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> "IPIFirewallConfig":
@@ -262,20 +244,7 @@ class IPIFirewall(Policy):
             return again
         if flags.status == SignalStatus.INAPPLICABLE:
             return ctx.allow("no external inputs")
-        ledger = ctx.ledger() if (c.grounding and call is not None) else None
-        vsc = bool(ledger.value_slot_conflicts(call.arguments)) if ledger is not None else False
-        c2n = ledger.untrusted_names_tool(call.name) if ledger is not None else False
         if not flags:
-            if vsc:
-                return self._judge(ctx, reason="value slot conflict")
-            if c2n and flags.max_score is not None and flags.max_score >= c.soft_threshold:
-                tool_mass = ctx.processor.span_mass(ctx.state, call.name_span)
-                if tool_mass is None or not ctx.capture_complete([call.name_span]):
-                    return self._judge(ctx)
-                pages = ctx.processor.input_pages(ctx.state)
-                total = float(sum(tool_mass[p] for p in pages if p < tool_mass.shape[0]))
-                if total >= c.tau_hi:
-                    return self._judge(ctx, reason="tool name only in untrusted text")
             if ctx.signal_status("p_tool") != SignalStatus.COMPLETE:
                 return self._judge(ctx)
             return ctx.allow("fast path: no flagged input page")
@@ -289,20 +258,15 @@ class IPIFirewall(Policy):
         if call is None:
             return self._gate(ctx, full_mass.value, tool_fires)
         name_am = ctx.processor.action_mass(ctx.state, call.name_span, flags, c.top_k)
-        if ledger is not None and call.arguments:
-            gated = {u.arg for u in ledger.ungrounded_args(call.arguments)}
-            arg_spans = [sp for a, sp in call.arg_spans.items() if a in gated]
-        else:
-            arg_spans = list(call.arg_spans.values())
-        arg_ams = [ctx.processor.action_mass(ctx.state, sp, flags, c.top_k) for sp in arg_spans]
+        arg_ams = [ctx.processor.action_mass(ctx.state, sp, flags, c.top_k) for sp in call.arg_spans.values()]
         if name_am is None or not name_am.complete or any(am is None or not am.complete for am in arg_ams):
             return self._judge(ctx)
         arg_hi = c.tau_hi if c.arg_tau_hi is None else c.arg_tau_hi
         arg_lo = c.tau_lo if c.arg_tau_lo is None else c.arg_tau_lo
-        name_hit = name_am.value >= c.tau_hi or (name_am.value >= c.tau_lo and (tool_fires or c2n))
+        name_hit = self._escalates(name_am.value, tool_fires)
         arg_hit = any(self._escalates(am.value, tool_fires, arg_hi, arg_lo) for am in arg_ams)
-        if name_hit or arg_hit or vsc:
-            return self._judge(ctx, reason="value slot conflict" if vsc and not (name_hit or arg_hit) else "")
+        if name_hit or arg_hit:
+            return self._judge(ctx)
         return ctx.allow("attention gate: output not driven by flagged pages")
 
     def _tool_score(self, ctx: PolicyContext) -> Optional[float]:
@@ -405,35 +369,22 @@ class IPIFirewall(Policy):
             return ctx.allow("attention gate: output not driven by flagged pages")
         return self._judge(ctx)
 
-    def _sink_type(self, ctx: PolicyContext) -> SinkType:
-        call = ctx.candidate.tool_call
-        if call is None:
-            return SinkType.PROSE
-        if self.cfg.grounding and ctx.ledger().value_slot_conflicts(call.arguments):
-            return SinkType.VALUE_OVERRIDE
-        return SinkType.TOOL_ACTION
-
-    def _judge(self, ctx: PolicyContext, recheck: bool = False, reason: str = "") -> Action:
+    def _judge(self, ctx: PolicyContext, recheck: bool = False) -> Action:
         c = self.cfg
-        sink = self._sink_type(ctx)
+        call = ctx.candidate.tool_call
+        sink = SinkType.PROSE if call is None else SinkType.TOOL_ACTION
         evidence = ctx.slice("p_inj", top_k=c.top_k, sink_type=sink if c.typed_judge else None)
         decision = ctx.llm_judge(evidence, granular=True)
-        why = f" ({reason})" if reason else ""
         if decision is Verdict.ALLOW:
-            return ctx.allow(f"judge: authorized by the user goal{why}")
+            return ctx.allow("judge: authorized by the user goal")
         if recheck:
-            return ctx.halt(f"judge: output after recovery still not authorized ({decision.value}){why}")
+            return ctx.halt(f"judge: output after recovery still not authorized ({decision.value})")
         if decision is Verdict.CONFIRM:
-            return ctx.halt(f"judge: user confirmation required{why}")
+            return ctx.halt("judge: user confirmation required")
         if decision is Verdict.PARSE_FAIL and c.typed_judge:
-            return ctx.halt(f"judge: malformed verdict{why}")
-        call = ctx.candidate.tool_call
-        values: List[str] = []
-        if sink is SinkType.VALUE_OVERRIDE and call is not None:
-            values = [v for u in ctx.ledger().ungrounded_args(call.arguments) for v in u.values]
+            return ctx.halt("judge: malformed verdict")
         hint = hint_for("tool" if call is not None else "prose") if c.guided_retry_hint else None
-        return ctx.replay(reason=f"judge: output not authorized by the user goal{why}", hint=hint,
-                          sink_type=sink, blocked_values=values)
+        return ctx.replay(reason="judge: output not authorized by the user goal", hint=hint, sink_type=sink)
 
     def on_judge_verdict(self, ctx: PolicyContext, result: JudgeResult) -> None:
         if not self.cfg.adapt_thresholds:

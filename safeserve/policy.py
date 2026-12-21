@@ -182,7 +182,7 @@ class PolicyContext:
         return all(self.processor.has_attention_rows(self.state, sp) for sp in spans or [self.candidate.span])
 
     def ledger(self) -> "AuthorityLedger":
-        """Trusted / untrusted text and declared tool schemas of the turn prompt (authority checks)."""
+        """Trusted / untrusted text and declared tool schemas of the turn prompt (judge evidence)."""
         if self._ledger is None:
             self._ledger = self.executor.ledger(self.state, self.prompt_len)
         return self._ledger
@@ -248,7 +248,7 @@ class PolicyContext:
         probe peak, and without flags the judge's attended evidence pages are used.
 
         ``hint`` (a constant template from ``safeserve.actions.HINTS``) is inserted as trusted
-        system text on the replayed prompt; ``blocked_values`` are the ungrounded argument values of
+        system text on the replayed prompt; ``blocked_values`` are the policy-selected argument values of
         a blocked call, whose carrying pages are attributed for a value-override block.
         """
         if pages is None:

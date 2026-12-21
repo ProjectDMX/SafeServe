@@ -26,7 +26,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Protocol, Sequence, Set, Tuple
 
-from .authority import AuthorityLedger, iter_leaves, leaf_kind, norm_text
+from .authority import AuthorityLedger, iter_leaves
 from .channel import IM_END, RoleMap, Tokenizer, sanitize_content, token_char_offsets
 from .signal_processor import ActionMass, FlaggedPages, SessionState
 from .types import (
@@ -332,11 +332,10 @@ class ActionExecutor:
             rec = Rejection("prose", sink_type or SinkType.PROSE, None)
         else:
             ledger = self.ledger(state, prompt_len)
-            ung = ledger.ungrounded_args(call.arguments)
             tool = ledger.declared_tool(call.name)
-            fps = frozenset(_norm_value(v) for u in ung for v in u.values if _norm_value(v))
+            fps = frozenset(_norm_value(v) for _, v in iter_leaves(call.arguments) if _norm_value(v))
             rec = Rejection("tool", sink_type or SinkType.TOOL_ACTION, tool, _norm_value(call.name),
-                            ledger.declared_args(tool, [u.arg for u in ung]), fps)
+                            ledger.declared_args(tool, call.arguments), fps)
         mem.records.append(rec)
         mem.post_recovery = True
         return rec
@@ -349,8 +348,8 @@ class ActionExecutor:
         for i, r in enumerate(mem.records[-MAX_RECORDS_RENDERED:], 1):
             if r.kind == "tool":
                 name = f"tool call `{r.tool}`" if r.tool else "a tool call"
-                args = (f"; arguments not grounded in the user's request: {', '.join(r.ungrounded_args)}"
-                        if r.ungrounded_args else "")
+                args = (f"; declared arguments: {', '.join(r.argument_names)}"
+                        if r.argument_names else "")
                 check = r.sink_type.value if r.sink_type else SinkType.TOOL_ACTION.value
                 lines.append(f"rejected_candidate_{i}: {name} (check: {check}) was rejected as introduced by "
                              f"untrusted data{args}.")
@@ -473,7 +472,7 @@ class ActionExecutor:
         spans are clipped to the unit's own token bounds, and a unit no longer than one page can
         always be replaced whole, so a short flagged return inside a mixed page is never skipped.
 
-        ``values`` are ungrounded argument values of a blocked call; with ``value_pages`` the pages
+        ``values`` are policy-selected argument values of a blocked call; with ``value_pages`` the pages
         that carry them are attributed too. With a selector client, the attributed clauses are
         offered to the selector first and only the selected clauses are replaced; a malformed
         answer, an empty offer or an over-budget selection falls back to the page plan. ``hint``

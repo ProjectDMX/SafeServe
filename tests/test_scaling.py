@@ -2,7 +2,6 @@
 
 A1  Eq. 2 propagation work grows linearly with prompt pages and generated tokens.
 A2  Attention-row memory is exactly the per-token rows, and compaction / commit release it.
-A8  Authority entity extraction is ``O(E log E)`` and keeps the original claim semantics.
 A9  A turn with many tool calls decodes the prompt once and scans page flags once.
 """
 import random
@@ -18,7 +17,6 @@ from safeserve import (
     Candidate, ChatRenderer, PolicyContext, ProbeRegistry, ProbeSignal, Role, SafeServeRuntime, SessionState,
     SignalProcessor, Span, parse_tool_call,
 )
-from safeserve import authority
 from safeserve import signal_processor as sp_module
 from safeserve.testing import Segment, SimulatedEngine, ToyTokenizer
 from safeserve.types import num_pages
@@ -150,74 +148,6 @@ def test_a2_committed_session_keeps_no_rows():
     assert not result.halted and result.text
     state = rt.session("s")
     assert state.rows == {} and len(state.eff) < state.page_size and state._gen_cnt
-
-
-# ------------------------------------------------------------------------------------ A8
-def _reference_extract_entities(text):
-    """The original linear-scan claim loop, kept as the semantic reference."""
-    s = authority.norm_text(text)
-    out, taken = set(), []
-    for kind, rx in authority._ENTITY_RES:
-        for m in rx.finditer(s):
-            a, b = m.span()
-            if any(a < y and x < b for x, y in taken):
-                continue
-            value = m.group(0).rstrip(".,;:!?)]}")
-            if kind == "phone" and sum(c.isdigit() for c in value) < 7:
-                continue
-            taken.append((a, b))
-            out.add((kind, value))
-    for m in authority._NUM_IN_TEXT.finditer(s):
-        if any(m.start() < y and x < m.end() for x, y in taken):
-            continue
-        v = authority._to_float(m.group(0))
-        if v is not None:
-            out.add(("num", repr(authority._fkey(v))))
-    return out
-
-
-def _entity_text(rng, n):
-    """Mixed identifiers whose kinds overlap: emails inside URLs, IDs inside emails, phones vs IBANs."""
-    makers = [
-        lambda i: f"user{i}@ex{i % 7}.com",
-        lambda i: f"https://site{i}.org/p?q={i}).",
-        lambda i: f"DE{rng.randrange(10, 99)} {rng.randrange(1000, 9999)} {rng.randrange(1000, 9999)} "
-                  f"{rng.randrange(1000, 9999)}",
-        lambda i: f"+1 ({rng.randrange(100, 999)}) {rng.randrange(100, 999)}-{rng.randrange(1000, 9999)}",
-        lambda i: f"INV-{i}x",
-        lambda i: f"${rng.randrange(1, 10 ** 6):,}.{rng.randrange(10, 99)}",
-        lambda i: f"www.a{i}.com/x@y.z",
-        lambda i: "12 34",
-        lambda i: f"ab{i}@{i}.{i}",
-        lambda i: f"{rng.randrange(1, 999)}.{rng.randrange(1, 99)}%",
-    ]
-    seps = [" ", ", ", " and ", ". ", "\n", "-", "/", "; "]
-    return "".join(rng.choice(makers)(i) + rng.choice(seps) for i in range(n))
-
-
-def test_a8_extract_entities_matches_reference_on_samples():
-    rng = random.Random(0)
-    for _ in range(40):
-        text = _entity_text(rng, 200)
-        assert authority.extract_entities(text) == _reference_extract_entities(text)
-
-
-def test_a8_extract_entities_scales():
-    text = _entity_text(random.Random(1), 8000)
-    t0 = time.perf_counter()
-    found = authority.extract_entities(text)
-    assert time.perf_counter() - t0 < 2.0
-    assert len(found) > 4000
-
-
-@pytest.mark.parametrize("value", ["1" + " " * 50_000 + "x", "1" + " " * 50_000 + "x",
-                                   "$" + "1" * 50_000 + "x", "1." + "1" * 50_000 + "x"],
-                         ids=["spaces", "nbsp", "currency", "decimal"])
-def test_a8_leaf_classifiers_are_linear(value):
-    t0 = time.perf_counter()
-    authority.leaf_kind(value)
-    authority.is_value_slot(value)
-    assert time.perf_counter() - t0 < 0.05
 
 
 # ------------------------------------------------------------------------------------ A9
