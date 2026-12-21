@@ -228,7 +228,7 @@ class Action:
     flagged_tokens: Optional[frozenset[int]] = None
     sink_type: Optional[SinkType] = None      # rubric the output was judged under
     hint: Optional[str] = None                # trusted guided-retry hint inserted on replay
-    blocked_values: List[str] = field(default_factory=list)  # ungrounded values of a blocked call
+    blocked_values: List[str] = field(default_factory=list)  # policy-selected values of a blocked call
 
 
 @dataclass
@@ -239,8 +239,8 @@ class Rejection:
     sink_type: Optional[SinkType]
     tool: Optional[str]                # schema-declared tool name, else None
     raw_tool: str = ""                 # normalized name for equality checks only (never rendered)
-    ungrounded_args: List[str] = field(default_factory=list)  # schema-declared argument names
-    fingerprints: frozenset = frozenset()  # normalized ungrounded values (never rendered)
+    argument_names: List[str] = field(default_factory=list)  # schema-declared argument names
+    fingerprints: frozenset = frozenset()  # normalized argument values (never rendered)
 
 
 @dataclass
