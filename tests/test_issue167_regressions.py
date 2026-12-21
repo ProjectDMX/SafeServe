@@ -418,3 +418,38 @@ def test_sparse_view_falls_back_for_compacted_spans_and_matches_after():
     ok, got = view.span_mass(st, att, post, propagated=True)
     assert ok
     np.testing.assert_allclose(got, sp.span_mass(st, post, propagated=True), atol=1e-13, rtol=0.0)
+
+
+def test_sparse_top_k_tie_defers_to_eager_verdict():
+    sp = SignalProcessor(ProbeRegistry())
+    state = SessionState()
+    state.decode_start = 128
+    state.token_ids = [0] * 128
+    state.roles.append(112, Role.TOOL_RESPONSE)
+    state.roles.append(16, Role.CONTROL)
+    rows = list(enumerate([
+        *[{0: 0.125, 7: 0.875} for _ in range(7)],
+        {7: 0.375, 8: 0.625},
+        {**dict.fromkeys(range(1, 7), 61 / 1024), 7: 146 / 1024, 8: 0.5},
+    ], 128))
+    for pos, weights in rows:
+        row = np.zeros(num_pages(pos))
+        for page, weight in weights.items():
+            row[page] = weight
+        sp.ingest_decode(state, 0, Role.TOOL_CALL, row)
+
+    # Sliding probe windows flag pages 0 and 1. Only the last token names the tool.
+    flagged = FlaggedPages(weights={0: 1., 1: 1.})
+    span = Span(136, 137)
+    inputs = sp.input_pages(state)
+    view = SparseAttentionView()
+    assert view.action_mass(state, rows, span, flagged, 6, inputs) == (False, None)
+    assert view.window_masses(state, rows, span, flagged, 6, 16, 4, inputs) == (False, [])
+    eager = sp.action_mass(state, span, flagged)
+    assert eager.top_pages == [0, 1, 2, 3, 4, 5]
+    assert eager.value == 0.119140625 and eager.value >= 0.083176
+    assert sp.window_masses(state, span, flagged) == [(0, eager)]
+    assert sp.windowed_action_mass(state, span, flagged) == eager
+    # No cutoff when all pages fit.
+    ok, action = view.action_mass(state, rows, span, flagged, 7, inputs)
+    assert ok and set(action.top_pages) == set(inputs)
