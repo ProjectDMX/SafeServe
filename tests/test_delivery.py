@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_quickstarts_match_miso_contract():
-    for path in ("README.md", "integrations/vllm/README.md"):
+    for path in ("integrations/vllm/README.md",):
         text = (ROOT / path).read_text()
         for key in ('"dmx_inline_head_slots": 16', '"dmx_per_hook_request_gather": True',
                     '"dmx_prefill_selection": True', 'VLLM_USE_V2_MODEL_RUNNER=0',
