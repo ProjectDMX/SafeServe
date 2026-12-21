@@ -24,8 +24,7 @@ def test_a14_action_executor_plan_replay():
         ("self", P.POSITIONAL_OR_KEYWORD, EMPTY), ("state", P.POSITIONAL_OR_KEYWORD, EMPTY),
         ("prompt_len", P.POSITIONAL_OR_KEYWORD, EMPTY), ("pages", P.POSITIONAL_OR_KEYWORD, EMPTY),
         ("derived_pages", P.POSITIONAL_OR_KEYWORD, ()), ("flagged_tokens", P.POSITIONAL_OR_KEYWORD, None),
-        ("candidate", P.KEYWORD_ONLY, None), ("page_mass", P.KEYWORD_ONLY, None),
-        ("values", P.KEYWORD_ONLY, ()), ("value_pages", P.KEYWORD_ONLY, False), ("hint", P.KEYWORD_ONLY, None)]
+        ("hint", P.KEYWORD_ONLY, None)]
 
 
 def test_a14_policy_executor_evaluate():
@@ -38,7 +37,7 @@ def test_a14_policy_context_replay():
     assert _shape(PolicyContext.replay) == [
         ("self", P.POSITIONAL_OR_KEYWORD, EMPTY), ("pages", P.POSITIONAL_OR_KEYWORD, None),
         ("reason", P.POSITIONAL_OR_KEYWORD, ""), ("hint", P.KEYWORD_ONLY, None),
-        ("sink_type", P.KEYWORD_ONLY, None), ("blocked_values", P.KEYWORD_ONLY, ())]
+        ("sink_type", P.KEYWORD_ONLY, None)]
 
 
 def test_a14_session_state_plain_attributes():

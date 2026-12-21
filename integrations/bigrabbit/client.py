@@ -1,7 +1,7 @@
-"""``EngineClient`` for a BigRabbit server running the SafeServe overlay.
+"""``EngineClient`` for a BigRabbit server exposing SafeServe page-mass endpoints.
 
 * Generation is one streamed ``/v1/completions`` request over the exact prompt token IDs with
-  ``x-safeserve-pagemass: 1``. The overlay attaches the server's ``token_ids`` to every SSE chunk,
+  ``x-safeserve-pagemass: 1``. The server attaches its ``token_ids`` to every SSE chunk,
   so roles are tracked on the token stream that produced the signals, never on re-tokenized text.
   Probe scores are kept only on tokens whose role the observation plan maps to that probe.
 * Page-mass rows come from ``GET /v1/safeserve/pagemass`` (``pop=1`` hands over buffered rows while
@@ -17,8 +17,10 @@ The HTTP transport is injectable (``http``) so the client runs against a fake se
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
+import re
 import secrets
 import time
 from urllib.parse import urlencode
@@ -29,7 +31,19 @@ import numpy as np
 
 from safeserve.runtime import DecodeStream, Generation, GenerationRequest, prefill_arrays
 
-from .runtime_overlay import decode_payload, uid_from_rid
+
+def uid_from_rid(rid) -> Optional[int]:
+    m = re.fullmatch(r"(?:(?:chat)?cmpl-)?(0|[1-9][0-9]{0,18})", str(rid))
+    return int(m.group(1)) if m else None
+
+
+def decode_payload(payload: Dict[str, object]) -> Tuple[List[int], np.ndarray]:
+    """Client side: turn a ``/v1/safeserve/pagemass`` response into ``(positions, page_mass)``."""
+    shape = tuple(payload["shape"])
+    if len(shape) != 2 or shape[0] != len(payload["positions"]) or payload["dtype"] != "float16":
+        raise ValueError("invalid page-mass payload")
+    raw = base64.b64decode(payload["page_mass_b64"], validate=True) if payload["page_mass_b64"] else b""
+    return list(payload["positions"]), np.frombuffer(raw, dtype=np.float16).reshape(shape).astype(np.float32)
 
 
 class ScoreReader(Protocol):

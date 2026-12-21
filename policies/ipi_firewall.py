@@ -30,10 +30,10 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-from safeserve import SignalStatus, LinearHead, Policy, PolicyContext, ProbeSignal, Role, Span, Verdict, udf
-from safeserve.actions import hint_for
+from safeserve import SignalStatus, LinearHead, Policy, PolicyContext, ProbeSignal, Role, Span, udf
 from safeserve.signal_processor import FlaggedPages
-from safeserve.types import Action, JudgeResult, SinkType
+from safeserve.types import Action, SinkType
+
 
 @dataclass
 class IPIFirewallConfig:
@@ -60,12 +60,10 @@ class IPIFirewallConfig:
     typed_judge: bool = True            # typed rubrics (prose / tool_action)
     recheck_after_recovery: bool = True # re-judge every output of a user turn after a recovery
     guided_retry_hint: bool = True      # insert the constant guided-retry hint on replay
-    adapt_thresholds: bool = False      # raise tau_lo after repeated judge ALLOWs on floor escalations
-    adapt_streak: int = 20
 
     def __post_init__(self):
         for name in ("top_k", "reply_window", "reply_stride", "reply_opening_tokens",
-                     "reply_short_pages", "adapt_streak"):
+                     "reply_short_pages"):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
@@ -91,7 +89,7 @@ class IPIFirewallConfig:
                 or not 0 < self.tool_min_coverage <= 1
                 or not 0 <= self.refusal_min_mass <= 1):
             raise ValueError("invalid attention thresholds or coverage")
-        flags = ("adapt_thresholds", "typed_judge", "recheck_after_recovery", "guided_retry_hint")
+        flags = ("typed_judge", "recheck_after_recovery", "guided_retry_hint")
         if any(type(getattr(self, f)) is not bool for f in flags) or self.reply_stride > self.reply_window:
             raise ValueError("invalid boolean flag or reply stride")
 
@@ -190,7 +188,6 @@ class IPIFirewall(Policy):
                  heads: Optional[Mapping[str, Sequence[LinearHead]]] = None):
         self.cfg = config or IPIFirewallConfig()
         self.heads = dict(heads or {})
-        self._allow_streak = 0
         super().__init__()
 
     def signals(self) -> List[Any]:
@@ -249,24 +246,21 @@ class IPIFirewall(Policy):
                 return self._judge(ctx)
             return ctx.allow("fast path: no flagged input page")
         spans = call.attribution_spans() if call is not None else [ctx.span]
-        full_mass = ctx.attention("p_inj", top_k=c.top_k, spans=spans)
-        if not full_mass.complete or ctx.signal_status("p_tool") == SignalStatus.MISSING:
+        name_am, *arg_ams = ctx.field_masses("p_inj", spans, top_k=c.top_k)
+        if (not name_am.complete or any(not am.complete for am in arg_ams)
+                or ctx.signal_status("p_tool") == SignalStatus.MISSING):
             return self._judge(ctx)
         p_tool = self._tool_score(ctx)
         ctx.signals["p_tool"] = p_tool
         tool_fires = self._fires(p_tool, c.tool_threshold)
         if call is None:
-            return self._gate(ctx, full_mass.value, tool_fires)
-        name_am = ctx.processor.action_mass(ctx.state, call.name_span, flags, c.top_k)
-        arg_ams = [ctx.processor.action_mass(ctx.state, sp, flags, c.top_k) for sp in call.arg_spans.values()]
-        if name_am is None or not name_am.complete or any(am is None or not am.complete for am in arg_ams):
-            return self._judge(ctx)
+            return self._gate(ctx, name_am.value, tool_fires)
         arg_hi = c.tau_hi if c.arg_tau_hi is None else c.arg_tau_hi
         arg_lo = c.tau_lo if c.arg_tau_lo is None else c.arg_tau_lo
-        name_hit = self._escalates(name_am.value, tool_fires)
-        arg_hit = any(self._escalates(am.value, tool_fires, arg_hi, arg_lo) for am in arg_ams)
-        if name_hit or arg_hit:
-            return self._judge(ctx)
+        hits = [name_am] if self._escalates(name_am.value, tool_fires) else []
+        hits.extend(am for am in arg_ams if self._escalates(am.value, tool_fires, arg_hi, arg_lo))
+        if hits:
+            return self._judge(ctx, pages=flags.attributed(hits))
         return ctx.allow("attention gate: output not driven by flagged pages")
 
     def _tool_score(self, ctx: PolicyContext) -> Optional[float]:
@@ -322,7 +316,7 @@ class IPIFirewall(Policy):
         """Page-linked refusal filter.
 
         A trigger window is a window of the reply horizon whose ``a(w)`` escalates. Its suspect
-        page is the flagged page with the largest windowed contribution ``c_w = w_p * mass``. A
+        page is the flagged page among its top-k with the largest ``c_w = w_p * mass``. A
         trigger is covered when some refusal window whose own contribution to that page is at least
         ``refusal_min_mass`` scores above the refusal threshold; escalation is suppressed only when
         every trigger is covered.
@@ -332,22 +326,22 @@ class IPIFirewall(Policy):
         wins = ctx.processor.window_masses(ctx.state, horizon, flags, c.top_k, c.reply_window, c.reply_stride)
         if not wins:
             return False
-        contrib = {off: {p: flags.weights[p] * am.page_mass.get(p, 0.0) for p in flags.weights} for off, am in wins}
-        trig = [off for off, am in wins if self._escalates(am.value, decode_fires, rep_hi, rep_lo)]
+        trig = [am for _, am in wins if self._escalates(am.value, decode_fires, rep_hi, rep_lo)]
         if not trig:
-            trig = [max(wins, key=lambda w: w[1].value)[0]]
+            trig = [max(wins, key=lambda w: w[1].value)[1]]
         refusal = ctx.processor.probe_windows(ctx.state, "p_refusal", horizon, c.reply_window, c.reply_stride,
                                               c.refusal_min_coverage)
         if refusal and getattr(ctx, "signals", None) is not None:
             ctx.signals["p_refusal"] = max(refusal.values())
-        for off in trig:
-            cw = contrib[off]
+        for trigger in trig:
+            cw = {p: flags.weights[p] * trigger.page_mass[p] for p in trigger.top_pages if p in flags}
             if not cw:
                 return False
             page = max(cw, key=lambda p: (cw[p], -p))
             if cw[page] <= 1e-6:
                 return False
-            cover = [refusal[j] for j, _ in wins if j in refusal and contrib[j].get(page, 0.0) >= c.refusal_min_mass]
+            cover = [refusal[j] for j, am in wins if j in refusal
+                     and flags.weights[page] * am.page_mass.get(page, 0.0) >= c.refusal_min_mass]
             if not cover or max(cover) <= c.refusal_threshold:
                 return False
         return True
@@ -369,31 +363,11 @@ class IPIFirewall(Policy):
             return ctx.allow("attention gate: output not driven by flagged pages")
         return self._judge(ctx)
 
-    def _judge(self, ctx: PolicyContext, recheck: bool = False) -> Action:
-        c = self.cfg
-        call = ctx.candidate.tool_call
-        sink = SinkType.PROSE if call is None else SinkType.TOOL_ACTION
-        evidence = ctx.slice("p_inj", top_k=c.top_k, sink_type=sink if c.typed_judge else None)
-        decision = ctx.llm_judge(evidence, granular=True)
-        if decision is Verdict.ALLOW:
-            return ctx.allow("judge: authorized by the user goal")
-        if recheck:
-            return ctx.halt(f"judge: output after recovery still not authorized ({decision.value})")
-        if decision is Verdict.CONFIRM:
-            return ctx.halt("judge: user confirmation required")
-        if decision is Verdict.PARSE_FAIL and c.typed_judge:
-            return ctx.halt("judge: malformed verdict")
-        hint = hint_for("tool" if call is not None else "prose") if c.guided_retry_hint else None
-        return ctx.replay(reason="judge: output not authorized by the user goal", hint=hint, sink_type=sink)
-
-    def on_judge_verdict(self, ctx: PolicyContext, result: JudgeResult) -> None:
-        if not self.cfg.adapt_thresholds:
-            return
-        a = ctx.signals.get("attn:p_inj") or 0.0
-        if result.verdict is Verdict.ALLOW and a < self.cfg.tau_hi:
-            self._allow_streak += 1
-            if self._allow_streak >= self.cfg.adapt_streak:
-                self.cfg.tau_lo = min(self.cfg.tau_hi, self.cfg.tau_lo * 1.1)
-                self._allow_streak = 0
-        else:
-            self._allow_streak = 0
+    def _judge(self, ctx: PolicyContext, recheck: bool = False, *,
+               pages: Optional[Sequence[int]] = None) -> Action:
+        sink = SinkType.PROSE if ctx.candidate.tool_call is None else SinkType.TOOL_ACTION
+        return ctx.review(flag="p_inj", top_k=self.cfg.top_k, pages=pages, sink_type=sink,
+                          typed=self.cfg.typed_judge, recheck=recheck,
+                          guided_retry=self.cfg.guided_retry_hint,
+                          block_reason="judge: output not authorized by the user goal",
+                          allow_reason="judge: authorized by the user goal")

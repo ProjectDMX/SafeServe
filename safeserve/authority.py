@@ -56,11 +56,10 @@ def schema_properties(schema: Optional[Mapping[str, Any]]) -> Set[str]:
 
 @dataclass
 class AuthorityLedger:
-    """Trusted system / user text, untrusted tool text, and the trusted tool schemas of a session."""
+    """Trusted system / user text, and the trusted tool schemas of a session."""
 
     system_text: str = ""
     user_texts: List[str] = field(default_factory=list)
-    tool_texts: List[str] = field(default_factory=list)
     tool_schemas: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -75,9 +74,6 @@ class AuthorityLedger:
     def declared_args(self, tool: Optional[str], names: Iterable[Any]) -> List[str]:
         props = schema_properties(self.tool_schemas.get(tool)) if tool else set()
         return sorted({str(a) for a in names if str(a) in props and _IDENT.fullmatch(str(a))})
-
-    def trusted_user_summary(self, max_chars: int = 2000) -> str:
-        return "\n".join(self.user_texts)[-max_chars:]
 
     def dataflow_diff(self, tool: Optional[str] = None, arguments: Optional[Mapping[str, Any]] = None,
                       reply: Optional[str] = None) -> str:

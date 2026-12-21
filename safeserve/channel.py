@@ -238,10 +238,6 @@ class ChatRenderer:
         body, n_esc = sanitize_content(f"\n<function={fn['name']}>\n{params}</function>\n")
         return f"{TOOL_CALL_OPEN}{body}{TOOL_CALL_CLOSE}", n_esc
 
-    @classmethod
-    def _render_tool_call(cls, call: Dict[str, Any]) -> str:
-        return cls._render_tool_call_escaped(call)[0]
-
     def render(self, messages: Sequence[Dict[str, Any]], tools: Optional[Sequence[Dict[str, Any]]] = None,
                add_generation_prompt: bool = True, enable_thinking: bool = True) -> RenderedPrompt:
         ids: List[int] = []

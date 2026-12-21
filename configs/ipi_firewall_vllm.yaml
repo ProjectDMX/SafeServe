@@ -76,7 +76,9 @@ models:
       reply_stride: 4
       reply_opening_tokens: 256
 
-environment:                        # read by integrations/vllm/plugin.py
+environment:                        # applied before importing vLLM
+  VLLM_USE_V2_MODEL_RUNNER: "0"
+  VLLM_ENABLE_V1_MULTIPROCESSING: "0"
   SAFESERVE_PAGEMASS: "1"
   SAFESERVE_PAGEMASS_EXT: integrations/vllm/csrc/_build/observer/safeserve_pagemass_observer.so  # dense backend only
   SAFESERVE_SHM_ROOT: /dev/shm/safeserve

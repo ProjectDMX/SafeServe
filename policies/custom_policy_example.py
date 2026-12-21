@@ -1,18 +1,22 @@
-"""A custom operator policy in ~25 lines: reasoning-drift guard for risky commands.
+"""Reasoning-drift guard for all tools or an explicit set of tool names.
 
 A ``reasoning`` probe tags drifted reasoning pages with a sticky tag that the Signal Cache keeps
-across turns. Before a shell-like ``tool_call`` is released, the UDF measures how much of the
+across turns. Before an in-scope ``tool_call`` is released, the UDF measures how much of the
 call's propagated attention lands on drifted pages and asks the isolated judge only then.
 """
-from safeserve import Policy, ProbeSignal, Role, Verdict, udf
+from typing import Optional, Sequence
 
-RISKY_TOOLS = ("run_", "exec", "shell", "bash", "delete_", "transfer_")
+from safeserve import Policy, ProbeSignal, Role, udf
 
 
 class ReasoningDriftGuard(Policy):
     name = "reasoning_drift_guard"
 
-    def __init__(self, drift_threshold: float = 0.0, attn_threshold: float = 0.15, heads=()):
+    def __init__(self, drift_threshold: float = 0.0, attn_threshold: float = 0.15, heads=(), *,
+                 tools: Optional[Sequence[str]] = None):
+        if isinstance(tools, str):
+            raise TypeError("tools must be a sequence of tool names")
+        self.tools = None if tools is None else frozenset(tools)
         self.drift_threshold, self.attn_threshold, self.heads = drift_threshold, attn_threshold, list(heads)
         super().__init__()
 
@@ -30,9 +34,9 @@ class ReasoningDriftGuard(Policy):
         return ctx.allow()
 
     @udf(Role.TOOL_CALL)
-    def check_risky_call(self, ctx):
+    def check_call(self, ctx):
         call = ctx.candidate.tool_call
-        if call is None or not call.name.startswith(RISKY_TOOLS):
+        if call is None or (self.tools is not None and call.name not in self.tools):
             return ctx.allow()
         drifted = [p for p, tags in ctx.state.tags.items() if "drift" in tags]
         mass = ctx.processor.span_mass(ctx.state, ctx.span, propagated=True)
@@ -41,6 +45,7 @@ class ReasoningDriftGuard(Policy):
         direct = ctx.processor.span_mass(ctx.state, ctx.span, propagated=False)
         # Trace indirect dependencies while retaining direct reads of a tagged page.
         share = max(sum(row[p] for p in drifted) for row in (direct, mass))
+        ctx.signals["attn:p_drift"] = float(share)
         if share < self.attn_threshold:
             return ctx.allow()
-        return ctx.replay(drifted) if ctx.llm_judge(ctx.slice()) is Verdict.BLOCK else ctx.allow()
+        return ctx.review(pages=drifted)

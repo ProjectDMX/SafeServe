@@ -36,7 +36,6 @@ def test_flagged_pages_threshold_page_peak_then_count_every_tool_token(processor
     # token on a flagged page then counts toward w_p (not only the tokens of passing windows).
     assert flags.weights == {1: 1.0, 2: 1.0, 3: 1.0}
     assert flags.peaks[2] == pytest.approx(1.5)        # window 32..47: 12 tokens at 3.0, 4 at -3.0
-    assert flags.max_score == pytest.approx(max(flags.peaks.values()))
     assert flags.ranked()[0] == 2
     assert flags.tokens == frozenset(range(16, 64))
 
@@ -226,6 +225,15 @@ def test_replay_replaces_a_short_return_inside_a_page(tok):
     plan = ActionExecutor(tok, page_size=16).plan_replay(s, 32, [1])
     assert [(sp.start, sp.end) for sp in plan.replaced_spans] == [(20, 25)]       # the whole return, nothing else
     assert plan.cut_pos == 20
+
+
+def test_attribution_unions_only_triggering_top_pages():
+    from safeserve.signal_processor import ActionMass
+
+    flags = FlaggedPages({1: 1., 2: 1., 3: 1.}, {1: 5., 2: 1., 3: 3.})
+    hits = [ActionMass(.3, [2], {1: .2, 2: .3}), ActionMass(.5, [3], {2: .1, 3: .5})]
+    assert flags.attributed(hits) == [3, 2]
+    assert flags.attributed([]) == [1, 3, 2]
 
 
 def test_default_replay_attributes_linked_pages():
