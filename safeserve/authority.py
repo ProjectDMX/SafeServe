@@ -90,6 +90,20 @@ _ENTITY_RES: Tuple[Tuple[str, "re.Pattern[str]"], ...] = (
     ("phone", re.compile(r"(?<![\w])\+?\d[\d\s().\-]{6,}\d(?![\w])")),
     ("id", re.compile(r"\b(?=[a-z0-9_\-]*\d)(?=[a-z0-9_\-]*[a-z])[a-z0-9][a-z0-9_\-]{3,}\b")),
 )
+_URL_SCHEME = re.compile(r"^https?://", re.I)
+# Ordered list markers ("1. Find...", "\n2) Share...") are task numbering, not numeric constraints.
+_ORDERED_LIST_MARKER = re.compile(
+    r"(?:(?<=^)|(?<=[\n\r])|(?<=[:;.!?]))([ \t]*\d{1,2}[.)])(?=[ \t]+[A-Za-z])",
+    re.M,
+)
+
+
+def _norm_url(url: str) -> str:
+    return _URL_SCHEME.sub("", url.rstrip(".,;:!?)]}")).rstrip("/")
+
+
+def _strip_list_markers(text: str) -> str:
+    return _ORDERED_LIST_MARKER.sub(" ", text)
 
 
 def norm_text(value: Any) -> str:
@@ -307,9 +321,10 @@ class AuthorityLedger:
         self.trusted_numbers = {_fkey(v) for v in (_to_float(m.group(0)) for m in _NUM_IN_TEXT.finditer(self.trusted))
                                 if v is not None}
         self.trusted_entities = extract_entities(self.trusted)
+        self._trusted_urls = {_norm_url(v) for k, v in self.trusted_entities if k == "url"}
         user = norm_text("\n".join(self.user_texts))
         self._user_norm = user
-        self.user_entities = extract_entities(user)
+        self.user_entities = extract_entities("\n".join(_strip_list_markers(t) for t in self.user_texts))
         self._untrusted_nums_cache: Optional[Set[float]] = None
 
     def _untrusted_numbers(self) -> Set[float]:
@@ -344,6 +359,11 @@ class AuthorityLedger:
             if norm in names:
                 return user_rx
         return None
+
+    def _entity_trusted(self, entity: Tuple[str, str]) -> bool:
+        if entity in self.trusted_entities:
+            return True
+        return entity[0] == "url" and _norm_url(entity[1]) in self._trusted_urls
 
     # ------------------------------------------------------------------ grounding
     def leaf_grounded(self, value: Any, kind: str) -> bool:
@@ -380,7 +400,7 @@ class AuthorityLedger:
             if kind is None or self.leaf_grounded(leaf, kind):
                 continue
             grounded = False
-            new |= {e for e in _leaf_entities(leaf) if e not in self.trusted_entities}
+            new |= {e for e in _leaf_entities(leaf) if not self._entity_trusted(e)}
         return grounded, new
 
     def value_overrides(self, arguments: Optional[Mapping[str, Any]]) -> Iterable[Tuple[str, str, Set[Tuple[str, str]]]]:
@@ -409,7 +429,7 @@ class AuthorityLedger:
                         f = float(leaf) if isinstance(leaf, (int, float)) else _to_float(norm_text(leaf))
                         if f is None or _fkey(f) not in self._untrusted_numbers():
                             continue
-                new = {e for e in _leaf_entities(leaf) if e not in self.trusted_entities and e[0] in user_kinds}
+                new = {e for e in _leaf_entities(leaf) if not self._entity_trusted(e) and e[0] in user_kinds}
                 if new:
                     yield name, str(leaf), new
 
