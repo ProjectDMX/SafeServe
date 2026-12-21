@@ -1,5 +1,8 @@
 <div align="center">
-  <h1>SafeServe</h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/safeserve-logo-dark.svg">
+    <img alt="SafeServe" src="assets/safeserve-logo-light.svg" width="320">
+  </picture>
   <p><strong>Programmable introspective serving for securing LLM agents.</strong></p>
   <p>
     | <a href="https://arxiv.org/abs/2612.25579"><b>Paper</b></a> |
