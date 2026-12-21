@@ -85,6 +85,21 @@ class ActionMass:
     complete: bool = True
 
 
+def _rank_action(mass: np.ndarray, universe: Sequence[int], flagged: FlaggedPages, top_k: int,
+                 complete: bool, *, sparse: bool = False) -> Optional[ActionMass]:
+    pm = {p: float(mass[p]) if p < len(mass) else 0.0 for p in universe}
+    ranked = sorted(pm, key=lambda p: -pm[p])
+    if sparse and 0 < top_k < len(ranked):
+        # Backward propagation sums in a different order. Even one ulp can
+        # displace a flagged page at the cutoff, so defer to eager ordering.
+        cutoff = pm[ranked[top_k - 1]]
+        if cutoff - pm[ranked[top_k]] <= 1e-12 * max(1.0, abs(cutoff)):
+            return None
+    top = ranked[:top_k]
+    value = sum(flagged.weights[p] * pm[p] for p in top if p in flagged.weights)
+    return ActionMass(float(value), top, pm, complete)
+
+
 class SessionState:
     """Everything SafeServe knows about one agent session, aligned to its logical signal pages."""
 
@@ -822,10 +837,7 @@ class SignalProcessor:
         if mass is None:
             return None
         universe = list(pages) if pages is not None else self.input_pages(state)
-        pm = {p: float(mass[p]) if p < mass.shape[0] else 0.0 for p in universe}
-        top = sorted(pm, key=lambda p: -pm[p])[:top_k]
-        value = sum(flagged.weights[p] * pm[p] for p in top if p in flagged.weights)
-        return ActionMass(float(value), top, pm, flagged.complete and self.has_attention_rows(state, span))
+        return _rank_action(mass, universe, flagged, top_k, flagged.complete and self.has_attention_rows(state, span))
 
     def windowed_action_mass(self, state: SessionState, span: Span, flagged: FlaggedPages, top_k: int = 6,
                              window: int = 16, stride: int = 4, opening: int = 64) -> Optional[ActionMass]:
@@ -1180,6 +1192,25 @@ class SparseAttentionView:
         width = len(span_by_page[max(span_by_page)])
         return True, x[:min(width, max_width)] / cnt
 
+    def action_mass(
+        self,
+        state: SessionState,
+        attention: Sequence[Tuple[int, Mapping[int, float]]],
+        span: Span,
+        flagged: FlaggedPages,
+        top_k: int,
+        universe: Sequence[int],
+    ) -> Tuple[bool, Optional[ActionMass]]:
+        """Return (False, None) when the eager path must decide page membership."""
+        ok, mass = self.span_mass(state, attention, span)
+        if not ok or mass is None:
+            return ok, None
+        complete = flagged.complete and self.has_attention_rows(state, attention, span)
+        if complete is None:
+            return False, None
+        action = _rank_action(mass, universe, flagged, top_k, complete, sparse=True)
+        return action is not None, action
+
     def window_masses(
         self,
         state: SessionState,
@@ -1263,12 +1294,11 @@ class SparseAttentionView:
 
         out: List[Tuple[int, ActionMass]] = []
         for wi, (off, a, b, cnt) in enumerate(win_indices):
-            mass = mat[wi] / cnt
-            pm = {p: float(mass[p]) if p < max_width else 0.0 for p in universe}
-            top = sorted(pm, key=lambda p: -pm[p])[:top_k]
-            value = sum(flagged.weights[p] * pm[p] for p in top if p in flagged.weights)
             complete = flagged.complete and not any(a <= p < b for p in incomplete_all)
-            out.append((off, ActionMass(float(value), top, pm, complete)))
+            action = _rank_action(mat[wi] / cnt, universe, flagged, top_k, complete, sparse=True)
+            if action is None:
+                return False, []
+            out.append((off, action))
         return True, out
 
     def derived_pages(
