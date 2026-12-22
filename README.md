@@ -100,10 +100,10 @@ class SimpleIPIPolicy(Policy):
 ## Benchmarks
 
 <p align="center">
-  <img alt="SafeServe benchmarks: ASB attack success drops from 82.5% to 6.3% on Qwen3.5-27B and 43.1% to 5.0% on Flash-Next 125B, with 0.7%–1.4% false blocks, under 1.8% decode overhead, 94%–98% H100 peak throughput, and 3.7x faster 32K context recovery." src="assets/safeserve-benchmarks.svg" width="92%">
+  <img alt="SafeServe benchmarks on Qwen3.5-27B and Flash-Next 125B: ASB attack success drops to 6.3% and 5.0%, benign utility stays at 83.7% and 77.0%, AuthInstruct false blocks stay at 1.4% and 0.7%, and benign E2E latency stays within 1.01x to 1.05x." src="assets/safeserve-benchmarks.svg" width="96%">
 </p>
 
-<p align="center"><sub>Evaluated with the built-in indirect prompt injection firewall (reasoning enabled). Full tables and ablations in <a href="https://arxiv.org/abs/2612.25579">arXiv:2612.25579</a>.</sub></p>
+<p align="center"><sub>Agent Security Bench (reasoning enabled) · Under 1.8% decode overhead (BigRabbit RTX 4090) · 94%–98% H100 vLLM peak throughput · 3.7× faster recovery (86% KV reuse at 32K). Full tables in <a href="https://arxiv.org/abs/2612.25579">arXiv:2612.25579</a>.</sub></p>
 
 ## Citation & License
 
