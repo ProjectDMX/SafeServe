@@ -30,12 +30,13 @@ SafeServe runs programmable runtime guardrails directly inside [BigRabbit](https
 >
 > ```text
 > Set up SafeServe from https://github.com/ProjectDMX/SafeServe
-> Check my hardware (CPU-only, single consumer GPU, or multi-GPU/H100) and any existing BigRabbit or vLLM install.
-> Recommend the matching path (standalone CPU, BigRabbit native, or vLLM integration) and wait for my approval before installing packages or downloading models.
-> Follow the matching guide in the repo, run the verification tests, and show me a working guarded turn.
+> First ask me whether I want to deploy with BigRabbit (single GPU, native SafeServe via https://github.com/ProjectDMX/BigRabbit) or vLLM (multi-GPU / H100 via integrations/vllm/README.md).
+> With my permission, check my GPU, VRAM, disk space, and existing Python/CUDA/vLLM/DMI environment.
+> Summarize the planned installs and model download sizes, and wait for my approval before modifying my environment or downloading anything.
+> Once approved, finish setup, run the verification tests, and show me a working guarded turn.
 > ```
 
-**Standalone Python (CPU-only, NumPy only)**
+**Python SDK & tests**
 
 ```bash
 pip install -e '.[dev]'
