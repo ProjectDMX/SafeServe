@@ -44,12 +44,15 @@ jobs:
           python -m build
           twine check --strict dist/*
 
-      - name: Smoke-test wheel in a clean virtualenv
+      - name: Smoke-test wheel in a clean virtualenv outside checkout
         run: |
-          python -m venv /tmp/safeserve-wheel-smoke
-          /tmp/safeserve-wheel-smoke/bin/pip install dist/*.whl
-          /tmp/safeserve-wheel-smoke/bin/python -c "import safeserve, safeserve.policies, safeserve.integrations; print(safeserve.__file__)"
-          /tmp/safeserve-wheel-smoke/bin/python examples/quickstart_cpu.py
+          mkdir -p /tmp/safeserve-wheel-smoke/work
+          cp examples/quickstart_cpu.py /tmp/safeserve-wheel-smoke/work/quickstart_cpu.py
+          python -m venv /tmp/safeserve-wheel-smoke/venv
+          /tmp/safeserve-wheel-smoke/venv/bin/pip install dist/*.whl
+          cd /tmp/safeserve-wheel-smoke/work
+          /tmp/safeserve-wheel-smoke/venv/bin/python -I -c "import safeserve, safeserve.policies, safeserve.integrations; assert 'site-packages' in safeserve.__file__, safeserve.__file__; print(safeserve.__file__)"
+          /tmp/safeserve-wheel-smoke/venv/bin/python quickstart_cpu.py
 
       - uses: actions/upload-artifact@v4
         with:
