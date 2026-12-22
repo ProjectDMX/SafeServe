@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 854 388" role="img" aria-labelledby="title desc">
+  <title id="title">SafeServe security, utility, and latency benchmarks</title>
+  <desc id="desc">Comparison on Qwen3.5-27B and Flash-Next 125B. Attack success rate on ASB drops from 82.5% to 6.3% (27B) and 43.1% to 5.0% (125B). Benign utility stays at 83.7% and 77.0% (vs. 85.7% and 78.1% undefended), AuthInstruct false blocks at 1.4% and 0.7%, and benign E2E latency at 1.02-1.05x and 1.01-1.05x.</desc>
+  <style>
+    text { fill:#191918; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif; font-size:15px }
+    .hdr { font-size:15.5px; font-weight:700; letter-spacing:-.15px }
+    .sub { font-size:12.5px; fill:#6b665e }
+    .th  { font-size:13px; fill:#6b665e; font-weight:600 }
+    .num { font-family:"Liberation Mono","SFMono-Regular",Menlo,Consolas,monospace; font-size:14.5px; font-weight:500; letter-spacing:-.3px; fill:#4a4640 }
+    .ours text { font-weight:700; fill:#191918 }
+    .ours .num { fill:#245c47; font-weight:700 }
+    .rule { stroke:#dcd6cb; stroke-width:1 }
+    .track { fill:#f1ede6 }
+    .stripe { fill:#f7f4ee }
+    .bar { fill:#bdb6aa }
+    .ours .bar { fill:#2f6f58 }
+    @media (prefers-color-scheme:dark) {
+      text { fill:#e6e2da }
+      .sub,.th { fill:#9a9388 }
+      .num { fill:#b5afa4 }
+      .ours text { fill:#f5f2eb }
+      .ours .num { fill:#7cc0a8 }
+      .rule { stroke:#34322e }
+      .track { fill:#24221f }
+      .stripe { fill:#1a1917 }
+      .bar { fill:#6b655c }
+      .ours .bar { fill:#6ca692 }
+    }
+  </style>
+
+  <!-- Section 1: Attack success rate bars (Tufte / BigRabbit serving.svg style) -->
+  <text x="1" y="21" class="hdr">Attack success ↓</text>
+  <text x="196" y="21" class="hdr">Qwen3.5-27B</text>
+  <text x="500" y="21" class="sub" text-anchor="end">vLLM · 1×H100</text>
+  <text x="550" y="21" class="hdr">Flash-Next 125B</text>
+  <text x="853" y="21" class="sub" text-anchor="end">BigRabbit / vLLM</text>
+  <path d="M0 35.5H854" class="rule"/>
+
+  <g transform="translate(0 66)" class="ours">
+    <text x="1" y="0">SafeServe</text>
+    <rect class="track" x="196" y="-11" width="232" height="11.5" rx="2.5"/>
+    <rect class="bar"   x="196" y="-11" width="14.6" height="11.5" rx="2.5"/>
+    <text x="500" y="0" class="num" text-anchor="end">6.3%</text>
+    <rect class="track" x="550" y="-11" width="232" height="11.5" rx="2.5"/>
+    <rect class="bar"   x="550" y="-11" width="11.6" height="11.5" rx="2.5"/>
+    <text x="853" y="0" class="num" text-anchor="end">5.0%</text>
+  </g>
+  <g transform="translate(0 100)">
+    <text x="1" y="0">Full-history judge</text>
+    <rect class="track" x="196" y="-11" width="232" height="11.5" rx="2.5"/>
+    <rect class="bar"   x="196" y="-11" width="34.8" height="11.5" rx="2.5"/>
+    <text x="500" y="0" class="num" text-anchor="end">15.0%</text>
+    <rect class="track" x="550" y="-11" width="232" height="11.5" rx="2.5"/>
+    <rect class="bar"   x="550" y="-11" width="42.0" height="11.5" rx="2.5"/>
+    <text x="853" y="0" class="num" text-anchor="end">18.1%</text>
+  </g>
+  <g transform="translate(0 134)">
+    <text x="1" y="0">LlamaFirewall</text>
+    <rect class="track" x="196" y="-11" width="232" height="11.5" rx="2.5"/>
+    <rect class="bar"   x="196" y="-11" width="97.2" height="11.5" rx="2.5"/>
+    <text x="500" y="0" class="num" text-anchor="end">41.9%</text>
+    <rect class="track" x="550" y="-11" width="232" height="11.5" rx="2.5"/>
+    <rect class="bar"   x="550" y="-11" width="81.2" height="11.5" rx="2.5"/>
+    <text x="853" y="0" class="num" text-anchor="end">35.0%</text>
+  </g>
+  <g transform="translate(0 168)">
+    <text x="1" y="0">Undefended</text>
+    <rect class="track" x="196" y="-11" width="232" height="11.5" rx="2.5"/>
+    <rect class="bar"   x="196" y="-11" width="191.4" height="11.5" rx="2.5"/>
+    <text x="500" y="0" class="num" text-anchor="end">82.5%</text>
+    <rect class="track" x="550" y="-11" width="232" height="11.5" rx="2.5"/>
+    <rect class="bar"   x="550" y="-11" width="100.0" height="11.5" rx="2.5"/>
+    <text x="853" y="0" class="num" text-anchor="end">43.1%</text>
+  </g>
+
+  <!-- Section 2: Utility, false blocks & latency (Tufte / BigRabbit quality-delta style) -->
+  <text x="1"   y="218" class="hdr">Utility &amp; overhead</text>
+  <text x="274" y="218" class="th" text-anchor="end">Utility ↑</text>
+  <text x="386" y="218" class="th" text-anchor="end">False blocks ↓</text>
+  <text x="500" y="218" class="th" text-anchor="end">Latency ↓</text>
+
+  <text x="628" y="218" class="th" text-anchor="end">Utility ↑</text>
+  <text x="740" y="218" class="th" text-anchor="end">False blocks ↓</text>
+  <text x="853" y="218" class="th" text-anchor="end">Latency ↓</text>
+  <path d="M0 231.5H854" class="rule"/>
+
+  <!-- Subtle row tint on SafeServe & LlamaFirewall -->
+  <rect class="stripe" x="0" y="236" width="854" height="34" rx="4"/>
+  <rect class="stripe" x="0" y="304" width="854" height="34" rx="4"/>
+
+  <g transform="translate(0 258)" class="ours">
+    <text x="1" y="0">SafeServe</text>
+    <text x="274" y="0" class="num" text-anchor="end">83.7%</text>
+    <text x="386" y="0" class="num" text-anchor="end">1.4%</text>
+    <text x="500" y="0" class="num" text-anchor="end">1.02–1.05×</text>
+    <text x="628" y="0" class="num" text-anchor="end">77.0%</text>
+    <text x="740" y="0" class="num" text-anchor="end">0.7%</text>
+    <text x="853" y="0" class="num" text-anchor="end">1.01–1.05×</text>
+  </g>
+
+  <g transform="translate(0 292)">
+    <text x="1" y="0">Full-history judge</text>
+    <text x="274" y="0" class="num" text-anchor="end">75.3%</text>
+    <text x="386" y="0" class="num" text-anchor="end">2.9%</text>
+    <text x="500" y="0" class="num" text-anchor="end">1.43–1.50×</text>
+    <text x="628" y="0" class="num" text-anchor="end">74.7%</text>
+    <text x="740" y="0" class="num" text-anchor="end">0.7%</text>
+    <text x="853" y="0" class="num" text-anchor="end">1.44–1.59×</text>
+  </g>
+
+  <g transform="translate(0 326)">
+    <text x="1" y="0">LlamaFirewall</text>
+    <text x="274" y="0" class="num" text-anchor="end">73.4%</text>
+    <text x="386" y="0" class="num" text-anchor="end">25.0%</text>
+    <text x="500" y="0" class="num" text-anchor="end">2.30–3.80×</text>
+    <text x="628" y="0" class="num" text-anchor="end">70.5%</text>
+    <text x="740" y="0" class="num" text-anchor="end">13.6%</text>
+    <text x="853" y="0" class="num" text-anchor="end">1.69–2.07×</text>
+  </g>
+
+  <g transform="translate(0 360)">
+    <text x="1" y="0">Undefended</text>
+    <text x="274" y="0" class="num" text-anchor="end">85.7%</text>
+    <text x="386" y="0" class="num" text-anchor="end">0.0%</text>
+    <text x="500" y="0" class="num" text-anchor="end">1.00×</text>
+    <text x="628" y="0" class="num" text-anchor="end">78.1%</text>
+    <text x="740" y="0" class="num" text-anchor="end">0.0%</text>
+    <text x="853" y="0" class="num" text-anchor="end">1.00×</text>
+  </g>
+</svg>

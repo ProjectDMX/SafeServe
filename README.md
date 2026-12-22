@@ -30,12 +30,17 @@ SafeServe runs programmable runtime guardrails directly inside [BigRabbit](https
 >
 > ```text
 > Set up SafeServe from https://github.com/ProjectDMX/SafeServe
-> Check my hardware (CPU-only, single consumer GPU, or multi-GPU/H100) and any existing BigRabbit or vLLM install.
-> Recommend the matching path (standalone CPU, BigRabbit native, or vLLM integration) and wait for my approval before installing packages or downloading models.
-> Follow the matching guide in the repo, run the verification tests, and show me a working guarded turn.
+> First ask me whether I want to deploy with BigRabbit (single GPU, native SafeServe via https://github.com/ProjectDMX/BigRabbit) or vLLM (multi-GPU / H100 via integrations/vllm/README.md).
+> With my permission, check my GPU, VRAM, disk space, and existing Python/CUDA/vLLM/DMI environment.
+> Summarize the planned installs and model download sizes, and wait for my approval before modifying my environment or downloading anything.
+> Once approved, finish setup, run the verification tests, and show me a working guarded turn.
 > ```
 
-**Standalone Python (CPU-only, NumPy only)**
+**Manual setup**
+
+- **Single GPU (BigRabbit, built-in SafeServe)**: Install [BigRabbit](https://github.com/ProjectDMX/BigRabbit) and run `br start` (press **S** to enable Safety), or see [`integrations/bigrabbit/README.md`](integrations/bigrabbit/README.md) for custom server wiring.
+- **Multi-GPU / H100 (vLLM)**: Follow [`integrations/vllm/README.md`](integrations/vllm/README.md) to build the FlashAttention page-mass emitter and run `scripts/serve_vllm.py`.
+- **Python SDK & tests**:
 
 ```bash
 pip install -e '.[dev]'
@@ -43,7 +48,7 @@ CUDA_VISIBLE_DEVICES="" python -m pytest -q
 CUDA_VISIBLE_DEVICES="" python examples/quickstart_cpu.py
 ```
 
-[BigRabbit Guide](integrations/bigrabbit/README.md) · [vLLM Guide](integrations/vllm/README.md) · [Probe Heads](heads/README.md) · [Runtime Docs](docs/runtime.md) · [Model Configs](configs/ipi_firewall_vllm.yaml)
+[Probe Heads](heads/README.md) · [Runtime Docs](docs/runtime.md) · [Model Configs](configs/ipi_firewall_vllm.yaml)
 
 ## Programmable Policies
 
@@ -94,15 +99,11 @@ class SimpleIPIPolicy(Policy):
 
 ## Benchmarks
 
-Evaluated with the built-in indirect prompt injection firewall (reasoning enabled):
+<p align="center">
+  <img alt="SafeServe benchmarks on Qwen3.5-27B and Flash-Next 125B: ASB attack success drops to 6.3% and 5.0%, benign utility stays at 83.7% and 77.0%, AuthInstruct false blocks stay at 1.4% and 0.7%, and benign E2E latency stays within 1.01x to 1.05x." src="assets/safeserve-benchmarks.svg" width="96%">
+</p>
 
-| Metric | Qwen3.5-27B (vLLM, 1×H100) | Flash-Next 125B (BigRabbit 4090 / vLLM 2×H100) |
-| --- | --- | --- |
-| Attack success (ASB) | 82.5% → **6.3%** *(15.0% full-history judge)* | 43.1% → **5.0%** *(18.1% full-history judge)* |
-| False blocks (AuthInstruct) | **1.4%** | **0.7%** |
-| Benign latency | **1.02×–1.05×** | **1.01×–1.05×** |
-
-Across both models, SafeServe retains **94%–98%** of peak H100 vLLM throughput and reuses **86%** of KV blocks (**3.7×** faster recovery) at 32K context.
+<p align="center"><sub>Agent Security Bench (reasoning enabled) · Under 1.8% decode overhead (BigRabbit RTX 4090) · 94%–98% H100 vLLM peak throughput · 3.7× faster recovery (86% KV reuse at 32K). Full tables in <a href="https://arxiv.org/abs/2612.25579">arXiv:2612.25579</a>.</sub></p>
 
 ## Citation & License
 
