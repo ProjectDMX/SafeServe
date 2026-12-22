@@ -2,39 +2,41 @@
   <title id="title">SafeServe security, utility, and latency benchmarks</title>
   <desc id="desc">Comparison on Qwen3.5-27B and Flash-Next 125B. Attack success rate on ASB drops from 82.5% to 6.3% (27B) and 43.1% to 5.0% (125B). Benign utility stays at 83.7% and 77.0% (vs. 85.7% and 78.1% undefended), AuthInstruct false blocks at 1.4% and 0.7%, and benign E2E latency at 1.02-1.05x and 1.01-1.05x.</desc>
   <style>
-    text { fill:#191918; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif; font-size:15px }
+    text { fill:#111111; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif; font-size:15px }
     .hdr { font-size:15.5px; font-weight:700; letter-spacing:-.15px }
-    .sub { font-size:12.5px; fill:#6b665e }
-    .th  { font-size:13px; fill:#6b665e; font-weight:600 }
-    .num { font-family:"Liberation Mono","SFMono-Regular",Menlo,Consolas,monospace; font-size:14.5px; font-weight:500; letter-spacing:-.3px; fill:#4a4640 }
-    .ours text { font-weight:700; fill:#191918 }
-    .ours .num { fill:#245c47; font-weight:700 }
-    .rule { stroke:#dcd6cb; stroke-width:1 }
-    .track { fill:#f1ede6 }
-    .stripe { fill:#f7f4ee }
-    .bar { fill:#bdb6aa }
-    .ours .bar { fill:#2f6f58 }
+    .sub { font-size:12.5px; fill:#71717a }
+    .th  { font-size:13px; fill:#71717a; font-weight:600 }
+    .num { font-family:"Liberation Mono","SFMono-Regular",Menlo,Consolas,monospace; font-size:14.5px; font-weight:500; letter-spacing:-.3px; fill:#52525b }
+    .ours text { font-weight:700; fill:#111111 }
+    .ours .num { fill:#111111; font-weight:700 }
+    .rule { stroke:#e4e4e7; stroke-width:1 }
+    .vrule { stroke:#e4e4e7; stroke-width:1 }
+    .track { fill:#f4f4f5 }
+    .stripe { fill:#fafafa }
+    .bar { fill:#d4d4d8 }
+    .ours .bar { fill:#18181b }
     @media (prefers-color-scheme:dark) {
-      text { fill:#e6e2da }
-      .sub,.th { fill:#9a9388 }
-      .num { fill:#b5afa4 }
-      .ours text { fill:#f5f2eb }
-      .ours .num { fill:#7cc0a8 }
-      .rule { stroke:#34322e }
-      .track { fill:#24221f }
-      .stripe { fill:#1a1917 }
-      .bar { fill:#6b655c }
-      .ours .bar { fill:#6ca692 }
+      text { fill:#e4e4e7 }
+      .sub,.th { fill:#8a8a93 }
+      .num { fill:#a1a1aa }
+      .ours text { fill:#fafafa }
+      .ours .num { fill:#fafafa }
+      .rule,.vrule { stroke:#27272a }
+      .track { fill:#1f1f23 }
+      .stripe { fill:#18181b }
+      .bar { fill:#52525b }
+      .ours .bar { fill:#f4f4f5 }
     }
   </style>
 
-  <!-- Section 1: Attack success rate bars (Tufte / BigRabbit serving.svg style) -->
+  <!-- Section 1: Attack success rate bars -->
   <text x="1" y="21" class="hdr">Attack success ↓</text>
   <text x="196" y="21" class="hdr">Qwen3.5-27B</text>
   <text x="500" y="21" class="sub" text-anchor="end">vLLM · 1×H100</text>
   <text x="550" y="21" class="hdr">Flash-Next 125B</text>
   <text x="853" y="21" class="sub" text-anchor="end">BigRabbit / vLLM</text>
   <path d="M0 35.5H854" class="rule"/>
+  <path d="M525 8V178" class="vrule"/>
 
   <g transform="translate(0 66)" class="ours">
     <text x="1" y="0">SafeServe</text>
@@ -73,7 +75,7 @@
     <text x="853" y="0" class="num" text-anchor="end">43.1%</text>
   </g>
 
-  <!-- Section 2: Utility, false blocks & latency (Tufte / BigRabbit quality-delta style) -->
+  <!-- Section 2: Utility, false blocks & latency -->
   <text x="1"   y="218" class="hdr">Utility &amp; overhead</text>
   <text x="274" y="218" class="th" text-anchor="end">Utility ↑</text>
   <text x="386" y="218" class="th" text-anchor="end">False blocks ↓</text>
@@ -84,9 +86,9 @@
   <text x="853" y="218" class="th" text-anchor="end">Latency ↓</text>
   <path d="M0 231.5H854" class="rule"/>
 
-  <!-- Subtle row tint on SafeServe & LlamaFirewall -->
   <rect class="stripe" x="0" y="236" width="854" height="34" rx="4"/>
   <rect class="stripe" x="0" y="304" width="854" height="34" rx="4"/>
+  <path d="M525 204V372" class="vrule"/>
 
   <g transform="translate(0 258)" class="ours">
     <text x="1" y="0">SafeServe</text>
