@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 356" role="img" aria-labelledby="btitle bdesc">
+<title id="btitle">SafeServe Benchmark Summary</title>
+<desc id="bdesc">Agent Security Bench attack success rate drops from 82.5% to 6.3% (13x) on Qwen3.5-27B and from 43.1% to 5.0% (8.6x) on Flash-Next 125B, while keeping false blocks within 0.7% to 1.4%, decode overhead under 1.8%, H100 vLLM throughput at 94% to 98% of stock peak, and 32K context recovery 3.7x faster with 86% KV cache reuse.</desc>
+<style>
+svg{--bg:#f4efe6;--paper:#fcfaf6;--ink:#191918;--sub:#524f49;--muted:#7a756c;--rule:#e5ded2;--rim:#d8cfc0;--axis:#d8cfc0;--bar1:#c5bcb0;--bar2:#afa597;--coral:#c96442;--cink:#9e4222;--wash:#f7e6de;--green:#2f6f58;--gink:#1f5441;--gwash:#ddece5}
+@media (prefers-color-scheme:dark){svg{--bg:#1b1a18;--paper:#252320;--ink:#f3efe7;--sub:#bcb6ab;--muted:#90897e;--rule:#383530;--rim:#45413a;--axis:#45413a;--bar1:#524d46;--bar2:#696259;--coral:#e08262;--cink:#f5aa8e;--wash:#3b251d;--green:#6ca692;--gink:#8cc7b3;--gwash:#1d362d}}
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:var(--ink)}
+.bg{fill:var(--bg)}
+.card{fill:var(--paper);stroke:var(--rim);stroke-width:1.1}
+.rule{stroke:var(--rule);stroke-width:1.1;fill:none}
+.axis{stroke:var(--axis);stroke-width:1.2;fill:none}
+.bar-base{fill:var(--bar1)}
+.bar-mid{fill:var(--bar2)}
+.bar-coral{fill:var(--coral)}
+.bar-green{fill:var(--green)}
+.gpill{fill:var(--gwash)}
+.title{font-size:17px;font-weight:700;letter-spacing:-.2px}
+.subtitle{font-size:12px;fill:var(--muted)}
+.grp{font-size:12.5px;font-weight:700;fill:var(--ink)}
+.grp-sub{font-size:11.5px;fill:var(--muted);font-weight:500}
+.row-lbl{font-size:12px;fill:var(--sub)}
+.row-lbl-bold{font-size:12.5px;font-weight:700;fill:var(--gink)}
+.val-txt{font-size:12px;fill:var(--sub);font-weight:600}
+.val-green{font-size:12.5px;fill:var(--gink);font-weight:700}
+.gbadge{font-size:11px;fill:var(--gink);font-weight:700}
+.kicker{font-size:11px;font-weight:700;letter-spacing:.6px;fill:var(--muted)}
+.kpi-num{font-size:24px;font-weight:700;letter-spacing:-.4px;fill:var(--ink)}
+.kpi-num-g{font-size:24px;font-weight:700;letter-spacing:-.4px;fill:var(--gink)}
+.kpi-unit{font-size:13px;font-weight:600;fill:var(--sub)}
+.kpi-sub{font-size:11.5px;fill:var(--muted)}
+.accent-g{fill:var(--green)}
+.accent-c{fill:var(--coral)}
+</style>
+
+<!-- Warm editorial outer frame -->
+<rect class="bg" width="880" height="356" rx="16"/>
+
+<!-- Left panel: ASB Attack Success Rate -->
+<rect class="card" x="22" y="22" width="492" height="312" rx="12"/>
+<text class="title" x="42" y="49">Attack success rate (ASB)</text>
+<text class="subtitle" x="494" y="48" text-anchor="end">Lower is better</text>
+<path class="rule" d="M42 60H494"/>
+
+<!-- Group 1: Qwen3.5-27B -->
+<text class="grp" x="42" y="81">Qwen3.5-27B <tspan class="grp-sub">· vLLM, 1×H100</tspan></text>
+<path class="axis" d="M172 90V178"/>
+  <text class="row-lbl" x="162" y="104" text-anchor="end">Undefended</text>
+  <rect class="bar-base" x="172" y="92" width="239.2" height="15" rx="4"/>
+  <text class="val-txt" x="419.2" y="104">82.5%</text>
+  <text class="row-lbl" x="162" y="127" text-anchor="end">LlamaFirewall</text>
+  <rect class="bar-mid" x="172" y="115" width="121.5" height="15" rx="4"/>
+  <text class="val-txt" x="301.5" y="127">41.9%</text>
+  <text class="row-lbl" x="162" y="150" text-anchor="end">Full-history judge</text>
+  <rect class="bar-coral" x="172" y="138" width="43.5" height="15" rx="4"/>
+  <text class="val-txt" x="223.5" y="150">15.0%</text>
+  <text class="row-lbl-bold" x="162" y="173" text-anchor="end">SafeServe</text>
+  <rect class="bar-green" x="172" y="161" width="18.3" height="15" rx="4"/>
+  <text class="val-green" x="198.3" y="173">6.3%</text>
+  <rect class="gpill" x="238.3" y="159.5" width="54" height="18" rx="9"/>
+  <text class="gbadge" x="265.3" y="172.0" text-anchor="middle">13× ↓</text>
+
+<path class="rule" d="M42 193H494"/>
+
+<!-- Group 2: Flash-Next 125B -->
+<text class="grp" x="42" y="215">Flash-Next 125B <tspan class="grp-sub">· BigRabbit 4090 / vLLM 2×H100</tspan></text>
+<path class="axis" d="M172 224V312"/>
+  <text class="row-lbl" x="162" y="238" text-anchor="end">Undefended</text>
+  <rect class="bar-base" x="172" y="226" width="125.0" height="15" rx="4"/>
+  <text class="val-txt" x="305.0" y="238">43.1%</text>
+  <text class="row-lbl" x="162" y="261" text-anchor="end">LlamaFirewall</text>
+  <rect class="bar-mid" x="172" y="249" width="101.5" height="15" rx="4"/>
+  <text class="val-txt" x="281.5" y="261">35.0%</text>
+  <text class="row-lbl" x="162" y="284" text-anchor="end">Full-history judge</text>
+  <rect class="bar-coral" x="172" y="272" width="52.5" height="15" rx="4"/>
+  <text class="val-txt" x="232.5" y="284">18.1%</text>
+  <text class="row-lbl-bold" x="162" y="307" text-anchor="end">SafeServe</text>
+  <rect class="bar-green" x="172" y="295" width="14.5" height="15" rx="4"/>
+  <text class="val-green" x="194.5" y="307">5.0%</text>
+  <rect class="gpill" x="234.5" y="293.5" width="54" height="18" rx="9"/>
+  <text class="gbadge" x="261.5" y="306.0" text-anchor="middle">8.6× ↓</text>
+
+<!-- Right column: 3 stacked KPI cards (w=328, x=530..858) -->
+<!-- KPI 1: False blocks -->
+<rect class="card" x="530" y="22" width="328" height="96" rx="12"/>
+<rect class="accent-g" x="546" y="38" width="3.5" height="64" rx="1.75"/>
+<text class="kicker" x="562" y="49">FALSE BLOCKS (AUTHINSTRUCT)</text>
+<text class="kpi-num-g" x="562" y="80">0.7%–1.4%</text>
+<text class="kpi-sub" x="562" y="100">0.0% on NotInject · vs. 14%–25% baselines</text>
+
+<!-- KPI 2: Runtime efficiency -->
+<rect class="card" x="530" y="130" width="328" height="96" rx="12"/>
+<rect class="accent-g" x="546" y="146" width="3.5" height="64" rx="1.75"/>
+<text class="kicker" x="562" y="157">SERVING EFFICIENCY</text>
+<text class="kpi-num" x="562" y="188">&lt; 1.8% <tspan class="kpi-unit">decode overhead</tspan></text>
+<text class="kpi-sub" x="562" y="208">94%–98% H100 peak tok/s · 1.01×–1.05× E2E</text>
+
+<!-- KPI 3: Recovery -->
+<rect class="card" x="530" y="238" width="328" height="96" rx="12"/>
+<rect class="accent-c" x="546" y="254" width="3.5" height="64" rx="1.75"/>
+<text class="kicker" x="562" y="265">RECOVERY AT 32K CONTEXT</text>
+<text class="kpi-num" x="562" y="296">3.7× <tspan class="kpi-unit">faster · 86% KV reused</tspan></text>
+<text class="kpi-sub" x="562" y="316">1.69 s clean-prefix replay vs. 6.28 s re-prefill</text>
+</svg>
