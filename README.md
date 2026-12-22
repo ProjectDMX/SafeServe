@@ -36,7 +36,11 @@ SafeServe runs programmable runtime guardrails directly inside [BigRabbit](https
 > Once approved, finish setup, run the verification tests, and show me a working guarded turn.
 > ```
 
-**Python SDK & tests**
+**Manual setup**
+
+- **Single GPU (BigRabbit, built-in SafeServe)**: Install [BigRabbit](https://github.com/ProjectDMX/BigRabbit) and run `br start` (press **S** to enable Safety), or see [`integrations/bigrabbit/README.md`](integrations/bigrabbit/README.md) for custom server wiring.
+- **Multi-GPU / H100 (vLLM)**: Follow [`integrations/vllm/README.md`](integrations/vllm/README.md) to build the FlashAttention page-mass emitter and run `scripts/serve_vllm.py`.
+- **Python SDK & tests**:
 
 ```bash
 pip install -e '.[dev]'
@@ -44,7 +48,7 @@ CUDA_VISIBLE_DEVICES="" python -m pytest -q
 CUDA_VISIBLE_DEVICES="" python examples/quickstart_cpu.py
 ```
 
-[BigRabbit Guide](integrations/bigrabbit/README.md) · [vLLM Guide](integrations/vllm/README.md) · [Probe Heads](heads/README.md) · [Runtime Docs](docs/runtime.md) · [Model Configs](configs/ipi_firewall_vllm.yaml)
+[Probe Heads](heads/README.md) · [Runtime Docs](docs/runtime.md) · [Model Configs](configs/ipi_firewall_vllm.yaml)
 
 ## Programmable Policies
 
