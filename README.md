@@ -5,10 +5,11 @@
   </picture>
   <p><strong>Programmable introspective serving for securing LLM agents.</strong></p>
   <p>
-    | <a href="https://arxiv.org/abs/2612.25579"><b>Paper</b></a> |
-    <a href="integrations/bigrabbit/README.md"><b>BigRabbit Guide</b></a> |
-    <a href="integrations/vllm/README.md"><b>vLLM Guide</b></a> |
-    <a href="docs/runtime.md"><b>Runtime Docs</b></a> |
+    <a href="https://arxiv.org/abs/2612.25579"><b>Paper</b></a> &ensp;·&ensp;
+    <a href="#quick-start"><b>Quick Start</b></a> &ensp;·&ensp;
+    <a href="integrations/bigrabbit/README.md"><b>BigRabbit</b></a> &ensp;·&ensp;
+    <a href="integrations/vllm/README.md"><b>vLLM</b></a> &ensp;·&ensp;
+    <a href="docs/runtime.md"><b>Docs</b></a>
   </p>
 </div>
 
@@ -16,30 +17,25 @@
   <img alt="SafeServe catches indirect prompt injection inside the serving engine using internal signals and attention linking" src="assets/safeserve-hero.svg" width="92%">
 </p>
 
-Run multiple runtime guardrails (from indirect prompt injection firewalls to reasoning-drift monitors) directly inside vLLM and BigRabbit by reading live model internals, with **< 5% benign latency overhead** and **bitwise-identical attention outputs**.
+SafeServe runs programmable runtime guardrails directly inside [BigRabbit](https://github.com/ProjectDMX/BigRabbit) and [vLLM](https://github.com/vllm-project/vllm) by reading live model internals, with no separate guardrail model, no weight changes, and no scheduler edits.
 
-## About
+- **Up to 13× lower attack success.** Cuts Agent Security Bench hijacks from **82.5% → 6.3%** on Qwen3.5-27B and **43.1% → 5.0%** on Flash-Next 125B, with **≤ 1.4%** false blocks.
+- **Under 5% latency overhead.** Runs linear probes inside CUDA graphs via [DMI](https://github.com/ProjectDMX/DMI) and captures page attention in-kernel with bitwise-identical outputs.
+- **3.7× faster recovery.** Reuses **86%** of KV blocks at 32K context to replay from the clean prefix after a block.
 
-SafeServe is a programmable introspective serving runtime for [vLLM](https://github.com/vllm-project/vllm) and BigRabbit. It exposes live model internals (hidden states and page-level attention) as first-class runtime signals so operators can write multi-policy guardrails in Python over **signals**, host-side **user-defined functions (UDFs)**, and **actions**, without changing model weights or engine schedulers. Even when an agent fails across long contexts and multi-turn reasoning (for example, when reasoning reframes an injected instruction into a routine tool call), internal activations and attention retain early cues that SafeServe captures inside the forward pass:
+## Quick Start
 
-- **Multi-Policy Programmable Runtime**: Host multiple operator-defined guardrails concurrently (such as indirect prompt injection firewalls and reasoning-drift monitors) over one shared forward pass.
-- **Graph-Safe Role-Scoped Probes**: Runs frozen linear probes on GPU inside static CUDA graphs via [DMI](https://github.com/ProjectDMX/DMI) inline head hooks, scoped to agent roles (`tool_response`, `tool_call`, `reply`, `reasoning`).
-- **In-Kernel Attention Capture**: Sums per-page attention mass in registers inside fused FlashAttention split-KV and Triton QSA decode kernels with bitwise-identical attention outputs.
-- **Prefix-Aligned Signal Cache & Recovery**: Caches probe scores and multi-hop attention links alongside KV prefix blocks across turns, supporting bounded isolated verification (`slice`, `llm_judge`) and clean-prefix `replay`.
+> [!TIP]
+> Paste this into **Codex**, **Claude Code**, or another coding agent to set up SafeServe automatically.
+>
+> ```text
+> Set up SafeServe from https://github.com/ProjectDMX/SafeServe
+> Check my hardware (CPU-only, single consumer GPU, or multi-GPU/H100) and any existing BigRabbit or vLLM install.
+> Recommend the matching path (standalone CPU, BigRabbit native, or vLLM integration) and wait for my approval before installing packages or downloading models.
+> Follow the matching guide in the repo, run the verification tests, and show me a working guarded turn.
+> ```
 
-<div align="center">
-  <img alt="SafeServe Architecture" src="assets/architecture.png" width="95%">
-</div>
-
-## Getting Started
-
-| Mode | Target | Guide |
-| --- | --- | --- |
-| **Standalone Python (CPU)** | Policy authoring, unit tests, and offline replay (NumPy only) | Quick Start below |
-| **BigRabbit** | Single-GPU serving (e.g., Flash-Next 125B on 1×RTX 4090) with native bundled SafeServe & DMI | [`integrations/bigrabbit/README.md`](integrations/bigrabbit/README.md) |
-| **vLLM** | Multi-GPU / H100 serving (dense FlashAttention CUDA emitter & QSA plugin) | [`integrations/vllm/README.md`](integrations/vllm/README.md) |
-
-Run the standalone CPU runtime and test suite with zero external engine dependencies:
+**Standalone Python (CPU-only, NumPy only)**
 
 ```bash
 pip install -e '.[dev]'
@@ -47,20 +43,16 @@ CUDA_VISIBLE_DEVICES="" python -m pytest -q
 CUDA_VISIBLE_DEVICES="" python examples/quickstart_cpu.py
 ```
 
-Additional guides:
+[BigRabbit Guide](integrations/bigrabbit/README.md) · [vLLM Guide](integrations/vllm/README.md) · [Probe Heads](heads/README.md) · [Runtime Docs](docs/runtime.md) · [Model Configs](configs/ipi_firewall_vllm.yaml)
 
-- [Pretrained probe heads & training CLI](heads/README.md) (`heads/qwen3.5-27b/`, `heads/flash-next-125b/`)
-- [vLLM integration guide](integrations/vllm/README.md) (`csrc/build.py`, `scripts/serve_vllm.py`, `SafeServeWorker`)
-- [BigRabbit integration guide](integrations/bigrabbit/README.md) (native `br serve`, Triton QSA kernel, HTTP client)
-- [Runtime contracts and fail-closed notes](docs/runtime.md) · [Model configs](configs/ipi_firewall_vllm.yaml) (`configs/ipi_firewall_vllm.yaml`, `configs/ipi_firewall_bigrabbit.yaml`)
+## Programmable Policies
 
-## Writing a Policy
+Write concurrent guardrails in Python over live model **signals**, host-side **UDFs**, and runtime **actions** (`allow`, `review`, `slice` + `llm_judge`, `replay`, `halt`) sharing one forward pass.
 
-Every SafeServe policy defines three pieces and can run alongside other policies on the same `SafeServeRuntime(..., policies=[policy_a, policy_b])`:
+[IPI Firewall](policies/ipi_firewall.py) · [Reasoning Drift Guard](policies/custom_policy_example.py)
 
-- **Signals (`signals`)**: Which frozen linear probe heads to run on which roles (for example, `Role.TOOL_RESPONSE`, `Role.REASONING`, or `Role.TOOL_CALL`).
-- **UDF (`@udf(Role.XXX)`)**: Host-side Python logic triggered when an output segment finishes, with access to cached probe scores and cross-turn attention (`ctx.flagged`, `ctx.attention`).
-- **Actions (`ctx.*`)**: Built-in enforcement actions (`allow`, `review`, `slice` + `llm_judge`, `replay`, `halt`) or custom host-side actions.
+<details>
+<summary><strong>Example policy (<code>SimpleIPIPolicy</code>)</strong></summary>
 
 ```python
 from safeserve import Policy, ProbeSignal, Role, Verdict, udf
@@ -89,23 +81,33 @@ class SimpleIPIPolicy(Policy):
         return ctx.replay() if verdict is Verdict.BLOCK else ctx.allow()
 ```
 
-See [`policies/ipi_firewall.py`](policies/ipi_firewall.py) for the full IPI firewall (adding decode refusal filtering, reply gating, and per-turn denylisting) and [`policies/custom_policy_example.py`](policies/custom_policy_example.py) for a second policy (`ReasoningDriftGuard`) running concurrently on the same forward pass.
+</details>
+
+<details>
+<summary><strong>System architecture</strong></summary>
+
+<p align="center">
+  <img alt="SafeServe Architecture" src="assets/architecture.png" width="95%">
+</p>
+
+</details>
 
 ## Benchmarks
 
-Evaluated with the built-in indirect prompt injection (IPI) firewall policy on Qwen3.5-27B (1×H100, vLLM) and Flash-Next 125B MoE (2×H100 vLLM and 1×RTX 4090 BigRabbit), with reasoning enabled:
+Evaluated with the built-in indirect prompt injection firewall (reasoning enabled):
 
-| Metric | Result |
-| --- | --- |
-| Agent Security Bench attack success rate (27B / 125B) | 82.5% / 43.1% undefended → **6.3% / 5.0%** (vs. 15.0% / 18.1% full-history judge) |
-| False blocks on authorized tasks (AuthInstruct) | **≤ 1.4%** |
-| Recovery at 32K context | **86%** of KV blocks reused, **3.7×** faster recovery |
-| Throughput under load (H100 vLLM) | **94%–98%** of stock engine peak |
-| Sequential benign latency (BigRabbit, RTX 4090) | **1.01×–1.05×** of stock engine |
+| Metric | Qwen3.5-27B (vLLM, 1×H100) | Flash-Next 125B (BigRabbit 4090 / vLLM 2×H100) |
+| --- | --- | --- |
+| Attack success (ASB) | 82.5% → **6.3%** *(15.0% full-history judge)* | 43.1% → **5.0%** *(18.1% full-history judge)* |
+| False blocks (AuthInstruct) | **1.4%** | **0.7%** |
+| Benign latency | **1.02×–1.05×** | **1.01×–1.05×** |
 
-## Citation
+Across both models, SafeServe retains **94%–98%** of peak H100 vLLM throughput and reuses **86%** of KV blocks (**3.7×** faster recovery) at 32K context.
 
-If you use SafeServe in your research, please cite [our paper](https://arxiv.org/abs/2612.25579):
+## Citation & License
+
+<details>
+<summary><strong>BibTeX</strong> · <a href="https://arxiv.org/abs/2612.25579">SafeServe (arXiv:2612.25579)</a></summary>
 
 ```bibtex
 @misc{zhao2026safeservesecuringllmagents,
@@ -119,6 +121,6 @@ If you use SafeServe in your research, please cite [our paper](https://arxiv.org
 }
 ```
 
-## License
+</details>
 
-[Apache License 2.0](LICENSE).
+Licensed under [Apache License 2.0](LICENSE).
