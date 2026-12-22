@@ -32,7 +32,10 @@ dev = ["pytest>=7", "pyyaml>=6"]
 safeserve_pagemass = "safeserve.integrations.vllm.plugin:register"
 
 [project.urls]
+Homepage = "https://github.com/ProjectDMX/SafeServe"
 Repository = "https://github.com/ProjectDMX/SafeServe"
+Paper = "https://arxiv.org/abs/2612.25579"
+BigRabbit = "https://github.com/ProjectDMX/BigRabbit"
 DMI = "https://github.com/ProjectDMX/DMI"
 DMI-vLLM-Integration = "https://github.com/ProjectDMX/DMI-vLLM-Integration"
 

@@ -1,0 +1,8 @@
+graft configs
+graft docs
+graft examples
+graft heads
+graft scripts
+graft tests
+prune demo
+global-exclude __pycache__ *.py[cod]
