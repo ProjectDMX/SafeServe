@@ -1,13 +1,13 @@
 # IPI firewall configuration for vLLM (80 GB H100, thinking enabled).
 #
 # Probe heads are frozen linear classifiers stored as <probe>.npz (see scripts/train_probes.py and
-# policies.ipi_firewall.load_heads). Calibrate thresholds offline on benign sessions before deployment:
+# safeserve.policies.ipi_firewall.load_heads). Calibrate thresholds offline on benign sessions before deployment:
 # tau_hi at 1-5% FPR (stratified by context length for replies), tau_lo at 30% FPR, and
 # refusal_threshold at max(hijacked reply score) + 0.25 std.
 #
-# Page-mass backend selection (handled automatically by integrations/vllm/plugin.py):
+# Page-mass backend selection (handled automatically by safeserve/integrations/vllm/plugin.py):
 #   qwen3.5-27b      dense FlashAttention split-KV emitter (SAFESERVE_PAGEMASS_EXT)
-#   flash-next-125b  Triton QSA kernel on vLLM's QSA layers (integrations/vllm/qsa_plugin.py)
+#   flash-next-125b  Triton QSA kernel on vLLM's QSA layers (safeserve/integrations/vllm/qsa_plugin.py)
 # Both backends require cudagraph_mode: PIECEWISE so attention stays outside captured graphs.
 
 runtime:
@@ -80,5 +80,5 @@ environment:                        # applied before importing vLLM
   VLLM_USE_V2_MODEL_RUNNER: "0"
   VLLM_ENABLE_V1_MULTIPROCESSING: "0"
   SAFESERVE_PAGEMASS: "1"
-  SAFESERVE_PAGEMASS_EXT: integrations/vllm/csrc/_build/observer/safeserve_pagemass_observer.so  # dense backend only
+  SAFESERVE_PAGEMASS_EXT: safeserve/integrations/vllm/csrc/_build/observer/safeserve_pagemass_observer.so  # dense backend only
   SAFESERVE_SHM_ROOT: /dev/shm/safeserve

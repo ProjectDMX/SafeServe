@@ -4,7 +4,7 @@ import pathlib
 import numpy as np
 import pytest
 
-from policies import IPIFirewall, load_heads
+from safeserve.policies import IPIFirewall, load_heads
 from safeserve import ProbeRegistry, ProbeSignal, Role
 from safeserve.probes import LinearHead, ProbeSpec
 

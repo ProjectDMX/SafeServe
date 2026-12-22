@@ -1,12 +1,12 @@
-"""CUDA smoke tests. Build the dense observer as described in integrations/vllm/README.md."""
+"""CUDA smoke tests. Build the dense observer as described in safeserve/integrations/vllm/README.md."""
 import os
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from integrations.bigrabbit import qsa_pagemass as Q
-from integrations.vllm import plugin as P
+from safeserve.integrations.bigrabbit import qsa_pagemass as Q
+from safeserve.integrations.vllm import plugin as P
 from tests.reference.qsa import masked_indices, reference_page_mass
 
 torch = pytest.importorskip("torch")

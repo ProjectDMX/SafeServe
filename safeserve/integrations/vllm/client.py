@@ -23,9 +23,9 @@ import secrets
 from contextlib import ExitStack
 from typing import Any, Dict, Iterator, List, Optional
 
-from safeserve.probes import ProbeSpec
-from safeserve.runtime import DecodeStep, DecodeStream, Generation, GenerationRequest, prefill_arrays
-from safeserve.types import Role
+from ...probes import ProbeSpec
+from ...runtime import DecodeStep, DecodeStream, Generation, GenerationRequest, prefill_arrays
+from ...types import Role
 
 from .shm_sink import ShmReader, score_key
 

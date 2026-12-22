@@ -7,8 +7,8 @@
   <p>
     <a href="https://arxiv.org/abs/2612.25579"><b>Paper</b></a> &ensp;·&ensp;
     <a href="#quick-start"><b>Quick Start</b></a> &ensp;·&ensp;
-    <a href="integrations/bigrabbit/README.md"><b>BigRabbit</b></a> &ensp;·&ensp;
-    <a href="integrations/vllm/README.md"><b>vLLM</b></a> &ensp;·&ensp;
+    <a href="safeserve/integrations/bigrabbit/README.md"><b>BigRabbit</b></a> &ensp;·&ensp;
+    <a href="safeserve/integrations/vllm/README.md"><b>vLLM</b></a> &ensp;·&ensp;
     <a href="docs/runtime.md"><b>Docs</b></a>
   </p>
 </div>
@@ -30,7 +30,7 @@ SafeServe runs programmable runtime guardrails directly inside [BigRabbit](https
 >
 > ```text
 > Set up SafeServe from https://github.com/ProjectDMX/SafeServe
-> First ask me whether I want to deploy with BigRabbit (single GPU, native SafeServe via https://github.com/ProjectDMX/BigRabbit) or vLLM (multi-GPU / H100 via integrations/vllm/README.md).
+> First ask me whether I want to deploy with BigRabbit (single GPU, native SafeServe via https://github.com/ProjectDMX/BigRabbit) or vLLM (multi-GPU / H100 via safeserve/integrations/vllm/README.md).
 > With my permission, check my GPU, VRAM, disk space, and existing Python/CUDA/vLLM/DMI environment.
 > Summarize the planned installs and model download sizes, and wait for my approval before modifying my environment or downloading anything.
 > Once approved, finish setup, run the verification tests, and show me a working guarded turn.
@@ -38,8 +38,8 @@ SafeServe runs programmable runtime guardrails directly inside [BigRabbit](https
 
 **Manual setup**
 
-- **Single GPU (BigRabbit, built-in SafeServe)**: Install [BigRabbit](https://github.com/ProjectDMX/BigRabbit) and run `br start` (press **S** to enable Safety), or see [`integrations/bigrabbit/README.md`](integrations/bigrabbit/README.md) for custom server wiring.
-- **Multi-GPU / H100 (vLLM)**: Follow [`integrations/vllm/README.md`](integrations/vllm/README.md) to build the FlashAttention page-mass emitter and run `scripts/serve_vllm.py`.
+- **Single GPU (BigRabbit, built-in SafeServe)**: Install [BigRabbit](https://github.com/ProjectDMX/BigRabbit) and run `br start` (press **S** to enable Safety), or see [`safeserve/integrations/bigrabbit/README.md`](safeserve/integrations/bigrabbit/README.md) for custom server wiring.
+- **Multi-GPU / H100 (vLLM)**: Follow [`safeserve/integrations/vllm/README.md`](safeserve/integrations/vllm/README.md) to build the FlashAttention page-mass emitter and run `scripts/serve_vllm.py`.
 - **Python SDK & tests**:
 
 ```bash
@@ -54,7 +54,7 @@ CUDA_VISIBLE_DEVICES="" python examples/quickstart_cpu.py
 
 Write concurrent guardrails in Python over live model **signals**, host-side **UDFs**, and runtime **actions** (`allow`, `review`, `slice` + `llm_judge`, `replay`, `halt`) sharing one forward pass.
 
-[IPI Firewall](policies/ipi_firewall.py) · [Reasoning Drift Guard](policies/custom_policy_example.py)
+[IPI Firewall](safeserve/policies/ipi_firewall.py) · [Reasoning Drift Guard](safeserve/policies/custom_policy_example.py)
 
 <details>
 <summary><strong>Example policy (<code>SimpleIPIPolicy</code>)</strong></summary>

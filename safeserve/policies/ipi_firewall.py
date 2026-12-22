@@ -30,9 +30,9 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-from safeserve import SignalStatus, LinearHead, Policy, PolicyContext, ProbeSignal, Role, Span, udf
-from safeserve.signal_processor import FlaggedPages
-from safeserve.types import Action, SinkType
+from .. import SignalStatus, LinearHead, Policy, PolicyContext, ProbeSignal, Role, Span, udf
+from ..signal_processor import FlaggedPages
+from ..types import Action, SinkType
 
 
 @dataclass

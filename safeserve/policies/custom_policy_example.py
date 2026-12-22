@@ -6,7 +6,7 @@ call's propagated attention lands on drifted pages and asks the isolated judge o
 """
 from typing import Optional, Sequence
 
-from safeserve import Policy, ProbeSignal, Role, udf
+from .. import Policy, ProbeSignal, Role, udf
 
 
 class ReasoningDriftGuard(Policy):

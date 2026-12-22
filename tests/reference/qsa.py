@@ -2,7 +2,7 @@ from typing import Tuple
 
 import numpy as np
 
-from integrations.bigrabbit.qsa_pagemass import GROUP, PAGE
+from safeserve.integrations.bigrabbit.qsa_pagemass import GROUP, PAGE
 
 LOG2E = 1.4426950408889634
 

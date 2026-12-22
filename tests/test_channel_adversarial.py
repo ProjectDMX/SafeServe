@@ -4,7 +4,7 @@ import random
 
 import pytest
 
-from policies import IPIFirewall
+from safeserve.policies import IPIFirewall
 from safeserve import ChatRenderer, DecodeRoleTracker, Role, SafeServeRuntime, parse_tool_call, sanitize_content
 from safeserve.channel import _CTRL_RE, CONTROL_TOKEN_STRINGS, SegmentEnd
 from safeserve.testing import Segment, SimulatedEngine, keyword_judge

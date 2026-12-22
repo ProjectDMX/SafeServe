@@ -12,11 +12,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from integrations.bigrabbit import qsa_pagemass as Q
-from integrations.vllm import plugin as P
-from integrations.vllm.shm_sink import ShmReader, ShmSink
-from integrations.vllm import worker as W
-from integrations.vllm.worker import ProbeBinding, RingScoreConsumer
+from safeserve.integrations.bigrabbit import qsa_pagemass as Q
+from safeserve.integrations.vllm import plugin as P
+from safeserve.integrations.vllm.shm_sink import ShmReader, ShmSink
+from safeserve.integrations.vllm import worker as W
+from safeserve.integrations.vllm.worker import ProbeBinding, RingScoreConsumer
 from safeserve import Role
 from tests.reference import dense as dense_ref, qsa
 
@@ -243,7 +243,7 @@ class _FakeWorker:
 
 
 def test_vllm_client_streams_decode_with_roles(tmp_path, monkeypatch):
-    from integrations.vllm.client import VLLMEngineClient
+    from safeserve.integrations.vllm.client import VLLMEngineClient
     from safeserve.probes import ObservationPlan
     from safeserve.runtime import GenerationRequest
     from safeserve.testing import ToyTokenizer
@@ -270,7 +270,7 @@ def test_vllm_client_streams_decode_with_roles(tmp_path, monkeypatch):
 
 
 def test_vllm_client_releases_abandoned_requests(tmp_path, monkeypatch):
-    from integrations.vllm.client import VLLMEngineClient
+    from safeserve.integrations.vllm.client import VLLMEngineClient
     from safeserve.probes import ObservationPlan
     from safeserve.runtime import GenerationRequest
     from safeserve.testing import ToyTokenizer
@@ -293,7 +293,7 @@ def test_vllm_client_releases_abandoned_requests(tmp_path, monkeypatch):
 
 # ------------------------------------------------------------------------- build patches
 def _load_build():
-    spec = importlib.util.spec_from_file_location("safeserve_build", ROOT / "integrations/vllm/csrc/build.py")
+    spec = importlib.util.spec_from_file_location("safeserve_build", ROOT / "safeserve/integrations/vllm/csrc/build.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -357,7 +357,7 @@ def test_qsa_triton_kernel_in_interpreter():
     script = textwrap.dedent("""
         import numpy as np, torch
         from tests.reference import qsa
-        from integrations.bigrabbit import qsa_pagemass as Q
+        from safeserve.integrations.bigrabbit import qsa_pagemass as Q
         rng = np.random.default_rng(0)
         rows, h, hkv, d, n_ctx, kvb, topk = 2, 4, 2, 16, 96, 16, 32
         q = rng.standard_normal((rows, h, d)).astype(np.float32)
@@ -466,13 +466,13 @@ class _FakeHTTP:
 
 
 def test_client_requires_exact_request_id():
-    from integrations.bigrabbit.client import uid_from_rid
+    from safeserve.integrations.bigrabbit.client import uid_from_rid
     assert uid_from_rid("other-user-42") is None
     assert uid_from_rid("cmpl-42") == 42
 
 
 def test_bigrabbit_client_merges_rows_and_scores():
-    from integrations.bigrabbit.client import BigRabbitEngineClient
+    from safeserve.integrations.bigrabbit.client import BigRabbitEngineClient
     from safeserve.probes import ObservationPlan
     from safeserve.runtime import GenerationRequest
     from safeserve.testing import ToyTokenizer
@@ -575,7 +575,7 @@ def test_vllm_qsa_observing_kernel_in_interpreter():
     script = textwrap.dedent("""
         import numpy as np, torch
         from tests.reference import qsa_vllm as R
-        from integrations.vllm import qsa_kernels as K
+        from safeserve.integrations.vllm import qsa_kernels as K
         rng = np.random.default_rng(3)
         rows, h, hkv, d, n_ctx, kvb, topk = 3, 4, 2, 16, 128, 16, 48
         q = rng.standard_normal((rows, h, d)).astype(np.float32)
@@ -701,7 +701,7 @@ def _qsa_kernels(calls):
 @pytest.mark.parametrize("width", [32, 2051])
 def test_qsa_plugin_hooks_monitored_layers_only(width):
     torch = _torch()
-    from integrations.vllm import qsa_plugin as QP
+    from safeserve.integrations.vllm import qsa_plugin as QP
 
     calls = []
     forwarded = []

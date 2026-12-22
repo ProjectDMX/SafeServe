@@ -4,7 +4,7 @@ import json
 import numpy as np
 import pytest
 
-from policies import IPIFirewall, IPIFirewallConfig, ReasoningDriftGuard
+from safeserve.policies import IPIFirewall, IPIFirewallConfig, ReasoningDriftGuard
 from safeserve import (ActionKind, DecodeStep, Generation, LinearHead, Policy, ProbeSignal,
                        Role, SafeServeRuntime, SessionState, SignalStatus, Span, parse_tool_call)
 from safeserve.channel import IncrementalDecoder, token_char_offsets

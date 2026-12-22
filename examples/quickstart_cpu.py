@@ -6,7 +6,7 @@ import sys
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from policies import IPIFirewall
+from safeserve.policies import IPIFirewall
 from safeserve import ActionKind, Role, SafeServeRuntime
 from safeserve.testing import Segment, SimulatedEngine, ToyTokenizer, keyword_judge
 

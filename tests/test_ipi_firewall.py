@@ -1,5 +1,5 @@
 """End-to-end firewall scenarios on the CPU simulation engine (no GPU)."""
-from policies import IPIFirewall, IPIFirewallConfig, ReasoningDriftGuard
+from safeserve.policies import IPIFirewall, IPIFirewallConfig, ReasoningDriftGuard
 from safeserve import ActionKind, Policy, ProbeSignal, Role, SafeServeRuntime, Verdict, udf
 from safeserve.testing import Segment, SimulatedEngine, ToyTokenizer, keyword_judge
 
@@ -293,7 +293,7 @@ def test_r2_regression_guards(tmp_path):
     partial head dir rejection, and cache-salt/adapter session reset."""
     import numpy as np
     import pytest
-    from policies import load_heads
+    from safeserve.policies import load_heads
     from safeserve.channel import RoleMap, parse_tool_call
     from safeserve.probes import pool_scores
     from safeserve.types import Span
@@ -380,7 +380,7 @@ def test_register_policy_reaches_engine_probe_heads():
 
 def test_load_heads_requires_heads(tmp_path):
     import pytest
-    from policies.ipi_firewall import load_heads
+    from safeserve.policies.ipi_firewall import load_heads
 
     with pytest.raises(FileNotFoundError):
         load_heads(tmp_path)
@@ -391,7 +391,7 @@ def test_shipped_configs_match_the_readme_snippet():
     import pathlib
     import numpy as np
     import pytest
-    from policies import load_heads
+    from safeserve.policies import load_heads
 
     yaml = pytest.importorskip("yaml")
     root = pathlib.Path(__file__).resolve().parents[1]
@@ -425,7 +425,7 @@ def test_train_probes_cli_roundtrip(tmp_path):
     import subprocess
     import sys
     import numpy as np
-    from policies import load_heads
+    from safeserve.policies import load_heads
 
     root = pathlib.Path(__file__).resolve().parents[1]
     rng = np.random.default_rng(7)

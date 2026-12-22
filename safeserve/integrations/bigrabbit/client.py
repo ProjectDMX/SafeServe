@@ -29,7 +29,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Proto
 
 import numpy as np
 
-from safeserve.runtime import DecodeStream, Generation, GenerationRequest, prefill_arrays
+from ...runtime import DecodeStream, Generation, GenerationRequest, prefill_arrays
 
 
 def uid_from_rid(rid) -> Optional[int]:

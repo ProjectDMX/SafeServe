@@ -12,9 +12,9 @@ if __package__ in (None, ""):
 
 import yaml
 
-from integrations.vllm.client import VLLMEngineClient
-from integrations.vllm.shm_sink import instance_root
-from policies import IPIFirewall, IPIFirewallConfig, load_heads
+from safeserve.integrations.vllm.client import VLLMEngineClient
+from safeserve.integrations.vllm.shm_sink import instance_root
+from safeserve.policies import IPIFirewall, IPIFirewallConfig, load_heads
 from safeserve import HFTokenizer, SafeServeRuntime
 
 
@@ -57,7 +57,7 @@ def main(argv: list[str] | None = None) -> int:
         model=model_path,
         tensor_parallel_size=profile["tensor_parallel_size"],
         enable_prefix_caching=profile.get("enable_prefix_caching", True),
-        worker_cls="integrations.vllm.vllm_worker.SafeServeWorker",
+        worker_cls="safeserve.integrations.vllm.vllm_worker.SafeServeWorker",
         async_scheduling=False,
         compilation_config={"cudagraph_mode": profile.get("cudagraph_mode", "PIECEWISE")},
         additional_config={

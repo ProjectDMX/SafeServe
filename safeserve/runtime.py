@@ -127,7 +127,7 @@ class Generation:
 
 
 class EngineClient(Protocol):
-    """What SafeServe needs from a serving engine (see ``integrations/vllm`` and ``integrations/bigrabbit``).
+    """What SafeServe needs from a serving engine (see ``safeserve.integrations``).
 
     An engine that evaluates probe heads itself may also implement ``register_probe(spec)`` and
     ``unregister_probe(name)``; the runtime calls them whenever a policy declares or drops a probe.

@@ -61,7 +61,7 @@ still recorded; `complete` turns true once the request finished. `DELETE` drops 
 `client.decode_payload` turns the response into `(positions, page_mass)`.
 
 ```python
-from integrations.bigrabbit.client import BigRabbitEngineClient
+from safeserve.integrations.bigrabbit.client import BigRabbitEngineClient
 
 client = BigRabbitEngineClient("http://127.0.0.1:8000", tok, score_reader=read_scores,
                                monitors={"p_tool": "ipi_tool"})

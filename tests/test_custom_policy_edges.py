@@ -4,7 +4,7 @@ import itertools
 import numpy as np
 import pytest
 
-from policies import ReasoningDriftGuard
+from safeserve.policies import ReasoningDriftGuard
 from safeserve import (
     ActionKind, Candidate, Policy, PolicyContext, PolicyExecutor, ProbeRegistry, Role, SafeServeRuntime,
     SessionState, SignalProcessor, Span, parse_tool_call, udf,

@@ -7,7 +7,7 @@ from types import SimpleNamespace as NS
 import numpy as np
 import pytest
 
-from policies import IPIFirewall, IPIFirewallConfig
+from safeserve.policies import IPIFirewall, IPIFirewallConfig
 from safeserve import (
     ActionKind, Candidate, ChatRenderer, Policy, PolicyContext, Role, SafeServeRuntime,
     SessionState, Span, parse_tool_call, udf,

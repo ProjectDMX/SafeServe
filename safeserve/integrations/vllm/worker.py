@@ -32,7 +32,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from safeserve.types import Role
+from ...types import Role
 
 from .shm_sink import ShmSink, score_key
 from .plugin import normalize_request_id

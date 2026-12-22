@@ -4,7 +4,7 @@ This directory ships the frozen linear probe heads used in SafeServe's evaluatio
 **Qwen3.5-27B** (`heads/qwen3.5-27b/`) and **Flash-Next 125B** (`heads/flash-next-125b/`).
 Each `<probe>.npz` file contains `layers`, `weights` (`[L, D]`, FP32), `bias` (`[L]`, FP32), and
 optional `mean`/`std` standardization arrays (`[L, D]`, FP32), matching
-`policies.ipi_firewall.load_heads`.
+`safeserve.policies.ipi_firewall.load_heads`.
 
 All probes were trained offline on public datasets (SEP, LLMail-Inject, WAInjectBench, and
 PromptShield) and frozen prior to evaluation. Multi-layer probes store per-layer weights pre-scaled

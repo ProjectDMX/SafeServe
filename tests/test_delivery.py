@@ -7,11 +7,11 @@ from types import SimpleNamespace as NS
 import numpy as np
 import pytest
 
-from integrations.bigrabbit import qsa_pagemass as Q
-from integrations.bigrabbit.client import BigRabbitEngineClient
-from integrations.vllm.client import VLLMEngineClient
-from integrations.vllm import plugin as P, worker as W
-from integrations.vllm.shm_sink import ShmReader, ShmSink, instance_root
+from safeserve.integrations.bigrabbit import qsa_pagemass as Q
+from safeserve.integrations.bigrabbit.client import BigRabbitEngineClient
+from safeserve.integrations.vllm.client import VLLMEngineClient
+from safeserve.integrations.vllm import plugin as P, worker as W
+from safeserve.integrations.vllm.shm_sink import ShmReader, ShmSink, instance_root
 from safeserve import GenerationRequest, ObservationPlan, Role, SessionState, SignalCache, SignalProcessor
 from tests.conftest import role_map
 from tests.test_integrations_unit import _FakeEngine, _FakeHTTP, _FakeWorker, _load_build
@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_quickstarts_match_miso_contract():
-    for path in ("integrations/vllm/README.md",):
+    for path in ("safeserve/integrations/vllm/README.md",):
         text = (ROOT / path).read_text()
         for key in ('"dmx_inline_head_slots": 16', '"dmx_per_hook_request_gather": True',
                     '"dmx_prefill_selection": True', 'VLLM_USE_V2_MODEL_RUNNER=0',
@@ -251,7 +251,7 @@ def test_qsa_layout_and_capacity_rejections():
 
 def test_cpp_geometry_on_cpu(tmp_path):
     binary = tmp_path / "contract"
-    subprocess.run(["c++", "-std=c++17", "-x", "c++", "-", "-I", str(ROOT/"integrations/vllm/csrc"),
+    subprocess.run(["c++", "-std=c++17", "-x", "c++", "-", "-I", str(ROOT/"safeserve/integrations/vllm/csrc"),
                     "-o", str(binary)], input="""
 #include "safeserve_layout_checks.h"
 #include <cassert>
@@ -367,7 +367,7 @@ def test_vllm_rejects_unsynchronized_engine(monkeypatch, tok, mp, async_scheduli
 
 @pytest.mark.parametrize("fault", ["register", "unregister", "rollback"])
 def test_collective_failure_rolls_back_every_attempt(tmp_path, monkeypatch, tok, fault):
-    from policies import IPIFirewall
+    from safeserve.policies import IPIFirewall
     from safeserve import LinearHead, SafeServeRuntime
 
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
