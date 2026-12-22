@@ -26,7 +26,7 @@ from .types import (
     ReplayPlan, Role, SinkType, Span, ToolCall, TurnMemory, Verdict,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "HINTS", "HINT_PROSE", "HINT_TOOL", "RUBRICS", "AuthorityLedger", "JudgeResult", "Rejection", "SinkType",

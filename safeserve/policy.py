@@ -79,6 +79,15 @@ class Policy:
         """Signals this policy needs. Probes are registered with the shared probe registry."""
         return []
 
+    def attention_thresholds(self) -> Tuple[float, ...]:
+        """Attention masses at which a decision of this policy flips, including per-page floors.
+
+        A sparse evaluator sums attention in a different order than eager propagation. It replays
+        eagerly when a mass is within rounding of one of these values. Read live settings here so
+        thresholds adapted by ``on_judge_verdict`` stay current.
+        """
+        return ()
+
     def udf(self, *roles: Role) -> Callable[[UDF], UDF]:
         """Functional binding: ``@policy.udf(Role.REPLY) def check(ctx): ...``."""
 
@@ -174,11 +183,7 @@ class PolicyContext:
         flags = self.flagged(flag, threshold)
         masses = []
         best = ActionMass(0.0, [], {}, complete=False)
-        for sp in spans:
-            if windowed:
-                am = self.processor.windowed_action_mass(self.state, sp, flags, top_k, window, stride, opening)
-            else:
-                am = self.processor.action_mass(self.state, sp, flags, top_k)
+        for am in self.processor.field_masses(self.state, spans, flags, top_k, windowed, window, stride, opening):
             masses.append(am or ActionMass(0.0, [], {}, complete=False))
             if am is not None and (not best.top_pages or am.value > best.value):
                 best = am
@@ -314,6 +319,11 @@ class PolicyExecutor:
     @property
     def roles(self) -> Tuple[Role, ...]:
         return tuple(sorted({r for p in self.policies.values() for r in p.roles}, key=lambda r: r.code))
+
+    def attention_thresholds(self) -> Tuple[float, ...]:
+        """Distinct positive thresholds declared by the registered policies. Masses are never
+        negative and a zero mass is exact, so a zero threshold is never ambiguous."""
+        return tuple(sorted({float(t) for p in self.policies.values() for t in p.attention_thresholds() if t > 0}))
 
     def handles(self, role: Role, text: Optional[str] = None) -> bool:
         """Position-only report replay has no text. Live blank replies need no review."""

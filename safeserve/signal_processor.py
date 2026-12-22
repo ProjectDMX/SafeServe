@@ -64,13 +64,16 @@ class FlaggedPages:
     def ranked(self) -> List[int]:
         return sorted(self.weights, key=lambda p: -self.peaks.get(p, 0.0))
 
+    def linked(self, am: ActionMass) -> List[int]:
+        """Flagged pages among the top pages that the span attended to, by decreasing mass."""
+        return [p for p in am.top_pages if p in self and am.page_mass[p] > 0]
+
     def attributed(self, masses: Sequence[ActionMass]) -> List[int]:
         """Rank by the strongest link to a triggering field, falling back to probe peaks."""
         linked = {}
         for am in masses:
-            for p in am.top_pages:
-                if p in self and am.page_mass[p] > 0:
-                    linked[p] = max(linked.get(p, 0.0), am.page_mass[p])
+            for p in self.linked(am):
+                linked[p] = max(linked.get(p, 0.0), am.page_mass[p])
         return sorted(linked, key=lambda p: (-linked[p], -self.peaks.get(p, 0.0))) or self.ranked()
 
 
@@ -85,19 +88,62 @@ class ActionMass:
     complete: bool = True
 
 
+def _ambiguous(a: float, b: float) -> bool:
+    """True when rounding in a different summation order could swap ``a`` and ``b``."""
+    return abs(a - b) <= 1e-12 * max(1.0, abs(b))
+
+
+def _ambiguous_order(masses: Sequence[ActionMass], flagged: FlaggedPages) -> bool:
+    """True when two different linked pages tie, so that rounding could swap their attribution order.
+    One page with equal mass in several spans cannot change the order."""
+    links = sorted((am.page_mass[p], p) for am in masses for p in flagged.linked(am))
+    return any(p != q and _ambiguous(a, b) for (a, p), (b, q) in zip(links, links[1:]))
+
+
+def _ambiguous_best(masses: Sequence[ActionMass], flagged: FlaggedPages) -> bool:
+    """True when rounding could select a span or window that attributes other pages."""
+    best = max(masses, key=lambda am: am.value, default=None)
+    if best is None or best.value <= 0:
+        return False
+    pages = flagged.linked(best)
+    return any(_ambiguous(am.value, best.value) and flagged.linked(am) != pages for am in masses)
+
+
 def _rank_action(mass: np.ndarray, universe: Sequence[int], flagged: FlaggedPages, top_k: int,
-                 complete: bool, *, sparse: bool = False) -> Optional[ActionMass]:
+                 complete: bool, *, sparse: bool = False, thresholds: Sequence[float] = ()) -> Optional[ActionMass]:
+    """Rank ``universe`` by mass. With ``sparse``, None means that eager propagation must decide.
+
+    Backward propagation sums in a different order, so even one ulp can change a discrete choice.
+    """
     pm = {p: float(mass[p]) if p < len(mass) else 0.0 for p in universe}
     ranked = sorted(pm, key=lambda p: -pm[p])
-    if sparse and 0 < top_k < len(ranked):
-        # Backward propagation sums in a different order. Even one ulp can
-        # displace a flagged page at the cutoff, so defer to eager ordering.
-        cutoff = pm[ranked[top_k - 1]]
-        if cutoff - pm[ranked[top_k]] <= 1e-12 * max(1.0, abs(cutoff)):
-            return None
     top = ranked[:top_k]
-    value = sum(flagged.weights[p] * pm[p] for p in top if p in flagged.weights)
-    return ActionMass(float(value), top, pm, complete)
+    value = float(sum(flagged.weights[p] * pm[p] for p in top if p in flagged.weights))
+    action = ActionMass(value, top, pm, complete)
+    if sparse:
+        # A flagged page can be displaced at the cutoff. Zero masses are exact in both orders, here
+        # and below, so only positive ones can be ambiguous.
+        if (0 < top_k < len(ranked) and pm[ranked[top_k - 1]] > 0
+                and _ambiguous(pm[ranked[top_k]], pm[ranked[top_k - 1]])):
+            return None
+        # Policies link a trigger to its leading weighted page, and replay ranks linked pages by mass.
+        leaders = sorted((flagged.weights[p] * pm[p] for p in flagged.linked(action)), reverse=True)[:2]
+        if len(leaders) == 2 and leaders[0] > 0 and _ambiguous(leaders[1], leaders[0]):
+            return None
+        if _ambiguous_order([action], flagged):
+            return None
+        if thresholds:
+            # A policy can follow a suspect page into windows where it is outside the top pages.
+            values = [value, *(w * pm[p] for p, w in flagged.weights.items() if p in pm)]
+            if any(v > 0 and _ambiguous(v, t) for v in values for t in thresholds):
+                return None
+    return action
+
+
+def _page_share(mass: Optional[np.ndarray], pages: Sequence[int]) -> Optional[float]:
+    if mass is None or any(p >= len(mass) for p in pages):
+        return None
+    return float(sum(mass[p] for p in pages))
 
 
 class SessionState:
@@ -830,6 +876,11 @@ class SignalProcessor:
         acc /= len(rows)
         return acc
 
+    def page_share(self, state: SessionState, span: Span, pages: Sequence[int],
+                   propagated: bool = True) -> Optional[float]:
+        """Share of the span's mean attention on ``pages``, or None without rows covering them."""
+        return _page_share(self.span_mass(state, span, propagated), pages)
+
     def action_mass(self, state: SessionState, span: Span, flagged: FlaggedPages, top_k: int = 6,
                     pages: Optional[Sequence[int]] = None) -> Optional[ActionMass]:
         """Eq. 1: flagged mass among the span's top-``k`` attended input pages."""
@@ -854,6 +905,14 @@ class SignalProcessor:
         if best is not None:
             best.complete = complete
         return best
+
+    def field_masses(self, state: SessionState, spans: Sequence[Span], flagged: FlaggedPages, top_k: int = 6,
+                     windowed: bool = False, window: int = 16, stride: int = 4,
+                     opening: int = 64) -> List[Optional[ActionMass]]:
+        """``a(S)`` of every span of one candidate. Policies compare and rank pages across them."""
+        if windowed:
+            return [self.windowed_action_mass(state, sp, flagged, top_k, window, stride, opening) for sp in spans]
+        return [self.action_mass(state, sp, flagged, top_k) for sp in spans]
 
     def window_masses(self, state: SessionState, span: Span, flagged: FlaggedPages, top_k: int = 6,
                       window: int = 16, stride: int = 4) -> List[Tuple[int, ActionMass]]:
@@ -1192,6 +1251,22 @@ class SparseAttentionView:
         width = len(span_by_page[max(span_by_page)])
         return True, x[:min(width, max_width)] / cnt
 
+    def page_share(
+        self,
+        state: SessionState,
+        attention: Sequence[Tuple[int, Mapping[int, float]]],
+        span: Span,
+        pages: Sequence[int],
+        propagated: bool = True,
+        thresholds: Sequence[float] = (),
+    ) -> Tuple[bool, Optional[float]]:
+        """Return (False, None) when the eager path must compare the share with a threshold."""
+        ok, mass = self.span_mass(state, attention, span, propagated)
+        share = _page_share(mass, pages)
+        if not ok or share is not None and any(_ambiguous(share, t) for t in thresholds):
+            return False, None
+        return True, share
+
     def action_mass(
         self,
         state: SessionState,
@@ -1200,15 +1275,20 @@ class SparseAttentionView:
         flagged: FlaggedPages,
         top_k: int,
         universe: Sequence[int],
+        thresholds: Sequence[float] = (),
     ) -> Tuple[bool, Optional[ActionMass]]:
-        """Return (False, None) when the eager path must decide page membership."""
+        """Return (False, None) when the eager path must decide page order or a threshold.
+
+        ``thresholds`` are the masses at which a caller's decision flips, usually
+        ``PolicyExecutor.attention_thresholds()``.
+        """
         ok, mass = self.span_mass(state, attention, span)
         if not ok or mass is None:
             return ok, None
         complete = flagged.complete and self.has_attention_rows(state, attention, span)
         if complete is None:
             return False, None
-        action = _rank_action(mass, universe, flagged, top_k, complete, sparse=True)
+        action = _rank_action(mass, universe, flagged, top_k, complete, sparse=True, thresholds=thresholds)
         return action is not None, action
 
     def window_masses(
@@ -1221,8 +1301,12 @@ class SparseAttentionView:
         window: int,
         stride: int,
         universe: Sequence[int],
+        thresholds: Sequence[float] = (),
     ) -> Tuple[bool, List[Tuple[int, ActionMass]]]:
-        """Exact batched backward-dual ``window_masses`` in one vectorized downward sweep."""
+        """Exact batched backward-dual ``window_masses`` in one vectorized downward sweep.
+
+        Returns ``(False, [])`` when any window is ambiguous, as in ``action_mass``.
+        """
         limit = min(span.end, len(state))
         if limit <= span.start:
             return True, []
@@ -1295,10 +1379,72 @@ class SparseAttentionView:
         out: List[Tuple[int, ActionMass]] = []
         for wi, (off, a, b, cnt) in enumerate(win_indices):
             complete = flagged.complete and not any(a <= p < b for p in incomplete_all)
-            action = _rank_action(mat[wi] / cnt, universe, flagged, top_k, complete, sparse=True)
+            action = _rank_action(
+                mat[wi] / cnt, universe, flagged, top_k, complete, sparse=True, thresholds=thresholds)
             if action is None:
                 return False, []
             out.append((off, action))
+        return True, out
+
+    def windowed_action_mass(
+        self,
+        state: SessionState,
+        attention: Sequence[Tuple[int, Mapping[int, float]]],
+        span: Span,
+        flagged: FlaggedPages,
+        top_k: int,
+        window: int,
+        stride: int,
+        opening: int,
+        universe: Sequence[int],
+        thresholds: Sequence[float] = (),
+    ) -> Tuple[bool, Optional[ActionMass]]:
+        """Return (False, None) also when tied windows attribute different pages."""
+        prefix = Span(span.start, min(span.end, span.start + opening))
+        ok, out = self.window_masses(
+            state, attention, prefix, flagged, top_k, window, stride, universe, thresholds)
+        masses = [am for _, am in out]
+        if not ok or _ambiguous_best(masses, flagged):
+            return False, None
+        best = max(masses, key=lambda am: am.value, default=None)
+        if best is not None:
+            complete = self.has_attention_rows(state, attention, prefix)
+            if complete is None:
+                return False, None
+            best.complete = flagged.complete and complete
+        return True, best
+
+    def field_masses(
+        self,
+        state: SessionState,
+        attention: Sequence[Tuple[int, Mapping[int, float]]],
+        spans: Sequence[Span],
+        flagged: FlaggedPages,
+        top_k: int,
+        universe: Sequence[int],
+        thresholds: Sequence[float] = (),
+        windowed: bool = False,
+        window: int = 16,
+        stride: int = 4,
+        opening: int = 64,
+    ) -> Tuple[bool, List[Optional[ActionMass]]]:
+        """Return (False, []) when any span is ambiguous alone or against another span.
+
+        Eager propagation must then read all spans, since mixed summation orders can also swap pages.
+        """
+        out: List[Optional[ActionMass]] = []
+        for span in spans:
+            if windowed:
+                ok, am = self.windowed_action_mass(
+                    state, attention, span, flagged, top_k, window, stride, opening, universe, thresholds)
+            else:
+                ok, am = self.action_mass(state, attention, span, flagged, top_k, universe, thresholds)
+            if not ok:
+                return False, []
+            out.append(am)
+        masses = [am for am in out if am is not None]
+        if _ambiguous_order(masses, flagged) or _ambiguous_best(masses, flagged):
+            return False, []
         return True, out
 
     def derived_pages(

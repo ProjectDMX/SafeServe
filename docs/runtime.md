@@ -21,6 +21,9 @@ This document summarizes SafeServe's host runtime contracts and failure-handling
   release session state explicitly.
 - Policy names and probe names must be unique within a runtime; unregister the previous owner before
   reusing a name.
+- Engines that read `SparseAttentionView` should pass `PolicyExecutor.attention_thresholds()` and use
+  eager propagation when it returns `ok=False`. A custom policy that compares attention with its own
+  threshold declares that value in `Policy.attention_thresholds()`.
 
 ## Fail-closed guarantees
 
