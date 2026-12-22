@@ -12,7 +12,7 @@ from copy import deepcopy
 import numpy as np
 import pytest
 
-from policies import IPIFirewall
+from safeserve.policies import IPIFirewall
 from safeserve import (
     Candidate, ChatRenderer, PolicyContext, ProbeRegistry, ProbeSignal, Role, SafeServeRuntime, SessionState,
     SignalProcessor, Span, parse_tool_call,

@@ -7,7 +7,7 @@ Each input ``.npz`` file holds per-layer residual-stream activations and binary 
     y:      int64 [N]          (1 = positive class, 0 = negative class)
 
 The fitted head is written as ``<output>/<name>.npz`` in the schema loaded by
-``policies.ipi_firewall.load_heads``.
+``safeserve.policies.ipi_firewall.load_heads``.
 """
 from __future__ import annotations
 

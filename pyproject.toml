@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,9 +7,19 @@ name = "safeserve"
 version = "0.1.0"
 description = "SafeServe: securing LLM agents via introspective serving"
 readme = "README.md"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Security",
+]
 
 [project.optional-dependencies]
 yaml = ["pyyaml>=6"]
@@ -19,7 +29,7 @@ bigrabbit = ["triton>=3.0", "torch", "starlette"]
 dev = ["pytest>=7", "pyyaml>=6"]
 
 [project.entry-points."vllm.general_plugins"]
-safeserve_pagemass = "integrations.vllm.plugin:register"
+safeserve_pagemass = "safeserve.integrations.vllm.plugin:register"
 
 [project.urls]
 Repository = "https://github.com/ProjectDMX/SafeServe"
@@ -27,11 +37,11 @@ DMI = "https://github.com/ProjectDMX/DMI"
 DMI-vLLM-Integration = "https://github.com/ProjectDMX/DMI-vLLM-Integration"
 
 [tool.setuptools.packages.find]
-include = ["safeserve*", "policies*", "integrations*"]
+include = ["safeserve*"]
 
 [tool.setuptools.package-data]
-"integrations.vllm" = ["csrc/*.cuh", "csrc/*.cu", "csrc/*.h", "csrc/*.cpp", "csrc/*.py", "README.md"]
-"integrations.bigrabbit" = ["README.md"]
+"safeserve.integrations.vllm" = ["csrc/*.cuh", "csrc/*.cu", "csrc/*.h", "csrc/*.cpp", "csrc/*.py", "README.md"]
+"safeserve.integrations.bigrabbit" = ["README.md"]
 
 [tool.pytest.ini_options]
 markers = ["gpu: requires a CUDA device and the corresponding kernel backend"]

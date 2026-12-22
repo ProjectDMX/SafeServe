@@ -2,7 +2,7 @@ from typing import Optional, Sequence, Tuple
 
 import numpy as np
 
-from integrations.vllm.plugin import PAGE, kblock_n_for_head_dim
+from safeserve.integrations.vllm.plugin import PAGE, kblock_n_for_head_dim
 
 
 def emulate_emitter(logits: np.ndarray, head_dim: int, scale_log2: float = 1.0) -> Tuple[np.ndarray, np.ndarray]:

@@ -6,7 +6,7 @@ This integration adds two signal paths to vLLM and a host-side `EngineClient`:
 | --- | --- |
 | `csrc/` | Page-mass emitter for the FlashAttention split-KV decode kernel, the step-end FP64 reducer, and `build.py` (stage, patch, compile) |
 | `plugin.py` | `vllm.general_plugins` entry point. Plans each step from vLLM's batch, wraps monitored attention layers, reduces page mass at step end, and stages rows through a pinned host ring |
-| `qsa_plugin.py` | QSA backend. Hooks `Qwen4ExpQSAAttention` layers (`impl.forward_qsa`) and routes their sparse decode through the observing Triton kernel from `integrations/bigrabbit/qsa_pagemass.py` |
+| `qsa_plugin.py` | QSA backend. Hooks `Qwen4ExpQSAAttention` layers (`impl.forward_qsa`) and routes their sparse decode through the observing Triton kernel from `safeserve/integrations/bigrabbit/qsa_pagemass.py` |
 | `worker.py` | Inline probe worker wrapper (`make_worker_class`). Installs probe heads with `dmx_inline_register` and turns DMI ring batches into role-scoped scores |
 | `vllm_worker.py` | Importable `SafeServeWorker` wrapper (subclasses `MonitoringWorker` when the optional MISO worker package is installed) for `LLM(worker_cls=...)` |
 | `shm_sink.py` | Shared-memory channel from TP rank 0 to the SafeServe host runtime |
@@ -74,7 +74,7 @@ on top of vLLM without requiring an external MISO checkout; `vllm_worker.py` add
 
 ```bash
 # Patch the vendored FlashAttention tree that vLLM builds against, then compile
-python integrations/vllm/csrc/build.py \
+python safeserve/integrations/vllm/csrc/build.py \
     --flash-src /path/to/vllm-flash-attn/csrc/flash_attn \
     --cutlass /path/to/cutlass/include \
     --hdims 128,256 --archs 80,89,90
@@ -91,15 +91,15 @@ export VLLM_USE_V2_MODEL_RUNNER=0
 export VLLM_ENABLE_V1_MULTIPROCESSING=0
 pip install -e '.[vllm,yaml]'
 export SAFESERVE_PAGEMASS=1
-export SAFESERVE_PAGEMASS_EXT=integrations/vllm/csrc/_build/observer/safeserve_pagemass_observer.so
+export SAFESERVE_PAGEMASS_EXT=safeserve/integrations/vllm/csrc/_build/observer/safeserve_pagemass_observer.so
 export SAFESERVE_PAGEMASS_LAYERS=all          # or mid4, or a comma-separated list of layer indices
 ```
 
 ```python
 from vllm import LLM
-from integrations.vllm.client import VLLMEngineClient
-from integrations.vllm.shm_sink import instance_root
-from policies import IPIFirewall, load_heads
+from safeserve.integrations.vllm.client import VLLMEngineClient
+from safeserve.integrations.vllm.shm_sink import instance_root
+from safeserve.policies import IPIFirewall, load_heads
 from safeserve import HFTokenizer, SafeServeRuntime
 
 # Enable MISO inline head slots (and per-hook gather) so probes score inside CUDA graphs.
@@ -107,7 +107,7 @@ root = instance_root()  # before spawning worker processes
 llm = LLM(
     model="Qwen/Qwen3.5-27B-FP8",
     enable_prefix_caching=True,
-    worker_cls="integrations.vllm.vllm_worker.SafeServeWorker",
+    worker_cls="safeserve.integrations.vllm.vllm_worker.SafeServeWorker",
     async_scheduling=False,
     compilation_config={"cudagraph_mode": "PIECEWISE"},
     additional_config={

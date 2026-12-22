@@ -5,7 +5,7 @@ from types import SimpleNamespace as NS
 import numpy as np
 import pytest
 
-from policies import IPIFirewall, IPIFirewallConfig
+from safeserve.policies import IPIFirewall, IPIFirewallConfig
 from safeserve import (
     ActionKind, AuthorityLedger, ProbeRegistry, ProbeSignal, Role, SafeServeRuntime, SessionState, SignalCache,
     SignalProcessor, SinkType, Span, ToolCall, Verdict, parse_typed_verdict,
@@ -110,7 +110,7 @@ def test_refusal_suppresses_only_when_linked_to_the_trigger_page(linked):
 
 
 def test_shipped_125b_refusal_head_and_threshold_are_unchanged():
-    from policies import load_heads
+    from safeserve.policies import load_heads
 
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     heads = load_heads(os.path.join(root, "heads", "flash-next-125b"), required=("p_inj", "p_refusal"))
@@ -339,7 +339,7 @@ def test_reply_recovery_uses_the_prose_hint():
 
 # --------------------------------------------------- fix 3: worker owner rank under TP
 def _worker(arena=None, rank=0, with_arena=True):
-    from integrations.vllm import worker as W
+    from safeserve.integrations.vllm import worker as W
 
     calls = []
 
@@ -389,7 +389,7 @@ def test_owner_defaults_to_rank_zero_without_dmi_arena():
 @pytest.mark.parametrize("source", ["arg", "env", "none"])
 def test_bigrabbit_client_sends_bearer_token_on_every_request(source, monkeypatch):
     pytest.importorskip("torch")
-    from integrations.bigrabbit.client import BigRabbitEngineClient
+    from safeserve.integrations.bigrabbit.client import BigRabbitEngineClient
     from safeserve.probes import ObservationPlan
     from safeserve.runtime import GenerationRequest
     from tests.test_integrations_unit import _FakeHTTP
@@ -426,7 +426,7 @@ def test_bigrabbit_client_sends_bearer_token_on_every_request(source, monkeypatc
 
 # ------------------------------------------------------ fix 12: mixed batches, delivery
 def test_plan_decode_rows_marks_decode_rows_of_mixed_batches():
-    from integrations.vllm.plugin import StepCapture, plan_decode_rows
+    from safeserve.integrations.vllm.plugin import StepCapture, plan_decode_rows
 
     items, rows, pure = plan_decode_rows(["a-0123abcd", "b-0123abcd", "c-0123abcd"], [0, 1, 9, 10],
                                          [20, 0, 33], [20, 8, 30])
@@ -441,7 +441,7 @@ def test_plan_decode_rows_marks_decode_rows_of_mixed_batches():
 
 def test_dense_mixed_step_recomputes_decode_row_page_mass():
     torch = pytest.importorskip("torch")
-    from integrations.vllm.plugin import PageMassCapture
+    from safeserve.integrations.vllm.plugin import PageMassCapture
 
     rng = np.random.default_rng(0)
     n_q, n_kv, d, bs = 4, 2, 16, 16
