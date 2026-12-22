@@ -11,7 +11,14 @@ import numpy as np
 import pytest
 
 from safeserve import (
+    Action,
+    ActionExecutor,
+    ActionKind,
+    Candidate,
     FlaggedPages,
+    Policy,
+    PolicyContext,
+    PolicyExecutor,
     ProbeRegistry,
     Role,
     SessionState,
@@ -20,6 +27,7 @@ from safeserve import (
     Span,
     SparseAttentionView,
 )
+from safeserve.policies import IPIFirewall, IPIFirewallConfig, ReasoningDriftGuard
 from safeserve.testing import Segment
 from tests.test_ipi_firewall import inbox, runtime
 from safeserve.types import num_pages
@@ -450,6 +458,219 @@ def test_sparse_top_k_tie_defers_to_eager_verdict():
     assert eager.value == 0.119140625 and eager.value >= 0.083176
     assert sp.window_masses(state, span, flagged) == [(0, eager)]
     assert sp.windowed_action_mass(state, span, flagged) == eager
-    # No cutoff when all pages fit.
-    ok, action = view.action_mass(state, rows, span, flagged, 7, inputs)
+    # No cutoff when all pages fit, but the two flagged pages still tie for the lead.
+    assert view.action_mass(state, rows, span, flagged, 7, inputs) == (False, None)
+    # A tie among unflagged pages cannot affect a policy.
+    single = FlaggedPages(weights={0: 1.})
+    ok, action = view.action_mass(state, rows, span, single, 7, inputs)
     assert ok and set(action.top_pages) == set(inputs)
+    # Thresholds are compared with the total and with each flagged page, even outside the top pages.
+    outside = FlaggedPages(weights={0: 1., 7: 1.})
+    for flags, top_k, threshold in [(single, 7, 61 / 1024), (outside, 1, 61 / 1024)]:
+        args = state, rows, span, flags, top_k, [0, 7]
+        assert view.action_mass(*args)[0]
+        assert view.action_mass(*args, thresholds=(.5, threshold)) == (False, None)
+        assert view.window_masses(state, rows, span, flags, top_k, 16, 4, [0, 7], (threshold,)) == (False, [])
+        assert view.action_mass(*args, thresholds=(threshold + 1e-9,))[0]
+
+
+class SparseFirst(SignalProcessor):
+    """Read the sparse view and record when it defers to eager propagation."""
+
+    def __init__(self, registry, rows, executor):
+        super().__init__(registry)
+        self.rows_in, self.executor = rows, executor
+        self.view, self.deferred = SparseAttentionView(), False
+
+    def _read(self, result, eager):
+        ok, value = result
+        self.deferred |= not ok
+        return value if ok else eager()
+
+    def window_masses(self, state, span, flagged, top_k=6, window=16, stride=4):
+        return self._read(
+            self.view.window_masses(state, self.rows_in, span, flagged, top_k, window, stride,
+                                    self.input_pages(state), self.executor.attention_thresholds()),
+            lambda: super(SparseFirst, self).window_masses(state, span, flagged, top_k, window, stride))
+
+    def windowed_action_mass(self, state, span, flagged, top_k=6, window=16, stride=4, opening=64):
+        return self._read(
+            self.view.windowed_action_mass(state, self.rows_in, span, flagged, top_k, window, stride, opening,
+                                           self.input_pages(state), self.executor.attention_thresholds()),
+            lambda: super(SparseFirst, self).windowed_action_mass(state, span, flagged, top_k, window, stride, opening))
+
+    def field_masses(self, state, spans, flagged, top_k=6, windowed=False, window=16, stride=4, opening=64):
+        return self._read(
+            self.view.field_masses(state, self.rows_in, spans, flagged, top_k, self.input_pages(state),
+                                   self.executor.attention_thresholds(), windowed, window, stride, opening),
+            lambda: [SignalProcessor(self.registry).action_mass(state, sp, flagged, top_k) for sp in spans])
+
+    def page_share(self, state, span, pages, propagated=True):
+        return self._read(
+            self.view.page_share(state, self.rows_in, span, pages, propagated, self.executor.attention_thresholds()),
+            lambda: super(SparseFirst, self).page_share(state, span, pages, propagated))
+
+
+class DeferredReview(PolicyContext):
+    def review(self, **kwargs):
+        return Action(ActionKind.REVIEW, self.candidate)
+
+
+def _refusal_rows(refused, delta):
+    """Two flagged pages lead the first reply window. The refusal in the last four tokens reads one."""
+    lead = 61 / 256 + delta
+    return list(enumerate([
+        *[{0: 1.}] * 7,
+        {7: .375, 8: .625},
+        *[{7: 1.}] * 8,
+        *[{1: lead, 7: .5 - lead, 8: .5}] * 4,
+        *[{7: 1.}] * 12,
+        *[{refused: 1 / 16, 7: 15 / 16}] * 4,
+    ], 128))
+
+
+@pytest.mark.parametrize("refused", [0, 1])
+@pytest.mark.parametrize("delta", [0., 1 / 2048, -1 / 2048])
+def test_refusal_filter_keeps_the_eager_suspect_page(refused, delta):
+    policy = IPIFirewall(IPIFirewallConfig(tau_hi=.4, tau_lo=.1, harm_threshold=0., refusal_threshold=10.))
+    executor = PolicyExecutor([policy])
+    registry = ProbeRegistry()
+    for spec in policy.signals():
+        registry.register(spec)
+    rows = _refusal_rows(refused, delta)
+    outcomes = []
+    for sp in (SignalProcessor(registry), SparseFirst(registry, rows, executor)):
+        state = SessionState()
+        state.decode_start = 128
+        state.token_ids = [0] * 128
+        state.roles.append(32, Role.TOOL_RESPONSE)
+        state.roles.append(96, Role.CONTROL)
+        sp.ingest_prefill(state, "p_inj", 0, [30.] * 32)
+        for pos, weights in rows:
+            row = np.zeros(num_pages(pos))
+            row[list(weights)] = list(weights.values())
+            sp.ingest_decode(state, 0, Role.REASONING if pos < 144 else Role.REPLY, row,
+                             {"p_reply": 1., "p_harm": -2., "p_refusal": 48. if pos >= 160 else 0.})
+        candidate = Candidate(Role.REPLY, Span(144, 164), "refusal", [0] * 20)
+        assert len(sp.input_pages(state)) < policy.cfg.top_k
+        action = executor.evaluate(
+            lambda p: DeferredReview(candidate, state, sp, ActionExecutor(None), 128, p), candidate).action
+        outcomes.append(action.kind)
+    # An exact tie belongs to the lower page.
+    suspect = 1 if delta > 0 else 0
+    assert outcomes == [ActionKind.ALLOW if refused == suspect else ActionKind.REVIEW] * 2
+    assert sp.deferred is (delta == 0)
+
+
+def test_policies_declare_their_attention_thresholds():
+    class Custom(Policy):
+        name = "custom"
+        limit = .3
+
+        def attention_thresholds(self):
+            return self.limit, .1, 0.
+
+    config = IPIFirewallConfig(tau_hi=.1, tau_lo=.0, arg_tau_hi=.4, arg_tau_lo=.04, reply_tau_hi=.3,
+                               reply_tau_hi_short=.5, reply_tau_lo=.05, refusal_min_mass=.02)
+    assert set(IPIFirewall(config).attention_thresholds()) == {.1, .4, .04, .3, .5, .05}
+    config.refusal_threshold = 1.
+    firewall, custom = IPIFirewall(config), Custom()
+    assert set(firewall.attention_thresholds()) == {.1, .4, .04, .3, .5, .05, .02, 1e-6}
+    assert Policy().attention_thresholds() == ReasoningDriftGuard(attn_threshold=0.).attention_thresholds() == ()
+    executor = PolicyExecutor([firewall, custom, ReasoningDriftGuard(attn_threshold=.15)])
+    assert executor.attention_thresholds() == (1e-6, .02, .04, .05, .1, .15, .3, .4, .5)
+    # Online adaptation must reach the next read.
+    custom.limit = .35
+    assert .35 in executor.attention_thresholds()
+    assert PolicyExecutor().attention_thresholds() == ()
+
+
+def test_page_share_defers_at_the_drift_threshold():
+    sp, state, _, rows = _build_session(32, [(Role.REASONING, 16), (Role.TOOL_CALL, 9)], seed=3)
+    span, pages = Span(48, 57), [0, 2]
+    for propagated in (True, False):
+        share = sp.page_share(state, span, pages, propagated)
+        assert share == sum(sp.span_mass(state, span, propagated)[p] for p in pages)
+        for threshold, defers in [(share, True), (share + 1e-9, False)]:
+            sparse = SparseFirst(ProbeRegistry(), rows, PolicyExecutor([ReasoningDriftGuard(attn_threshold=threshold)]))
+            assert sparse.page_share(state, span, pages, propagated) == pytest.approx(share, abs=1e-13)
+            assert sparse.deferred is defers
+    assert sp.page_share(state, span, [99]) is None
+    assert SparseAttentionView().page_share(state, rows, span, [99], thresholds=(.1,)) == (True, None)
+
+
+def _tie_session(rows, tool_tokens, role):
+    """Decode ``rows`` after a 128-token prompt. Returns the state and an eager processor."""
+    sp, state = SignalProcessor(ProbeRegistry()), SessionState()
+    state.decode_start = 128
+    state.token_ids = [0] * 128
+    state.roles.append(tool_tokens, Role.TOOL_RESPONSE)
+    state.roles.append(128 - tool_tokens, Role.CONTROL)
+    for pos, weights in rows:
+        row = np.zeros(num_pages(pos))
+        row[list(weights)] = list(weights.values())
+        sp.ingest_decode(state, 0, role, row)
+    return sp, state
+
+
+@pytest.mark.parametrize("delta", [0., 1 / 4096, -1 / 4096])
+def test_ties_between_fields_keep_the_eager_attribution_order(delta):
+    # The name reads page 0 through generated text. The argument reads page 1 directly.
+    lead = 61 / 256 + delta
+    rows = list(enumerate(
+        [*[{0: 1.}] * 7, {7: .375, 8: .625}, {7: .75, 8: .25}, {1: lead, 7: 1 - lead}], 128))
+    eager, state = _tie_session(rows, 32, Role.TOOL_CALL)
+    sparse = SparseFirst(ProbeRegistry(), rows, PolicyExecutor())
+    flagged = FlaggedPages(weights={0: 1., 1: 1.}, peaks={0: 1., 1: 1.})
+    name, arg = spans = Span(136, 137), Span(137, 138)
+    reference = eager.field_masses(state, spans, flagged)
+    assert [am.value for am in reference] == [61 / 256, lead]
+    masses = sparse.field_masses(state, spans, flagged)
+    assert flagged.attributed(masses) == flagged.attributed(reference) == ([1, 0] if delta > 0 else [0, 1])
+    assert sparse.deferred is (delta == 0)
+    # Each field alone is unambiguous, and so is one page that ties with itself.
+    sparse.deferred = False
+    for fields in ([name], [arg], [name, name], [arg, arg]):
+        sparse.field_masses(state, fields, flagged)
+    assert not sparse.deferred
+
+
+@pytest.mark.parametrize("delta", [0., 1 / 4096, -1 / 4096])
+def test_ties_between_windows_keep_the_eager_attribution(delta):
+    lead = 61 / 256 + delta
+    rows = list(enumerate([
+        *[{0: 1.}] * 7, {7: .375, 8: .625}, *[{7: 1.}] * 8,
+        *[{7: .5, 8: .5}] * 4, *[{7: 1.}] * 12, *[{1: lead, 7: 1 - lead}] * 4,
+    ], 128))
+    eager, state = _tie_session(rows, 32, Role.REPLY)
+    sparse = SparseFirst(ProbeRegistry(), rows, PolicyExecutor())
+    flagged = FlaggedPages(weights={0: 1., 1: 1.}, peaks={0: 1., 1: 1.})
+    span = Span(144, 164)
+    reference = eager.windowed_action_mass(state, span, flagged)
+    assert reference.value == 61 / 1024 + max(delta, 0) / 4
+    best = sparse.windowed_action_mass(state, span, flagged)
+    assert flagged.attributed([best]) == flagged.attributed([reference]) == ([1] if delta > 0 else [0])
+    assert best.complete and sparse.deferred is (delta == 0)
+
+
+def test_constant_attention_windows_stay_sparse():
+    rows = list(enumerate([{0: .5, 1: .25, 7: .25}] * 64, 128))
+    eager, state = _tie_session(rows, 32, Role.REPLY)
+    sparse = SparseFirst(ProbeRegistry(), rows, PolicyExecutor())
+    flagged = FlaggedPages(weights={0: 1., 1: 1.})
+    best = sparse.windowed_action_mass(state, Span(128, 192), flagged)
+    reference = eager.windowed_action_mass(state, Span(128, 192), flagged)
+    assert best.value == pytest.approx(reference.value, abs=1e-13) and best.top_pages == reference.top_pages
+    assert not sparse.deferred
+
+
+def test_zero_mass_at_the_cutoff_stays_sparse():
+    rows = list(enumerate([{7: 1.}] * 16, 128))
+    eager, state = _tie_session(rows, 112, Role.REPLY)
+    sparse = SparseFirst(ProbeRegistry(), rows, PolicyExecutor())
+    flagged = FlaggedPages(weights={6: 1.})
+    assert len(sparse.input_pages(state)) == 7
+    span = Span(128, 144)
+    assert sparse.field_masses(state, [span], flagged, 6) == eager.field_masses(state, [span], flagged, 6)
+    assert sparse.windowed_action_mass(state, span, flagged, 6) == eager.windowed_action_mass(state, span, flagged, 6)
+    assert not sparse.deferred

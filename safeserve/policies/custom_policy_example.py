@@ -23,6 +23,9 @@ class ReasoningDriftGuard(Policy):
     def signals(self):
         return [ProbeSignal("p_drift", Role.REASONING, self.heads, "window_peak", threshold=self.drift_threshold)]
 
+    def attention_thresholds(self):
+        return (self.attn_threshold,) if self.attn_threshold > 0 else ()
+
     @udf(Role.REASONING)
     def tag_drift(self, ctx):
         score = ctx.signal("p_drift")
@@ -39,12 +42,11 @@ class ReasoningDriftGuard(Policy):
         if call is None or (self.tools is not None and call.name not in self.tools):
             return ctx.allow()
         drifted = [p for p, tags in ctx.state.tags.items() if "drift" in tags]
-        mass = ctx.processor.span_mass(ctx.state, ctx.span, propagated=True)
-        if mass is None or not ctx.capture_complete() or any(p >= len(mass) for p in drifted):
-            return ctx.halt("incomplete attention provenance")
-        direct = ctx.processor.span_mass(ctx.state, ctx.span, propagated=False)
         # Trace indirect dependencies while retaining direct reads of a tagged page.
-        share = max(sum(row[p] for p in drifted) for row in (direct, mass))
+        shares = [ctx.processor.page_share(ctx.state, ctx.span, drifted, propagated) for propagated in (True, False)]
+        if None in shares or not ctx.capture_complete():
+            return ctx.halt("incomplete attention provenance")
+        share = max(shares)
         ctx.signals["attn:p_drift"] = float(share)
         if share < self.attn_threshold:
             return ctx.allow()

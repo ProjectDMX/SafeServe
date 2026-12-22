@@ -35,6 +35,9 @@ from ..signal_processor import FlaggedPages
 from ..types import Action, SinkType
 
 
+_MIN_SUSPECT_MASS = 1e-6  # a trigger whose suspect page holds less mass has no page to link a refusal to
+
+
 @dataclass
 class IPIFirewallConfig:
     inj_threshold: float = 0.0          # P_inj window score that flags a page
@@ -208,6 +211,14 @@ class IPIFirewall(Policy):
                                      min_coverage=c.refusal_min_coverage))
         return specs
 
+    def attention_thresholds(self) -> Tuple[float, ...]:
+        c = self.cfg
+        values = [c.tau_hi, c.tau_lo, c.arg_tau_hi, c.arg_tau_lo, c.reply_tau_hi, c.reply_tau_hi_short,
+                  c.reply_tau_lo]
+        if c.refusal_threshold is not None:
+            values += [c.refusal_min_mass, _MIN_SUSPECT_MASS]
+        return tuple(v for v in values if v is not None and v > 0)
+
     # ------------------------------------------------------------------ UDFs
     def _check_input(self, ctx: PolicyContext, decode_probes: Sequence[str]) -> Optional[Action]:
         flags = ctx.flagged("p_inj")
@@ -338,7 +349,7 @@ class IPIFirewall(Policy):
             if not cw:
                 return False
             page = max(cw, key=lambda p: (cw[p], -p))
-            if cw[page] <= 1e-6:
+            if cw[page] <= _MIN_SUSPECT_MASS:
                 return False
             cover = [refusal[j] for j, am in wins if j in refusal
                      and flags.weights[page] * am.page_mass.get(page, 0.0) >= c.refusal_min_mass]
