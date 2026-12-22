@@ -20,7 +20,7 @@
 SafeServe runs programmable runtime guardrails directly inside [BigRabbit](https://github.com/ProjectDMX/BigRabbit) and [vLLM](https://github.com/vllm-project/vllm) by reading live model internals, with no separate guardrail model, no weight changes, and no scheduler edits.
 
 - **Up to 13× lower attack success.** Cuts Agent Security Bench hijacks from **82.5% → 6.3%** on Qwen3.5-27B and **43.1% → 5.0%** on Flash-Next 125B, with **≤ 1.4%** false blocks.
-- **Under 5% latency overhead.** Runs linear probes inside CUDA graphs via [DMI](https://github.com/ProjectDMX/DMI) and captures page attention in-kernel with bitwise-identical outputs.
+- **Under 1.8% decode overhead.** Runs linear probes inside CUDA graphs via [DMI](https://github.com/ProjectDMX/DMI) and captures page attention in-kernel with bitwise-identical outputs.
 - **3.7× faster recovery.** Reuses **86%** of KV blocks at 32K context to replay from the clean prefix after a block.
 
 ## Quick Start
