@@ -1,4 +1,5 @@
 <div align="center">
+  <p><img alt="University of Maryland" src="assets/umd-logo.svg" width="260"></p>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/safeserve-logo-dark.svg">
     <img alt="SafeServe" src="assets/safeserve-logo-light.svg" width="320">
