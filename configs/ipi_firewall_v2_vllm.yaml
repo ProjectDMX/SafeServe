@@ -1,0 +1,63 @@
+# SafeServe-v2 profiles for vLLM: tiered recovery (IPIFirewallConfig.v2) over every external channel.
+#
+#   python scripts/serve_vllm.py --config configs/ipi_firewall_v2_vllm.yaml --profile qwen3.5-27b-v2
+#
+# Heads, thresholds and length corrections come from <heads>/manifest.json, the single place that holds
+# them. An optional policy block in a profile overrides single keys. Recalibrate on benign sessions of
+# the target agent before deployment; the manifest says for each head what it was calibrated on, and the
+# launcher logs what was never validated.
+#
+# allow_transferred_calibration: the launcher compares the served checkpoint with the one in the manifest and
+# refuses thresholds that were set on another checkpoint. Set it to true (or pass
+# --allow-transferred-calibration) to accept them unverified.
+#
+# checkpoint_id: a local path does not say which checkpoint it holds, so the launcher refuses it. For a plain
+# local copy, name the original here (or pass --checkpoint-id).
+#
+# Serving settings are those of configs/ipi_firewall_vllm.yaml: page mass is captured inside full decode
+# CUDA graphs, and rows and probe scores are matched to tokens by request and absolute position, so
+# async_scheduling can be true or false.
+
+runtime:
+  page_size: 16
+  gate_mode: turn               # nothing is released before the whole turn is decided
+  max_retries: 2                # clean-prefix replays before an output is denied
+  judge_max_tokens: 64
+  enable_thinking: true
+
+models:
+  qwen3.5-27b-v2:
+    model: Qwen/Qwen3.5-27B-FP8
+    tensor_parallel_size: 1
+    enable_prefix_caching: true
+    cudagraph_mode: FULL_AND_PIECEWISE
+    async_scheduling: true
+    heads: heads/qwen3.5-27b-v2
+    allow_transferred_calibration: false
+    pagemass:
+      backend: dense
+      layers: all
+      head_dim: 256
+
+  flash-next-125b-v2:
+    model: /path/to/Qwen3.8-Flash-Next-NVFP4
+    # checkpoint_id: nvidia/Qwen3.8-Flash-Next-NVFP4
+    tensor_parallel_size: 2
+    enable_prefix_caching: true
+    cudagraph_mode: FULL_AND_PIECEWISE
+    async_scheduling: true
+    # Every threshold of this set was measured on NVFP4. vLLM 0.31 runs this architecture on the V2 model
+    # runner only, and the packaged worker patches the V1 runner. See "Backend notes" in
+    # safeserve/integrations/vllm/README.md.
+    heads: heads/flash-next-125b-v2
+    allow_transferred_calibration: false
+    pagemass:
+      backend: qsa
+      layers: all
+
+environment:                        # applied before importing vLLM
+  VLLM_USE_V2_MODEL_RUNNER: "0"
+  VLLM_ENABLE_V1_MULTIPROCESSING: "0"
+  SAFESERVE_PAGEMASS: "1"
+  SAFESERVE_PAGEMASS_EXT: safeserve/integrations/vllm/csrc/_build/observer/safeserve_pagemass_observer.so  # dense backend only
+  SAFESERVE_SHM_ROOT: /dev/shm/safeserve

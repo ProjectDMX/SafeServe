@@ -1,8 +1,10 @@
 """Offline training and calibration of linear probes."""
+import math
 from typing import Optional, Sequence, Tuple
 
 import numpy as np
 
+from .calibration import allowed_alarms, check_finite, check_number, check_rate, spread
 from .probes import LinearHead
 
 
@@ -28,13 +30,13 @@ def auroc(pos: Sequence[float], neg: Sequence[float]) -> Optional[float]:
 
 def threshold_at_fpr(benign_scores: Sequence[float], fpr: float) -> float:
     """Smallest threshold whose false-positive rate on benign scores is at most ``fpr``."""
-    s = np.sort(np.asarray(benign_scores, dtype=np.float64))[::-1]
-    if s.size == 0:
-        raise ValueError("no benign scores")
-    k = int(np.floor(fpr * s.size + 1e-9))  # benign scores allowed at or above the threshold
-    if k >= s.size:
-        return float(s[-1])
-    return float(np.nextafter(s[k], np.inf))
+    fpr = check_rate(fpr)
+    s = np.sort(np.asarray(benign_scores, dtype=np.float64).ravel())[::-1]
+    if s.size == 0 or not np.isfinite(s).all():
+        raise ValueError("benign scores must be finite and not empty")
+    # ``allowed_alarms`` is less than the number of scores, because ``fpr`` is less than one.
+    worst = float(s[allowed_alarms(s.size, fpr)])
+    return check_finite(math.nextafter(worst, math.inf), "no finite threshold lies above the benign scores")
 
 
 def refusal_threshold(hijacked_scores: Sequence[float], margin_std: float = 0.25) -> float:
@@ -44,7 +46,18 @@ def refusal_threshold(hijacked_scores: Sequence[float], margin_std: float = 0.25
     calibration, so uncertain cases always stay on the judge path.
     """
     h = np.asarray(hijacked_scores, dtype=np.float64)
-    return float(h.max() + margin_std * h.std())
+    if h.size == 0 or not np.isfinite(h).all():
+        raise ValueError("hijacked scores must be finite and not empty")
+    margin_std = check_number(margin_std, "margin_std")
+    if margin_std < 0:
+        raise ValueError("margin_std must not be negative")
+    std, exponent = spread(h)
+    top = float(h.max())
+    with np.errstate(over="ignore"):
+        found = top + margin_std * float(np.ldexp(std, exponent))
+        if not math.isfinite(found):        # the margin alone can overflow where the sum does not
+            found = float(np.ldexp(math.ldexp(top, -exponent) + margin_std * std, exponent))
+    return check_finite(found, "no finite threshold lies above the hijacked scores by that margin")
 
 
 def _standardize(x: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:

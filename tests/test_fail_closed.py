@@ -238,7 +238,7 @@ def test_session_capacity_adapter_and_close(tok):
     for sid in ("a", "b"):
         rt.run_turn(sid, [{"role": "user", "content": "hi"}], adapter_id=sid, cache_salt="tenant")
         assert engine.requests[-1].adapter_id == sid
-    assert list(rt.sessions) == ["b"]
+    assert list(rt.sessions) == [("b", "tenant", "b")]
     rt.close_session("b")
     assert not rt.sessions
 

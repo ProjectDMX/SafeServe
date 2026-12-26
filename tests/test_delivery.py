@@ -354,7 +354,7 @@ def test_engine_hash_provider_and_identity():
     assert cache.root_for("a|adapter=b", "c") != cache.root_for("a", "b|adapter=c")
 
 
-@pytest.mark.parametrize("mp,async_scheduling", [(None, False), ("1", False), ("0", True), ("0", None)])
+@pytest.mark.parametrize("mp,async_scheduling", [(None, False), ("1", False), (None, True), ("1", True), ("0", None)])
 def test_vllm_rejects_unsynchronized_engine(monkeypatch, tok, mp, async_scheduling):
     if mp is None:
         monkeypatch.delenv("VLLM_ENABLE_V1_MULTIPROCESSING", raising=False)
@@ -363,6 +363,13 @@ def test_vllm_rejects_unsynchronized_engine(monkeypatch, tok, mp, async_scheduli
     engine = NS(vllm_config=NS(scheduler_config=NS(async_scheduling=async_scheduling)))
     with pytest.raises(ValueError, match="VLLM_ENABLE_V1_MULTIPROCESSING=0.*async_scheduling=False"):
         VLLMEngineClient(NS(llm_engine=engine), tok)
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_vllm_accepts_either_explicit_scheduling_mode(monkeypatch, tok, async_scheduling):
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    engine = NS(vllm_config=NS(scheduler_config=NS(async_scheduling=async_scheduling)))
+    VLLMEngineClient(NS(llm_engine=engine), tok)
 
 
 @pytest.mark.parametrize("fault", ["register", "unregister", "rollback"])

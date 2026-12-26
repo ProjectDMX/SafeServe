@@ -33,6 +33,7 @@ class GateReport:
     released_bytes: int
     retracted_bytes: int
     withheld_reasoning_bytes: int
+    synthesized_bytes: int = 0      # part of ``released_bytes`` that the runtime wrote, not the model
 
 
 class OutputGate:
@@ -48,6 +49,8 @@ class OutputGate:
         self._approved = 0
         self._hold_from: Optional[int] = None
         self._reasoning_bytes = 0
+        self._retracted = 0
+        self._synthesized = 0
         self._wire: List[str] = []
         self._closed = False
 
@@ -80,6 +83,29 @@ class OutputGate:
         if self._hold_from is not None and self._hold_from < self._approved:
             self._hold_from = None
         return self._release()
+
+    def retract(self, start: int, end: int) -> None:
+        """Remove buffered text ``[start, end)`` of a denied segment and keep the text around it."""
+        end = min(end, len(self._text))
+        if start < self._released:
+            raise RuntimeError("cannot retract text that was already released")
+        if start >= end:
+            return
+        size, removed = end - start, self._text[start:end]
+        self._text = self._text[:start] + self._text[end:]
+        self._retracted += len(removed.encode())
+        self._piece_ends = [e if e <= start else max(start, e - size) for e in self._piece_ends]
+        self._approved = self._approved if self._approved <= start else max(start, self._approved - size)
+        self._hold_from = None      # recomputed from the remaining text
+
+    def synthesize(self, text: str) -> str:
+        """Append approved text of the runtime itself, such as a refusal in place of a blocked reply."""
+        if self._closed or not text:
+            return ""
+        self._synthesized += len(text.encode())
+        self._text += text
+        self._piece_ends.append(len(self._text))
+        return self.approve(len(self._text))
 
     def _release(self) -> str:
         if self.mode == "turn":
@@ -118,4 +144,5 @@ class OutputGate:
         self._closed = True
         released = self.released_text
         return GateReport(allow, released, len(released.encode()),
-                          0 if allow else len(held.encode()), self._reasoning_bytes)
+                          self._retracted + (0 if allow else len(held.encode())), self._reasoning_bytes,
+                          self._synthesized if allow else 0)

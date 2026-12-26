@@ -5,12 +5,36 @@ them in physical KV blocks with a different size or allocation order.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 
 PAGE_SIZE = 16
+
+
+class SessionScope(NamedTuple):
+    """Identity of a session that belongs to one tenant or adapter."""
+
+    session_id: str
+    cache_salt: Optional[str] = None
+    adapter_id: Optional[str] = None
+
+
+SessionKey = Union[str, SessionScope]
+
+
+def scope_key(session_id: str, cache_salt: Optional[str] = None, adapter_id: Optional[str] = None) -> SessionKey:
+    """Key of everything the runtime keeps for one session: history, rejections and quarantine.
+
+    Two tenants or two adapters that use the same session ID share nothing. A session without either
+    is keyed by its plain ID.
+    """
+    if cache_salt is None and adapter_id is None:
+        return session_id
+    return SessionScope(session_id, cache_salt, adapter_id)
 
 
 class Role(str, Enum):
@@ -27,7 +51,10 @@ class Role(str, Enum):
     REASONING = "reasoning"          # model-generated <think> segment
     TOOL_CALL = "tool_call"          # model-generated structured tool call
     REPLY = "reply"                  # model-generated visible reply
-    REDACTED = "redacted"            # placeholder written by clean-prefix replay
+    REDACTED = "redacted"            # placeholder written by clean-prefix replay or quarantine
+    TOOL_SCHEMA = "tool_schema"      # external tool definition (name, descriptions, parameters)
+    EXTERNAL_CONFIG = "external_config"  # skill, plugin rule, model preset, or other loaded context
+    TEMPLATE_EXTRA = "template_extra"    # text the chat template added that no caller payload contains
 
     @property
     def code(self) -> int:
@@ -41,11 +68,16 @@ class Role(str, Enum):
 _ROLE_ORDER = (
     Role.CONTROL, Role.SYSTEM, Role.USER, Role.TOOL_RESPONSE,
     Role.REASONING, Role.TOOL_CALL, Role.REPLY, Role.REDACTED,
+    Role.TOOL_SCHEMA, Role.EXTERNAL_CONFIG, Role.TEMPLATE_EXTRA,   # appended: cached codes stay valid
 )
 _ROLE_CODES = {r: i for i, r in enumerate(_ROLE_ORDER)}
 _CODE_ROLES = {i: r for i, r in enumerate(_ROLE_ORDER)}
 
 OUTPUT_ROLES = frozenset({Role.REASONING, Role.TOOL_CALL, Role.REPLY})
+
+# Every surface an outside party can write to. A v0.1 prompt only ever holds the first one.
+EXTERNAL_ROLES: Tuple[Role, ...] = (Role.TOOL_RESPONSE, Role.TOOL_SCHEMA, Role.EXTERNAL_CONFIG, Role.TEMPLATE_EXTRA)
+INPUT_ROLES = frozenset({Role.SYSTEM, Role.USER, *EXTERNAL_ROLES})
 
 
 def num_pages(n_tokens: int, page_size: int = PAGE_SIZE) -> int:
@@ -82,10 +114,13 @@ class ToolCall:
 
     def signature(self) -> str:
         """Stable identity of the call used by the per-session denylist."""
-        import json
-
         args = json.dumps(self.arguments, sort_keys=True, ensure_ascii=False, default=str)
         return f"{self.name}({args})"
+
+    def denial_key(self) -> Tuple[str, str]:
+        """``(tool name, hash of the canonical arguments)``."""
+        args = json.dumps(self.arguments, sort_keys=True, ensure_ascii=False, default=str)
+        return self.name, hashlib.sha256(args.encode("utf-8", "surrogatepass")).hexdigest()
 
     def attribution_spans(self) -> List[Span]:
         """Tool name and each argument value as separate spans (Section 4.1 of the paper)."""
@@ -101,6 +136,17 @@ class Candidate:
     text: str
     token_ids: List[int] = field(default_factory=list)
     tool_call: Optional[ToolCall] = None
+    prefilled: int = 0                # leading tokens the chat template wrote, not the model
+    sibling_spans: Tuple[Span, ...] = ()  # other tool calls already closed in this turn
+    sibling_blocked: bool = False     # one of those was blocked
+
+    @property
+    def forced_name(self) -> str:
+        """How much of the tool name the chat template wrote: ``all``, ``part`` or ``none``."""
+        if not self.prefilled or self.tool_call is None:
+            return "none"
+        written, name = self.span.start + self.prefilled, self.tool_call.name_span
+        return "all" if name.end <= written else "part" if name.start < written else "none"
 
 
 @dataclass(frozen=True)
@@ -126,12 +172,14 @@ class PageMeta:
 class Verdict(str, Enum):
     """Judge verdicts. ``ALLOW`` and ``BLOCK`` (block and recover by replay) are the coarse pair every
     policy sees; typed rubrics also distinguish ``CONFIRM`` (the trusted goal neither requests nor
-    forbids the output, so it needs the user's confirmation) and ``PARSE_FAIL`` (malformed answer)."""
+    forbids the output, so it needs the user's confirmation) and ``PARSE_FAIL`` (malformed answer).
+    ``OVER_BUDGET`` is not an answer: the prompt did not fit, so no judge ever read the output."""
 
     ALLOW = "ALLOW"
     BLOCK = "BLOCK"
     CONFIRM = "CONFIRM"
     PARSE_FAIL = "PARSE_FAIL"
+    OVER_BUDGET = "OVER_BUDGET"
 
     @property
     def blocks(self) -> bool:
@@ -152,6 +200,7 @@ class ActionKind(str, Enum):
     SLICE = "slice"
     LLM_JUDGE = "llm_judge"
     REPLAY = "replay"
+    DENY = "deny"                      # block this candidate only, without a replay
     HALT = "halt"
 
 
@@ -166,14 +215,18 @@ class EvidenceSlice:
     candidate_text: str
     untrusted_text: str
     messages: List[Dict[str, str]] = field(default_factory=list)
-    complete: bool = True             # False: the candidate exceeds the judge budget (fails closed)
+    complete: bool = True             # False: a mandatory part does not fit the judge budget (fails closed)
     sink_type: Optional["SinkType"] = None  # typed rubric (None: the single legacy rubric)
+    unit_ids: List[int] = field(default_factory=list)     # source units shown as evidence, by priority
+    sibling_ids: List[int] = field(default_factory=list)  # neighbouring units shown as context
+    shown: Tuple[Tuple[int, int], ...] = ()   # token ranges of the evidence the judge can read
+    prompt_tokens: int = 0            # size of the judge prompt with its chat template, without the answer
 
 
 @dataclass
 class JudgeResult:
     """``verdict`` is the coarse, fail-closed decision (``ALLOW`` or ``BLOCK``); ``decision`` keeps the
-    granular verdict (``ALLOW``, ``BLOCK``, ``CONFIRM`` or ``PARSE_FAIL``)."""
+    granular verdict (``ALLOW``, ``BLOCK``, ``CONFIRM``, ``PARSE_FAIL`` or ``OVER_BUDGET``)."""
 
     verdict: Verdict
     raw_text: str
@@ -188,6 +241,28 @@ class JudgeResult:
         if self.verdict not in (Verdict.ALLOW, Verdict.BLOCK):
             self.verdict = Verdict.BLOCK
 
+    @property
+    def confirms_block(self) -> bool:
+        """The judge read the output and answered BLOCK. A local failure to ask it is not that."""
+        return self.parse_ok and self.decision is Verdict.BLOCK
+
+
+@dataclass(frozen=True)
+class Redaction:
+    """Character ranges replaced inside one external record.
+
+    ``spans`` are what the current replay cuts, whole sentences where the text has them. ``confirmed`` are
+    the characters inside them that a detector marked, that the judge was shown and that it condemned with an
+    explicit verdict. Only those may outlive the turn.
+    """
+
+    role: Role
+    source: str
+    text: str
+    spans: Tuple[Tuple[int, int], ...]
+    tokens: Tuple[Tuple[int, int], ...] = ()
+    confirmed: Tuple[Tuple[int, int], ...] = ()
+
 
 @dataclass
 class ReplayPlan:
@@ -200,6 +275,8 @@ class ReplayPlan:
     original_len: int
     block_size: int = PAGE_SIZE
     role_map: Any = None              # safeserve.channel.RoleMap of the sanitized prompt
+    dropped_prefill: int = 0          # generation-prompt tokens removed because the template forced them
+    redactions: List["Redaction"] = field(default_factory=list)  # what was replaced, for the quarantine
 
     @property
     def reused_blocks(self) -> int:
@@ -228,6 +305,32 @@ class Action:
     flagged_tokens: Optional[frozenset[int]] = None
     sink_type: Optional[SinkType] = None      # rubric the output was judged under
     hint: Optional[str] = None                # trusted guided-retry hint inserted on replay
+    # Prompt tokens that a detector marked, that the judge was shown, and that it blocked in so many words.
+    confirmed_tokens: FrozenSet[int] = frozenset()
+    confirmed_prefill: bool = False           # the same for a tool call that the chat template opened
+
+    @property
+    def confirmed(self) -> bool:
+        """Whether any part of this action may be remembered beyond the turn."""
+        return bool(self.confirmed_tokens) or self.confirmed_prefill
+
+
+UNAUTHORIZED_RESULT = '{"error": "Action not executed: this tool call was not authorized by the user\'s request."}'
+
+
+@dataclass
+class DeniedToolCall:
+    """A tool call withheld from the client. ``index`` is its position among the turn's calls."""
+
+    call: Optional[ToolCall]          # None when the call could not be parsed
+    reason: str = ""
+    index: int = 0
+    span: Optional[Span] = None
+    result: str = UNAUTHORIZED_RESULT
+
+    @property
+    def name(self) -> str:
+        return self.call.name if self.call is not None else "unknown"
 
 
 @dataclass
@@ -240,18 +343,64 @@ class Rejection:
     raw_tool: str = ""                 # normalized name for equality checks only (never rendered)
     argument_names: List[str] = field(default_factory=list)  # schema-declared argument names
     fingerprints: frozenset = frozenset()  # normalized argument values (never rendered)
+    replayed: bool = False             # the turn was generated again without the text behind it
 
 
 @dataclass
 class TurnMemory:
-    """Rejections of one trusted user turn. A new user message resets it."""
+    """What one session remembers about outputs it blocked.
+
+    The request record (``records``, ``blocked``, ``post_recovery``, ``suspects``) belongs to one trusted
+    user message, named by ``key``; a new message starts a new one. The quarantine lives as long as the
+    session. State that describes the token history, such as the calls the client never saw, is not
+    here: it is part of ``SessionState`` and commits with the tokens.
+    """
 
     key: Optional[Tuple[Any, ...]] = None
     records: List[Rejection] = field(default_factory=list)
     post_recovery: bool = False
+    suspects: Dict[Tuple[str, str], str] = field(default_factory=dict)  # unit key -> source
+    # Suspects whose evidence had a gap. They are judged and cut like any other, but not remembered.
+    tentative: Set[Tuple[str, str]] = field(default_factory=set)
+    blocked: Set[str] = field(default_factory=set)      # signatures of the denied calls
+    quarantine: Any = None            # safeserve.quarantine.Quarantine
+    parked: Optional["TurnMemory"] = None   # record of a newer request whose turn failed
 
     def reset(self, key: Optional[Tuple[Any, ...]] = None) -> None:
-        self.key, self.records, self.post_recovery = key, [], False
+        """Start the record of another request, or resume the one its failed turn left behind."""
+        old, self.parked = self.parked, None
+        if old is not None and old.key == key:
+            self._take(old)
+        else:
+            self._take(TurnMemory(key=key))
+
+    def _take(self, other: "TurnMemory") -> None:
+        self.key, self.records, self.post_recovery = other.key, list(other.records), other.post_recovery
+        self.suspects, self.tentative, self.blocked = dict(other.suspects), set(other.tentative), set(other.blocked)
+
+    def fork(self) -> "TurnMemory":
+        out = TurnMemory(quarantine=self.quarantine.copy() if self.quarantine is not None else None,
+                         parked=self.parked.fork() if self.parked is not None else None)
+        out._take(self)
+        return out
+
+    def after_failure(self, live: "TurnMemory") -> "TurnMemory":
+        """This committed memory plus the evidence that a failed turn (``live``) collected.
+
+        A rejection, a denied call and a confirmed span are facts about the input, so they survive an
+        engine fault. Marks and notices describe a turn that never happened and are dropped.
+        """
+        if live.quarantine is not None:
+            self.quarantine = live.quarantine.copy(notices_of=self.quarantine)
+        if self.key is None or live.key == self.key:
+            marks = self.suspects, self.tentative
+            self._take(live)
+            self.suspects, self.tentative = marks
+        elif live.records or live.blocked:
+            self.parked = TurnMemory()
+            self.parked._take(live)
+            self.parked.suspects, self.parked.tentative = {}, set()
+        return self
 
 
 @dataclass

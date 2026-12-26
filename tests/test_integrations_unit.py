@@ -650,17 +650,19 @@ def test_vllm_qsa_observing_kernel_in_interpreter():
 
 
 # ---------------------------------------------------------------------- vLLM QSA backend
-def _qsa_model(n_layers, ops):
+def _qsa_model(n_layers, ops, plain):
     torch = _torch()
     Layer = type("Qwen4ExpQSAAttention", (), {})
 
     class Impl:
         def forward_qsa(self, layer, query, key, value, kv_cache, md, output, token_to_req):
-            # the call shape of vLLM's Qwen4Exp QSA impl
+            # the call shapes of vLLM's Qwen4Exp QSA impl: 0.29.0 passes seven positional arguments
             n = md.num_actual_tokens
-            return ops.qsa_sparse_paged_attention(query[:n], kv_cache, kv_cache, layer.topk_indices_buffer[:n],
-                                                  md.block_table, token_to_req[:n], False, output[:n],
-                                                  k_scale=0.5, v_scale=2.0, output_gate=query[:n] * 0 + 7)
+            args = (query[:n], kv_cache, kv_cache, layer.topk_indices_buffer[:n], md.block_table, token_to_req[:n])
+            if plain:
+                return ops.qsa_sparse_paged_attention(*args, output[:n])
+            return ops.qsa_sparse_paged_attention(*args, False, output[:n], k_scale=0.5, v_scale=2.0,
+                                                  output_gate=query[:n] * 0 + 7)
 
     layers = []
     for i in range(n_layers):
@@ -676,19 +678,24 @@ def _qsa_kernels(calls):
     torch = _torch()
 
     class WS:
+        scratch_fallbacks = 0
+
         @classmethod
         def allocate(cls, n_layers, max_rows, n_q, topk, max_pages, device):
             ws = cls()
-            ws.page_mass = torch.zeros(max_rows, max_pages)
+            ws.page_mass, ws.block_n = torch.zeros(max_rows, max_pages), [16] * n_layers
             return ws
 
     def qsa_attention_pagemass(q, k, v, idx, bt, t2r, out, ws=None, layer_slot=0, **kw):
         calls.append(("capture", layer_slot, int(q.shape[0])))
-        assert kw["k_scale"] == 0.5 and kw["v_scale"] == 2.0 and float(kw["output_gate"].flatten()[0]) == 7
+        if kw["abi"].gated:
+            assert kw["k_scale"] == 0.5 and kw["v_scale"] == 2.0 and float(kw["output_gate"].flatten()[0]) == 7
+        else:
+            assert kw["k_scale"] is None and kw["v_scale"] is None and kw["output_gate"] is None
         out.fill_(1.0)
         return out
 
-    def finalize_page_mass(ws, indices, rows, n_pages):
+    def finalize_page_mass(ws, indices, rows, n_pages, *, abi):
         calls.append(("finalize", rows, [int(i[0, 0]) for i in indices]))
         pm = ws.page_mass[:rows, :n_pages]
         pm.fill_(1.0)
@@ -698,25 +705,30 @@ def _qsa_kernels(calls):
                                  finalize_page_mass=finalize_page_mass)
 
 
-@pytest.mark.parametrize("width", [32, 2051])
-def test_qsa_plugin_hooks_monitored_layers_only(width):
+@pytest.mark.parametrize("width,plain", [(32, True), (2051, True), (33, False), (2052, False)])
+def test_qsa_plugin_hooks_monitored_layers_only(width, plain):
     torch = _torch()
     from safeserve.integrations.vllm import qsa_plugin as QP
 
     calls = []
     forwarded = []
 
-    def stock(q, k_cache, v_cache, logical_indices, block_table, token_to_req, use_prefill_config, out=None,
-              k_scale=None, v_scale=None, *, output_gate):
+    def packed(q, k_cache, v_cache, logical_indices, block_table, token_to_req, use_prefill_config, out=None,
+               k_scale=None, v_scale=None, *, output_gate):
         forwarded.append((use_prefill_config, out is not None, k_scale, v_scale, float(output_gate.flatten()[0])))
         calls.append(("stock", int(q.shape[0])))
         return out
 
-    ops = types.SimpleNamespace(qsa_sparse_paged_attention=stock)
-    model, layers = _qsa_model(3, ops)
+    def released(q, k_cache, v_cache, logical_indices, block_table, token_to_req, out=None):
+        forwarded.append((out is not None,))
+        calls.append(("stock", int(q.shape[0])))
+        return out
+
+    ops = types.SimpleNamespace(qsa_sparse_paged_attention=released if plain else packed)
+    model, layers = _qsa_model(3, ops, plain)
     for i, layer in enumerate(layers):
         layer.topk_indices_buffer = torch.full((4, width), i, dtype=torch.int32)
-        layer.indexer = types.SimpleNamespace(compress_ratio=4, output_width=width)
+        layer.indexer = types.SimpleNamespace(compress_ratio=4, output_width=width if plain else width - 1)
     assert [l.index for l in QP.find_qsa_layers(model)] == [0, 1, 2]
     reduced = []
     cap = QP.attach_qsa(model, n_q=8, max_rows=4, max_model_len=64, sink=None, device="cpu", tp_size=2,
@@ -736,7 +748,7 @@ def test_qsa_plugin_hooks_monitored_layers_only(width):
     assert cap.stats["captured_steps"] == 1 and reduced == [1., 0.5]        # mean over ranks' local heads
     calls.clear()
     # the stock fallback receives every argument, including the keyword-only output gate
-    assert forwarded == [(False, True, 0.5, 2.0, 7.0)]
+    assert forwarded == [(True,) if plain else (False, True, 0.5, 2.0, 7.0)]
     calls.clear()
     cap.plan_step([("a", 21)], pure_decode=False)                       # prefill: no decode rows given
     forward_all()
