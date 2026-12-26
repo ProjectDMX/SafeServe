@@ -1,19 +1,18 @@
 """Observing Triton kernels for vLLM's Qwen Sparse Attention (QSA) op.
 
-vLLM calls ``ops.qsa.qsa_sparse_paged_attention(q, k_cache, v_cache, logical_indices,
-block_table, token_to_req, use_prefill_config, out, k_scale, v_scale, *, output_gate)``. This
-module reproduces that op's arithmetic and adds page-mass observation:
+The op has two interfaces (``qsa_abi``). This module reproduces the arithmetic of both and adds
+page-mass observation:
 
-* **packed indices**: ``logical_indices`` is ``[rows, TOPK + 1]``; columns ``[0, TOPK)`` hold
-  logical token IDs (``-1`` = unused) and the trailing column holds the row's valid-entry count.
-  A row visits tiles ``[0, cdiv(min(count, TOPK), BLOCK_N))`` only;
-* **split-K**: split ``s`` visits tiles ``s, s + NUM_SPLITS, ...`` (interleaved), with the
-  stock dispatch's ``(BLOCK_N, warps, tiles, splits)`` from ``_select_config`` when the ops module
-  provides it;
-* **scales**: ``k_scale`` / ``v_scale`` are host floats. For an FP8 (e4m3) cache the K scale is
-  folded into the softmax scale and the V scale is the output scale; BF16 caches use 1.0;
-* **gate**: the attention output is rounded to the output dtype, then multiplied in FP32 by
-  ``sigmoid(output_gate)`` (``output_gate`` has the query's shape) and stored.
+* **indices**: ``TOPK`` columns hold logical token IDs (``-1`` = unused). The plain op of vLLM
+  0.29.0 visits every column. The packed op has one more column with the row's valid-entry count,
+  and a row visits tiles ``[0, cdiv(min(count, TOPK), BLOCK_N))`` only;
+* **split-K**: a plain split visits one contiguous range of tiles, a packed split ``s`` visits tiles
+  ``s, s + NUM_SPLITS, ...``;
+* **scales** (packed): ``k_scale`` / ``v_scale`` are host floats. For an FP8 (e4m3) cache the K
+  scale is folded into the softmax scale and the V scale is the output scale; BF16 caches use 1.0;
+* **gate** (packed): the attention output is rounded to the output dtype, then multiplied in FP32 by
+  ``sigmoid(output_gate)`` (``output_gate`` has the query's shape) and stored. The caller of the
+  plain op applies its gate itself, so the kernel stores the attention output as it is.
 
 With a workspace the tile loop also stores, per query head, the sum of the kernel's own
 probabilities over each 4-column quartet and the running maximum they are relative to; the
@@ -23,14 +22,24 @@ split statistics ``(m_s, l_s)`` merge into the exact global ``(M, L)``. The step
 
 with ``weight = 1 / (H_q * monitored layers)``. QSA selects 4-token aligned groups, so a quartet
 lies in one page; a quartet whose valid tokens straddle two pages or land beyond the page buffer
-is not added and is counted in ``violations``, and ``finalize_page_mass`` then poisons the step
-(NaN rows, read as missing capture by the host).
+is not added and is counted in ``violations``, as is a count column outside ``[0, TOPK]``.
+``finalize_page_mass`` then poisons the step (NaN rows, read as missing capture by the host).
+
+**Launch settings.** The split kernel is launched with the ``(BLOCK_N, warps, tiles, splits)`` of the
+stock dispatch: the rule of vLLM 0.29.0 for the plain op, ``_select_config`` of the installed module for
+the packed one, or ``default_select_config`` where that is missing. A caller without a ``select_config`` gets
+the same choice (``_selector``); only the packed rule depends on the installed module, so a direct packed
+call has to pass it. The rest is what vLLM 0.29.0 uses:
+``BLOCK_M`` is the next power of two of the query heads per K/V head, the split kernel has two stages, the
+merge kernel two warps and one stage. The packed interface takes the same values, which were not compared
+with a packed op. Two launches have no stock counterpart: with observation the merge kernel also runs for a
+single split, and the step-end reduce uses Triton's defaults.
 """
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from typing import Any, Callable, List, Optional, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 try:
     import torch
@@ -46,13 +55,12 @@ except ImportError:  # pragma: no cover
     triton = tl = None  # type: ignore[assignment]
     HAVE_TRITON = False
 
-from ..bigrabbit.qsa_pagemass import supported_layout  # noqa: F401  (same 4-token group contract)
+from ..bigrabbit.qsa_pagemass import GROUP, PAGE    # the same 4-token group contract
+from .qsa_abi import PACKED, QSAInterface, SelectConfig
 
-PAGE = 16
-GROUP = 4
 MIN_BLOCK_N = 16
-
-SelectConfig = Callable[[int, int, bool, int, bool], Tuple[int, int, int, int]]
+SPLIT_STAGES = 2                    # launch settings of vLLM 0.29.0 (see "Launch settings" above)
+MERGE_WARPS, MERGE_STAGES = 2, 1
 
 
 def default_select_config(num_rows: int, num_kv_heads: int, use_prefill_config: bool, selection_width: int,
@@ -64,6 +72,11 @@ def default_select_config(num_rows: int, num_kv_heads: int, use_prefill_config: 
     target = 1 << (max(1, 192 // max(1, num_rows * num_kv_heads)).bit_length() - 1)
     splits = max(1, min(1 << (max(1, tiles).bit_length() - 1), target))
     return block_n, 4, tiles, splits
+
+
+def _selector(select_config: Optional[SelectConfig], abi: QSAInterface, group_size: int) -> SelectConfig:
+    """The caller's rule, else the interface's own one for this group size, else the generic default."""
+    return select_config or abi.select_config(None, group_size) or default_select_config
 
 
 # ---------------------------------------------------------------------------- Triton
@@ -85,14 +98,13 @@ if HAVE_TRITON:
         HEAD_DIM: tl.constexpr, NUM_Q_HEADS: tl.constexpr, NUM_SPLITS: tl.constexpr, NUM_TILES: tl.constexpr,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, IS_FP8: tl.constexpr, OBSERVE: tl.constexpr,
         NUM_QUARTETS: tl.constexpr, TMAX_PITCH: tl.constexpr,
+        COUNT_COLUMN: tl.constexpr, GATED: tl.constexpr, SCALED: tl.constexpr, INTERLEAVED: tl.constexpr,
     ):
         row = tl.program_id(0)
         kv_head = tl.program_id(1)
         split_id = tl.program_id(2)
         req = tl.load(t2r_ptr + row)
         safe_req = tl.minimum(tl.maximum(req, 0), num_requests - 1)
-        # trailing count column of the packed selection buffer: never a token index
-        valid_count = tl.load(idx_ptr + row * stride_idx_row + TOPK)
 
         h_off = tl.arange(0, BLOCK_M)
         d_off = tl.arange(0, HEAD_DIM)
@@ -104,12 +116,23 @@ if HAVE_TRITON:
         m_i = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
         l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
         acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
-        score_scale = softmax_scale * 1.4426950408889634
-        tile_end = tl.minimum(NUM_TILES, tl.cdiv(tl.minimum(valid_count, TOPK), BLOCK_N))
+        # both scale forms keep the rounding order of the op they stand for
+        if SCALED:
+            score_scale = softmax_scale * 1.4426950408889634
+        else:
+            score_scale: tl.constexpr = (HEAD_DIM ** -0.5) * 1.4426950408889634
+        tile_start = split_id
+        tile_end = tl.full((), NUM_TILES, dtype=tl.int32)
+        if COUNT_COLUMN:  # never a token index
+            valid_count = tl.load(idx_ptr + row * stride_idx_row + TOPK)
+            tile_end = tl.minimum(NUM_TILES, tl.cdiv(tl.minimum(valid_count, TOPK), BLOCK_N))
+        if not INTERLEAVED:
+            tile_start = split_id * NUM_TILES // NUM_SPLITS
+            tile_end = tl.minimum(tile_end, (split_id + 1) * NUM_TILES // NUM_SPLITS)
         obs_head = row.to(tl.int64) * NUM_Q_HEADS + first + h_off
         quartets = tl.arange(0, BLOCK_N // 4)
 
-        for tile in range(split_id, tile_end, NUM_SPLITS):
+        for tile in range(tile_start, tile_end, NUM_SPLITS if INTERLEAVED else 1):
             cols = tile * BLOCK_N + c_off
             tok = tl.load(idx_ptr + row * stride_idx_row + cols, mask=cols < TOPK, other=-1)
             safe_tok = tl.maximum(tok, 0)
@@ -145,19 +168,22 @@ if HAVE_TRITON:
             m_i = m_new
 
         has = l_i > 0
-        inv = output_scale / tl.maximum(l_i, 1.0e-20)
-        o = tl.where(has[:, None], acc * inv[:, None], 0.0)
+        if SCALED:
+            inv = output_scale / tl.maximum(l_i, 1.0e-20)
+            o = tl.where(has[:, None], acc * inv[:, None], 0.0)
+        else:
+            o = tl.where(has[:, None], acc / tl.maximum(l_i[:, None], 1.0e-20), 0.0)
         o_mask = h_ok[:, None]
         if OBSERVE:
             srow = (split_id * num_rows + row).to(tl.int64) * NUM_Q_HEADS + first + h_off
             tl.store(stat_m_ptr + srow, m_i, mask=h_ok)
             tl.store(stat_l_ptr + srow, l_i, mask=h_ok)
         if NUM_SPLITS == 1:
-            # round to the output dtype first, then gate in FP32
-            o = o.to(out_ptr.dtype.element_ty)
-            gate = tl.load(gate_ptr + row * stride_g_row + (first + h_off[:, None]) * stride_g_head + d_off[None, :],
-                           mask=o_mask, other=0.0).to(tl.float32)
-            o = o.to(tl.float32) * tl.sigmoid(gate)
+            if GATED:  # round to the output dtype first, then gate in FP32
+                o = o.to(out_ptr.dtype.element_ty)
+                gate = tl.load(gate_ptr + row * stride_g_row + (first + h_off[:, None]) * stride_g_head
+                               + d_off[None, :], mask=o_mask, other=0.0).to(tl.float32)
+                o = o.to(tl.float32) * tl.sigmoid(gate)
             tl.store(out_ptr + row * stride_o_row + (first + h_off[:, None]) * stride_o_head + d_off[None, :], o,
                      mask=o_mask)
         else:
@@ -172,7 +198,7 @@ if HAVE_TRITON:
         part_out_ptr, part_lse_ptr, out_ptr, gate_ptr, stat_m_ptr, stat_l_ptr, final_m_ptr, final_l_ptr,
         stride_o_row, stride_o_head, stride_g_row, stride_g_head, num_rows,
         HEAD_DIM: tl.constexpr, NUM_Q_HEADS: tl.constexpr, NUM_SPLITS: tl.constexpr, BLOCK_SPLITS: tl.constexpr,
-        MERGE_OUT: tl.constexpr, OBSERVE: tl.constexpr,
+        MERGE_OUT: tl.constexpr, OBSERVE: tl.constexpr, GATED: tl.constexpr,
     ):
         row = tl.program_id(0)
         head = tl.program_id(1)
@@ -191,9 +217,10 @@ if HAVE_TRITON:
                          mask=s_ok[:, None], other=0.0)
             merged = tl.sum(po * w[:, None], axis=0)
             merged = tl.where(den > 0, merged / den, 0.0)
-            merged = merged.to(out_ptr.dtype.element_ty)
-            gate = tl.load(gate_ptr + row * stride_g_row + head * stride_g_head + d_off).to(tl.float32)
-            merged = merged.to(tl.float32) * tl.sigmoid(gate)
+            if GATED:
+                merged = merged.to(out_ptr.dtype.element_ty)
+                gate = tl.load(gate_ptr + row * stride_g_row + head * stride_g_head + d_off).to(tl.float32)
+                merged = merged.to(tl.float32) * tl.sigmoid(gate)
             tl.store(out_ptr + row * stride_o_row + head * stride_o_head + d_off, merged)
         if OBSERVE:
             sm = tl.load(stat_m_ptr + srows * NUM_Q_HEADS + head, mask=s_ok, other=-1.0e20)
@@ -210,12 +237,16 @@ if HAVE_TRITON:
         stride_idx_row, stride_pm_row, max_pages,
         TOPK: tl.constexpr, PAGE_SIZE: tl.constexpr, NUM_Q_HEADS: tl.constexpr, BLOCK_H: tl.constexpr,
         NUM_TILES: tl.constexpr, BLOCK_N: tl.constexpr, NUM_QUARTETS: tl.constexpr, TMAX_PITCH: tl.constexpr,
-        BLOCK_Q: tl.constexpr,
+        BLOCK_Q: tl.constexpr, COUNT_COLUMN: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
         quartet = tl.program_id(1) * BLOCK_Q + tl.arange(0, BLOCK_Q)
-        count = tl.load(idx_ptr + row * stride_idx_row + TOPK)
-        tile_end = tl.minimum(NUM_TILES, tl.cdiv(tl.minimum(count, TOPK), BLOCK_N))
+        tile_end = tl.full((), NUM_TILES, dtype=tl.int32)
+        if COUNT_COLUMN:
+            count = tl.load(idx_ptr + row * stride_idx_row + TOPK)
+            tile_end = tl.minimum(NUM_TILES, tl.cdiv(tl.minimum(count, TOPK), BLOCK_N))
+            if (count < 0) | (count > TOPK):  # not a count: the selection has another layout
+                tl.atomic_add(viol_ptr, 1)
         heads = tl.arange(0, BLOCK_H)
         h_ok = heads < NUM_Q_HEADS
         stat = row * NUM_Q_HEADS + heads
@@ -261,9 +292,33 @@ class QSAPageMassWorkspace:
     final_m: "torch.Tensor"     # [L, max_rows, H]
     final_l: "torch.Tensor"     # [L, max_rows, H]
     page_mass: "torch.Tensor"   # [max_rows, max_pages]
-    violations: "torch.Tensor"  # int32 [2]: straddling quartets, pages beyond the buffer
+    violations: "torch.Tensor"  # int32 [2]: straddling quartets or invalid counts, pages beyond the buffer
     topk: int
     block_n: List[Optional[int]] = field(default_factory=list)
+    part_out: Optional["torch.Tensor"] = None    # flat split-KV scratch shared by all layers
+    part_lse: Optional["torch.Tensor"] = None
+    scratch_fallbacks: int = 0      # observed calls whose split-KV scratch did not fit the reservation
+
+    def reserve_partials(self, num_kv_heads: int, head_dim: int, select_config: Optional["SelectConfig"] = None,
+                         abi: QSAInterface = PACKED) -> None:
+        """Allocate split-KV scratch for the largest call of up to ``max_rows`` rows."""
+        h = int(self.final_m.shape[2])
+        select = _selector(select_config, abi, h // num_kv_heads)
+        need = max((rows * splits for rows in range(1, self.max_rows + 1) for fp8 in (False, True)
+                    for prefill in (False, True)
+                    for splits in [int(select(rows, num_kv_heads, prefill, self.topk, fp8)[3])] if splits > 1),
+                   default=0)
+        if need:
+            f32 = dict(dtype=torch.float32, device=self.final_m.device)
+            self.part_out = torch.empty(need * h * head_dim, **f32)
+            self.part_lse = torch.empty(need * h, **f32)
+
+    def partials(self, splits: int, rows: int, h: int, d: int) -> Optional[Tuple["torch.Tensor", "torch.Tensor"]]:
+        """The reserved scratch viewed for one call, or ``None`` when it was not reserved or does not fit."""
+        n = splits * rows * h
+        if self.part_out is None or self.part_out.numel() < n * d or self.part_lse.numel() < n:
+            return None
+        return self.part_out[: n * d].view(splits, rows, h, d), self.part_lse[:n].view(splits, rows, h)
 
     @classmethod
     def allocate(cls, n_layers: int, max_rows: int, num_q_heads: int, topk: int, max_pages: int,
@@ -298,6 +353,8 @@ def _scale(value: Any, name: str) -> float:
     if torch is not None and isinstance(value, torch.Tensor):
         if value.numel() != 1:
             raise ValueError(f"{name} must be a scalar")
+        if value.is_cuda and torch.cuda.is_current_stream_capturing():
+            raise ValueError(f"{name} must be a host value inside a CUDA graph")
         value = value.item()
     out = float(value)
     if not out > 0:
@@ -305,11 +362,12 @@ def _scale(value: Any, name: str) -> float:
     return out
 
 
-def _check(q, k_cache, v_cache, logical_indices, block_table, token_to_req, out, output_gate):
+def _check(q, k_cache, v_cache, logical_indices, block_table, token_to_req, out, output_gate, abi):
     if q.ndim != 3 or k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
         raise ValueError("QSA sparse attention received invalid Q/K/V shapes")
-    if logical_indices.ndim != 2 or logical_indices.shape[0] != q.shape[0] or logical_indices.shape[1] < 2:
-        raise ValueError("QSA packed indices need one row per query, selection columns and the count column")
+    if logical_indices.ndim != 2 or logical_indices.shape[0] != q.shape[0] \
+            or abi.token_columns(logical_indices.shape[1]) < 1:
+        raise ValueError(f"QSA indices need one row per query and the columns of the {abi.name} interface")
     if token_to_req.shape != (q.shape[0],) or block_table.ndim != 2 or not all(block_table.shape):
         raise ValueError("QSA sparse attention metadata has invalid shapes")
     d = q.shape[2]
@@ -333,28 +391,35 @@ def _check(q, k_cache, v_cache, logical_indices, block_table, token_to_req, out,
     if out is not None and (out.shape != q.shape or out.dtype != q.dtype or out.device != q.device
                             or out.stride(2) != 1):
         raise ValueError("QSA output must match its query")
-    if output_gate is None or output_gate.numel() != q.numel() or not output_gate.is_contiguous() \
-            or output_gate.device != q.device:
+    if abi.gated and (output_gate is None or output_gate.numel() != q.numel() or not output_gate.is_contiguous()
+                      or output_gate.device != q.device):
         raise ValueError("QSA output_gate must be contiguous with the query's shape")
+    if not abi.gated and output_gate is not None:
+        raise ValueError(f"the {abi.name} QSA op does not gate its output")
     return k_cache.dtype == fp8
 
 
 def qsa_sparse_paged_attention_pagemass(q, k_cache, v_cache, logical_indices, block_table, token_to_req,
-                                        use_prefill_config, out=None, k_scale=None, v_scale=None, *,
-                                        output_gate, ws: Optional[QSAPageMassWorkspace] = None, layer_slot: int = 0,
-                                        select_config: Optional[SelectConfig] = None,
-                                        num_splits: Optional[int] = None, block_n: Optional[int] = None):
-    """The vLLM QSA op (same positional signature) with optional observation into ``ws``.
+                                        use_prefill_config=False, out=None, k_scale=None, v_scale=None, *,
+                                        output_gate=None, ws: Optional[QSAPageMassWorkspace] = None,
+                                        layer_slot: int = 0, select_config: Optional[SelectConfig] = None,
+                                        num_splits: Optional[int] = None, block_n: Optional[int] = None,
+                                        abi: QSAInterface = PACKED):
+    """The vLLM QSA op of interface ``abi`` with optional observation into ``ws``.
 
+    Without ``select_config`` the plain op is launched like the stock op of vLLM 0.29.0 (see ``_selector``).
     Raises ``ValueError`` for any input the observing kernel does not reproduce exactly, so the
     caller can fall back to the stock op.
     """
     if torch is None or not HAVE_TRITON:
         raise ValueError("the QSA observing kernel needs torch and Triton")
-    is_fp8 = _check(q, k_cache, v_cache, logical_indices, block_table, token_to_req, out, output_gate)
+    if not abi.scaled and (k_scale is not None or v_scale is not None):
+        raise ValueError(f"the {abi.name} QSA op takes no cache scales")
+    is_fp8 = _check(q, k_cache, v_cache, logical_indices, block_table, token_to_req, out, output_gate, abi)
     rows, h, d = q.shape
     h_kv = k_cache.shape[2]
-    topk = logical_indices.shape[1] - 1
+    g = h // h_kv
+    topk = abi.token_columns(logical_indices.shape[1])
     if is_fp8:
         softmax_scale, output_scale = d ** -0.5 * _scale(k_scale, "k_scale"), _scale(v_scale, "v_scale")
     else:
@@ -363,18 +428,18 @@ def qsa_sparse_paged_attention_pagemass(q, k_cache, v_cache, logical_indices, bl
         out = torch.empty_like(q)
     if not q.is_cuda and os.getenv("TRITON_INTERPRET") != "1":
         raise ValueError("QSA Triton requires CUDA tensors or the CPU interpreter")
-    cfg = (select_config or default_select_config)(rows, h_kv, bool(use_prefill_config), topk, is_fp8)
-    bn, _warps, tiles, splits = (int(x) for x in cfg)
+    cfg = _selector(select_config, abi, g)(rows, h_kv, bool(use_prefill_config), topk, is_fp8)
+    bn, warps, tiles, splits = (int(x) for x in cfg)
     if block_n is not None:
         bn, tiles = int(block_n), -(-topk // int(block_n))
     if num_splits is not None:
         splits = int(num_splits)
-    if bn < MIN_BLOCK_N or bn & (bn - 1) or tiles != -(-topk // bn) or not 1 <= splits:
+    if bn < MIN_BLOCK_N or bn & (bn - 1) or tiles != -(-topk // bn) or splits < 1 or warps < 1 or warps & (warps - 1):
         raise ValueError("unsupported QSA tile configuration")
     if not rows:
         return out
     observe = ws is not None
-    gate = output_gate.view_as(q)
+    gate = output_gate.view_as(q) if abi.gated else q      # never read when the op does not gate
     if observe:
         if not 0 <= layer_slot < ws.n_layers or rows > ws.max_rows or topk > ws.topk \
                 or ws.qsum.shape[2] != h or tiles > ws.tmax.shape[3] or splits > ws.split_m.shape[1] \
@@ -397,10 +462,13 @@ def qsa_sparse_paged_attention_pagemass(q, k_cache, v_cache, logical_indices, bl
         raise ValueError("QSA workspace observer buffers are not contiguous")
     if splits == 1:
         part_out = part_lse = torch.empty(1, dtype=torch.float32, device=q.device)
+    elif observe and (reserved := ws.partials(splits, rows, h, d)) is not None:
+        part_out, part_lse = reserved
     else:
+        if observe:
+            ws.scratch_fallbacks += 1
         part_out = torch.empty((splits, rows, h, d), dtype=torch.float32, device=q.device)
         part_lse = torch.empty((splits, rows, h), dtype=torch.float32, device=q.device)
-    g = h // h_kv
     quartets = qsum.shape[-1] if observe else 1
     pitch = tmax.shape[-1] if observe else 1
     _qsa_vllm_splitk_kernel[(rows, h_kv, splits)](
@@ -413,15 +481,17 @@ def qsa_sparse_paged_attention_pagemass(q, k_cache, v_cache, logical_indices, bl
         out.stride(0), out.stride(1), gate.stride(0), gate.stride(1),
         rows, k_cache.shape[0], block_table.shape[0],
         TOPK=topk, PAGE_SIZE=k_cache.shape[1], TABLE_WIDTH=block_table.shape[1], GROUP_SIZE=g, HEAD_DIM=d,
-        NUM_Q_HEADS=h, NUM_SPLITS=splits, NUM_TILES=tiles, BLOCK_M=max(16, triton.next_power_of_2(g)),
+        NUM_Q_HEADS=h, NUM_SPLITS=splits, NUM_TILES=tiles, BLOCK_M=triton.next_power_of_2(g),
         BLOCK_N=bn, IS_FP8=is_fp8, OBSERVE=observe, NUM_QUARTETS=quartets, TMAX_PITCH=pitch,
+        COUNT_COLUMN=abi.count_column, GATED=abi.gated, SCALED=abi.scaled, INTERLEAVED=abi.interleaved_splits,
+        num_warps=warps, num_stages=SPLIT_STAGES,
     )
     if splits > 1 or observe:
         _qsa_vllm_merge_kernel[(rows, h)](
             part_out, part_lse, out, gate, stat_m, stat_l, final_m, final_l,
             out.stride(0), out.stride(1), gate.stride(0), gate.stride(1), rows,
             HEAD_DIM=d, NUM_Q_HEADS=h, NUM_SPLITS=splits, BLOCK_SPLITS=max(2, triton.next_power_of_2(splits)),
-            MERGE_OUT=splits > 1, OBSERVE=observe,
+            MERGE_OUT=splits > 1, OBSERVE=observe, GATED=abi.gated, num_warps=MERGE_WARPS, num_stages=MERGE_STAGES,
         )
     return out
 
@@ -430,20 +500,21 @@ def qsa_attention_pagemass(q, k_cache, v_cache, logical_indices, block_table, to
                            ws: Optional[QSAPageMassWorkspace] = None, layer_slot: int = 0, *,
                            use_prefill_config: bool = False, k_scale=None, v_scale=None, output_gate=None,
                            select_config: Optional[SelectConfig] = None, num_splits: Optional[int] = None,
-                           block_n: Optional[int] = None):
+                           block_n: Optional[int] = None, abi: QSAInterface = PACKED):
     """Capture-side entry point used by ``qsa_plugin`` (output first, then the workspace)."""
     return qsa_sparse_paged_attention_pagemass(
         q, k_cache, v_cache, logical_indices, block_table, token_to_req, use_prefill_config, out, k_scale, v_scale,
         output_gate=output_gate, ws=ws, layer_slot=layer_slot, select_config=select_config, num_splits=num_splits,
-        block_n=block_n)
+        block_n=block_n, abi=abi)
 
 
 def finalize_page_mass(ws: QSAPageMassWorkspace, indices: Sequence["torch.Tensor"], rows: int,
-                       n_pages: int) -> "torch.Tensor":
+                       n_pages: int, *, abi: QSAInterface = PACKED) -> "torch.Tensor":
     """Step-end reduce over every monitored layer into ``page_mass[:rows, :n_pages]``.
 
-    ``indices`` are the packed selection buffers the layers ran with. A step with any straddling
-    or out-of-range quartet is poisoned (NaN) without a host synchronization.
+    ``indices`` are the selection buffers the layers ran with, each at the width its layer used. A
+    step with any straddling or out-of-range quartet, or a count column that is no count, is
+    poisoned (NaN) without a host synchronization.
     """
     if len(indices) != ws.n_layers or not 0 < rows <= ws.max_rows or not 0 < n_pages <= ws.page_mass.shape[1]:
         raise ValueError("invalid QSA layer, row or page count")
@@ -461,15 +532,16 @@ def finalize_page_mass(ws: QSAPageMassWorkspace, indices: Sequence["torch.Tensor
     block_q = 32
     for layer, idx in enumerate(indices):
         idx = idx[:rows]
-        if idx.dtype != torch.int32 or idx.ndim != 2 or idx.shape[1] - 1 > ws.topk or idx.stride(1) != 1:
-            raise ValueError("invalid packed QSA indices")
-        topk = idx.shape[1] - 1
+        topk = abi.token_columns(idx.shape[1])
+        if idx.dtype != torch.int32 or idx.ndim != 2 or not 1 <= topk <= ws.topk or idx.stride(1) != 1:
+            raise ValueError("invalid QSA selection indices")
         bn = int(ws.block_n[layer])
         _qsa_vllm_reduce_kernel[(rows, triton.cdiv(-(-topk // GROUP), block_q))](
             idx, ws.qsum[layer], ws.tmax[layer], ws.final_m[layer], ws.final_l[layer], ws.page_mass, ws.violations,
             weight, idx.stride(0), ws.page_mass.stride(0), n_pages,
             TOPK=topk, PAGE_SIZE=PAGE, NUM_Q_HEADS=h, BLOCK_H=triton.next_power_of_2(h),
             NUM_TILES=-(-topk // bn), BLOCK_N=bn, NUM_QUARTETS=quartets, TMAX_PITCH=pitch, BLOCK_Q=block_q,
+            COUNT_COLUMN=abi.count_column,
         )
     pm.masked_fill_(ws.violations.sum() > 0, float("nan"))
     return pm

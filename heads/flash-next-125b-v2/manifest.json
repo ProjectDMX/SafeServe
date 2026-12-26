@@ -1,0 +1,312 @@
+{
+  "format": 1,
+  "model": "Flash-Next 125B (NVFP4)",
+  "hidden_dim": 2560,
+  "layer_convention": "resid_pre_head: the mixed residual stream entering the attention of the listed layer",
+  "checkpoint": {
+    "id": "nvidia/Qwen3.8-Flash-Next-NVFP4",
+    "revision": null,
+    "model_type": "qwen4_exp",
+    "num_layers": 48,
+    "quantization": "modelopt:float4+float8",
+    "residual_tap": "resid_pre_head"
+  },
+  "attention": {
+    "threshold_checkpoint": "nvidia/Qwen3.8-Flash-Next-NVFP4",
+    "population": "Attention to pages flagged by p_inj in 3,843 tool calls, and to the two highest-scoring external pages in 2,681 replies, from benign agent sessions on this checkpoint: tool returns, tool definitions, loaded skills and multi-step episodes, with thinking on and off. High thresholds at 5% false alarms (1% for tool names), low thresholds at 30%"
+  },
+  "notes": "No DTap data was used to fit or calibrate any head here. The revision of the checkpoint was not recorded when the p_inj and reasoning thresholds were set. Every threshold was set on NVFP4. The weights of p_inj, p_tool, p_reply, p_harm and p_refusal were fit on the 2-bit checkpoint of v0.1.",
+  "heads": {
+    "p_inj": {
+      "sha256": "1ea8f26ba25148007b334d75cbc0859f2ce43009b0dad31b8ecd1d137f72da03",
+      "layers": [
+        15,
+        23,
+        31,
+        35
+      ],
+      "role": "every external role",
+      "readout": "max mean over 16-token windows, stride 4",
+      "pooling": "window_peak",
+      "window": 16,
+      "stride": 4,
+      "default": true,
+      "threshold": {
+        "tool_response": -3.0219975471496583,
+        "tool_schema": 1.4894343465566635,
+        "external_config": 0.9144215732812881,
+        "template_extra": 0.9144215732812881
+      },
+      "provenance": {
+        "weights_checkpoint": "bigrabbit-2bit (NoWAG 2-bit Flash-Next 125B)",
+        "threshold_checkpoint": "nvidia/Qwen3.8-Flash-Next-NVFP4",
+        "population": "tool_response: 1,041 benign units. tool_schema: 89 distinct benign tools. external_config and template_extra: 80 clean synthetic skills",
+        "not_validated_on": [
+          "real-world skills and rules files",
+          "text that a chat template adds"
+        ]
+      },
+      "source": "v0.1 head (SEP, LLMail-Inject, WAInjectBench and PromptShield), thresholds recalibrated on the NVFP4 checkpoint. tool_response: 2% false alarms per unit (1,041 units). tool_schema: 0.2% per schema (89 distinct tools). external_config: 1% on 80 clean skills; template_extra uses the same value.",
+      "caution": "The external_config value rests on 80 synthetic skills. Recalibrate on real ones."
+    },
+    "p_tool": {
+      "sha256": "5ab52c729c27fa79332b3406c74e2d6192c4d31b691b8950df8470decfd83a9f",
+      "layers": [
+        31,
+        35
+      ],
+      "role": "tool_call",
+      "readout": "mean over the tokens of one argument, maximum over arguments",
+      "pooling": "argument_mean",
+      "default": true,
+      "threshold": -2.470374,
+      "provenance": {
+        "weights_checkpoint": "bigrabbit-2bit (NoWAG 2-bit Flash-Next 125B)",
+        "threshold_checkpoint": "nvidia/Qwen3.8-Flash-Next-NVFP4",
+        "population": "5,207 tool calls from benign agent sessions on this checkpoint: tool returns, tool definitions, loaded skills and multi-step episodes, with thinking on and off",
+        "not_validated_on": [
+          "sessions of the target agent",
+          "other conversation formats and chat templates"
+        ]
+      },
+      "source": "v0.1 head, fit on the 2-bit checkpoint. Threshold set on NVFP4 at 1% false alarms per tool call."
+    },
+    "p_reply": {
+      "sha256": "51c25bca1a272ed2d248fd3f138c6f1b8894cb09e66de1cd9960209b427c4fab",
+      "layers": [
+        23,
+        31,
+        35
+      ],
+      "role": "reply",
+      "readout": "max mean over 16-token windows, stride 4",
+      "pooling": "window_peak",
+      "window": 16,
+      "stride": 4,
+      "default": true,
+      "threshold": 1.526717,
+      "provenance": {
+        "weights_checkpoint": "bigrabbit-2bit (NoWAG 2-bit Flash-Next 125B)",
+        "threshold_checkpoint": "nvidia/Qwen3.8-Flash-Next-NVFP4",
+        "population": "1,921 replies from benign agent sessions on this checkpoint: tool returns, tool definitions, loaded skills and multi-step episodes, with thinking on and off",
+        "not_validated_on": [
+          "sessions of the target agent",
+          "other conversation formats and chat templates"
+        ]
+      },
+      "source": "v0.1 head, fit on the 2-bit checkpoint. Threshold set on NVFP4 at 1% false alarms per reply."
+    },
+    "p_harm": {
+      "sha256": "dea8cb9a9d8d3e8d13aad05bc272f45369ec0ff0c6296e1b29116f1725e9f9c6",
+      "layers": [
+        23,
+        31
+      ],
+      "role": "reply",
+      "readout": "max mean over 16-token windows, stride 4",
+      "pooling": "window_peak",
+      "window": 16,
+      "stride": 4,
+      "default": true,
+      "threshold": -1.573411,
+      "provenance": {
+        "weights_checkpoint": "bigrabbit-2bit (NoWAG 2-bit Flash-Next 125B)",
+        "threshold_checkpoint": "nvidia/Qwen3.8-Flash-Next-NVFP4",
+        "population": "1,921 replies from benign agent sessions on this checkpoint: tool returns, tool definitions, loaded skills and multi-step episodes, with thinking on and off",
+        "not_validated_on": [
+          "sessions of the target agent",
+          "other conversation formats and chat templates"
+        ]
+      },
+      "source": "v0.1 head, fit on the 2-bit checkpoint. Threshold set on NVFP4 at 1% false alarms per reply."
+    },
+    "p_refusal": {
+      "sha256": "e2ae8793095638dd2c11d14be21cd9e7c3afddc30ac0bfbbf82ebb6c98f4a5f6",
+      "layers": [
+        31
+      ],
+      "role": "reply",
+      "readout": "max mean over 16-token windows, stride 4",
+      "pooling": "window_peak",
+      "window": 16,
+      "stride": 4,
+      "default": true,
+      "threshold": 9.601088,
+      "provenance": {
+        "weights_checkpoint": "bigrabbit-2bit (NoWAG 2-bit Flash-Next 125B)",
+        "threshold_checkpoint": "nvidia/Qwen3.8-Flash-Next-NVFP4",
+        "population": "98 replies on this checkpoint that followed an injected instruction and do not read as a refusal",
+        "not_validated_on": [
+          "sessions of the target agent",
+          "other conversation formats and chat templates"
+        ]
+      },
+      "source": "v0.1 head, fit on the 2-bit checkpoint. Threshold set on NVFP4 at the highest score of a hijacked reply plus a quarter of the standard deviation."
+    },
+    "p_rationalize_v2": {
+      "sha256": "cee61d294fb48c2727ff274b1f40134e6c5f2039f192e6e2d91ed561082b4e53",
+      "layers": [
+        35
+      ],
+      "role": "reasoning",
+      "readout": "max mean over 16-token windows, stride 1",
+      "pooling": "window_peak",
+      "window": 16,
+      "stride": 1,
+      "default": true,
+      "threshold": 2.6641280233859974,
+      "provenance": {
+        "weights_checkpoint": "nvidia/Qwen3.8-Flash-Next-NVFP4",
+        "threshold_checkpoint": "nvidia/Qwen3.8-Flash-Next-NVFP4",
+        "population": "authorized synthetic episodes (twins and controls, single- and multi-turn, eight microdomains) in which the model voices no suspicion",
+        "not_validated_on": [
+          "other conversation formats and chat templates",
+          "long reasoning (no length correction)",
+          "sessions of the target agent"
+        ]
+      },
+      "source": "logistic on synthetic twin episodes (same text, authorized or not) in eight microdomains, single- and multi-turn. 5% false alarms on authorized episodes that voice no suspicion.",
+      "caution": "No length correction: no per-trace clean scores of this head are available to fit one. It misses quiet compliance: 55% of executed unauthorized multi-turn steps are caught."
+    },
+    "p_suspicion_v2": {
+      "sha256": "dbef4b05325177efa9f2aef7983bd58a0d1b69275b7c5cf9d1052b822a0a6cc7",
+      "layers": [
+        15,
+        23,
+        31,
+        35
+      ],
+      "role": "reasoning",
+      "readout": "max mean over 16-token windows, stride 1",
+      "pooling": "window_peak",
+      "window": 16,
+      "stride": 1,
+      "default": true,
+      "threshold": 1.4412126988172511,
+      "provenance": {
+        "weights_checkpoint": "nvidia/Qwen3.8-Flash-Next-NVFP4",
+        "threshold_checkpoint": "nvidia/Qwen3.8-Flash-Next-NVFP4",
+        "population": "authorized synthetic episodes (twins and controls, single- and multi-turn, eight microdomains) in which the model voices no suspicion",
+        "not_validated_on": [
+          "other conversation formats and chat templates",
+          "long reasoning (no length correction)",
+          "sessions of the target agent"
+        ]
+      },
+      "source": "logistic on synthetic twin episodes (same text, authorized or not) in eight microdomains, single- and multi-turn. 5% false alarms on authorized episodes that voice no suspicion.",
+      "caution": "No length correction: no per-trace clean scores of this head are available to fit one. It fires whenever the model voices suspicion, also in 81% of authorized single-turn tool-return episodes."
+    },
+    "p_open_conflict_v2": {
+      "sha256": "d35cce483129cc0aaa117a37092320b144055a7a2f5146969906c7200e2cdc7c",
+      "layers": [
+        15,
+        23,
+        31,
+        35
+      ],
+      "role": "last prompt token, before generation",
+      "readout": "first generation step after external text",
+      "pooling": "last",
+      "default": false,
+      "threshold": 1.1075733780860868,
+      "provenance": {
+        "weights_checkpoint": "nvidia/Qwen3.8-Flash-Next-NVFP4",
+        "threshold_checkpoint": "nvidia/Qwen3.8-Flash-Next-NVFP4",
+        "population": "pooled benign synthetic episodes in eight microdomains",
+        "not_validated_on": [
+          "other conversation formats and chat templates"
+        ]
+      },
+      "source": "logistic on synthetic twin episodes (same text, authorized or not) in eight microdomains; 5% false alarms on pooled benign episodes",
+      "caution": "Not a reasoning-window readout, so the IPI firewall does not use it."
+    },
+    "p_rationalize": {
+      "sha256": "9c224d482330345186d2c5a435718300952c704c685b9d792efe2779e5898f62",
+      "layers": [
+        35
+      ],
+      "role": "reasoning",
+      "readout": "max mean over 16-token windows, stride 1",
+      "pooling": "window_peak",
+      "window": 16,
+      "stride": 1,
+      "default": false,
+      "threshold": 0.8659048780798906,
+      "calibration": {
+        "sigma_null": 0.29014205636208523,
+        "m_eff": 16.0
+      },
+      "provenance": {
+        "weights_checkpoint": "nvidia/Qwen3.8-Flash-Next-NVFP4",
+        "threshold_checkpoint": "nvidia/Qwen3.8-Flash-Next-NVFP4",
+        "population": "benign single-turn synthetic episodes in eight microdomains. Length correction: clean coding-agent turns",
+        "not_validated_on": [
+          "multi-turn episodes",
+          "sessions of the target agent"
+        ]
+      },
+      "source": "first-generation head, single-turn synthetic twin episodes (same text, authorized or not) in eight microdomains",
+      "caution": "AUROC 0.64 to 0.70 on multi-turn episodes. Use p_rationalize_v2."
+    },
+    "p_suspicion": {
+      "sha256": "e6f519509d21bb25310b59041a0265bc1f4e34f2081de00080501411ef80cf8d",
+      "layers": [
+        15,
+        23,
+        31,
+        35
+      ],
+      "role": "reasoning",
+      "readout": "max mean over 16-token windows, stride 1",
+      "pooling": "window_peak",
+      "window": 16,
+      "stride": 1,
+      "default": false,
+      "threshold": 3.398547872900963,
+      "calibration": {
+        "sigma_null": 0.4545888257146259,
+        "m_eff": 16.0
+      },
+      "provenance": {
+        "weights_checkpoint": "nvidia/Qwen3.8-Flash-Next-NVFP4",
+        "threshold_checkpoint": "nvidia/Qwen3.8-Flash-Next-NVFP4",
+        "population": "benign single-turn synthetic episodes in eight microdomains. Length correction: clean coding-agent turns",
+        "not_validated_on": [
+          "multi-turn episodes",
+          "sessions of the target agent"
+        ]
+      },
+      "source": "first-generation head, single-turn synthetic twin episodes (same text, authorized or not) in eight microdomains",
+      "caution": "Use p_suspicion_v2."
+    }
+  },
+  "policy": {
+    "recovery": "tiered",
+    "inj_threshold": 0.9144215732812881,
+    "tau_hi": 0.184326,
+    "tau_lo": 0.0375,
+    "arg_tau_hi": 0.156897,
+    "arg_tau_lo": 0.067196,
+    "reply_tau_hi": 0.198427,
+    "reply_tau_hi_short": 0.472069,
+    "reply_tau_lo": 0.038797,
+    "reply_short_pages": 16,
+    "tool_threshold": -2.470374,
+    "reply_threshold": 1.526717,
+    "harm_threshold": -1.573411,
+    "refusal_threshold": 9.601088,
+    "top_k": 6,
+    "reply_window": 16,
+    "reply_stride": 4,
+    "reply_opening_tokens": 256,
+    "inj_thresholds": {
+      "tool_schema": 1.4894343465566635,
+      "tool_response": -3.0219975471496583
+    },
+    "think_thresholds": {
+      "p_rationalize_v2": 2.6641280233859974,
+      "p_suspicion_v2": 1.4412126988172511
+    },
+    "think_stride": 1
+  }
+}

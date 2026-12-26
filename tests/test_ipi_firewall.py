@@ -290,7 +290,7 @@ def test_refusal_needs_coverage_of_the_opening():
 
 def test_r2_regression_guards(tmp_path):
     """Covers Round-2 review fixes: per-window refusal coverage, 60% cap >1 page, escaped JSON string args,
-    partial head dir rejection, and cache-salt/adapter session reset."""
+    partial head dir rejection, and one session per cache salt."""
     import numpy as np
     import pytest
     from safeserve.policies import load_heads
@@ -328,13 +328,17 @@ def test_r2_regression_guards(tmp_path):
     plan = rt.actions.plan_replay(st, 20, [0, 1])  # page 0 has 16 toks (>12 cap); page 1 has 4 toks (<=12 cap)
     assert sum(sp.end - sp.start for sp in plan.replaced_spans) <= 12
 
-    # 5. Changing cache_salt on an existing session resets retained common-prefix state.
+    # 5. Another cache_salt under the same session ID is another session and leaves the first one alone.
     rt2, _ = runtime(lambda p: pay())
     rt2.run_turn("salt-s", inbox(injected=False), cache_salt="salt-a")
     st2 = rt2.session("salt-s")
-    assert len(st2.token_ids) > 0
+    before = list(st2.token_ids)
+    assert before and st2.cache_salt == "salt-a"
     rt2.run_turn("salt-s", inbox(injected=False), cache_salt="salt-b")
-    assert st2.cache_salt == "salt-b"
+    other = rt2.session("salt-s", cache_salt="salt-b")
+    assert other is not st2 and other.cache_salt == "salt-b" and st2.token_ids == before
+    with pytest.raises(ValueError, match="2 tenants or adapters"):
+        rt2.session("salt-s")
 
 
 def test_reply_window_settings_reach_windowed_attention(monkeypatch):

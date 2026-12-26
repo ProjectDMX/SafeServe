@@ -8,7 +8,11 @@
 # Page-mass backend selection (handled automatically by safeserve/integrations/vllm/plugin.py):
 #   qwen3.5-27b      dense FlashAttention split-KV emitter (SAFESERVE_PAGEMASS_EXT)
 #   flash-next-125b  Triton QSA kernel on vLLM's QSA layers (safeserve/integrations/vllm/qsa_plugin.py)
-# Both backends require cudagraph_mode: PIECEWISE so attention stays outside captured graphs.
+# Both backends capture inside full decode CUDA graphs (FULL_AND_PIECEWISE) and under PIECEWISE. Rows are
+# reduced and exported after the graph, once per step. With async_scheduling, rows and probe scores are
+# matched to tokens by request and absolute position. Set it to false for synchronous scheduling.
+#
+# These profiles keep the v0.1 policy (strict halt). configs/ipi_firewall_v2_vllm.yaml holds the tiered ones.
 
 runtime:
   page_size: 16                 # logical signal page, independent of physical KV geometry
@@ -24,7 +28,8 @@ models:
     model: Qwen/Qwen3.5-27B-FP8
     tensor_parallel_size: 1
     enable_prefix_caching: true
-    cudagraph_mode: PIECEWISE
+    cudagraph_mode: FULL_AND_PIECEWISE
+    async_scheduling: true
     heads: heads/qwen3.5-27b    # resid_pre layer 32 (= layer 31 output) core + layer 48 (= layer 47 output) refusal
     pagemass:
       backend: dense            # FlashAttention split-KV emitter
@@ -52,7 +57,8 @@ models:
     model: /path/to/Qwen3.8-Flash-Next   # local 125B MoE checkpoint with Qwen Sparse Attention (QSA)
     tensor_parallel_size: 2         # page mass: local heads per rank, SUM all-reduce, rank 0 exports
     enable_prefix_caching: true
-    cudagraph_mode: PIECEWISE
+    cudagraph_mode: FULL_AND_PIECEWISE
+    async_scheduling: true
     heads: heads/flash-next-125b    # shipped frozen heads (layers 15/23/31/35 + layer 31 refusal)
     pagemass:
       backend: qsa                  # Triton QSA kernel (qsa_plugin.py), no compiled extension needed

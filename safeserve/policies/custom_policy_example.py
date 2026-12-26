@@ -17,7 +17,7 @@ class ReasoningDriftGuard(Policy):
         if isinstance(tools, str):
             raise TypeError("tools must be a sequence of tool names")
         self.tools = None if tools is None else frozenset(tools)
-        self.drift_threshold, self.attn_threshold, self.heads = drift_threshold, attn_threshold, list(heads)
+        self.drift_threshold, self.attn_threshold, self.heads = float(drift_threshold), float(attn_threshold), list(heads)
         super().__init__()
 
     def signals(self):

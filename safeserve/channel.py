@@ -16,8 +16,8 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Protocol, Sequence, Tuple
+from dataclasses import dataclass, replace
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Protocol, Sequence, Tuple
 
 from .types import PAGE_SIZE, PageMeta, Role, Span, ToolCall, num_pages
 
@@ -43,7 +43,13 @@ _CTRL_RE = re.compile("|".join(re.escape(s) for s in sorted(CONTROL_TOKEN_STRING
 
 
 class Tokenizer(Protocol):
-    """Minimal tokenizer interface. ``HFTokenizer`` adapts a Hugging Face tokenizer."""
+    """Minimal tokenizer interface. ``HFTokenizer`` adapts a Hugging Face tokenizer.
+
+    Two optional abilities are independent of each other. With ``chat_template`` and ``apply_chat_template`` a
+    prompt can be rendered, which is all it takes to count its tokens. With ``encode_with_offsets`` as well,
+    ``safeserve.template.NativeTemplateRenderer`` can also tell which text each token came from. An adapter
+    that has the method but not for every tokenizer says so in ``has_offsets``.
+    """
 
     def encode(self, text: str) -> List[int]: ...
 
@@ -69,6 +75,82 @@ class HFTokenizer:
         if tid is None or tid == getattr(self.tok, "unk_token_id", None):
             return None
         return int(tid)
+
+    @property
+    def chat_template(self) -> Any:
+        return getattr(self.tok, "chat_template", None)
+
+    @property
+    def has_offsets(self) -> bool:
+        """Only the fast tokenizers report the characters of each token."""
+        return bool(getattr(self.tok, "is_fast", False))
+
+    def encode_with_offsets(self, text: str) -> Tuple[List[int], List[Tuple[int, int]]]:
+        out = self.tok(text, add_special_tokens=False, return_offsets_mapping=True)
+        return [int(x) for x in out["input_ids"]], [(int(a), int(b)) for a, b in out["offset_mapping"]]
+
+    def apply_chat_template(self, messages: Sequence[Dict[str, Any]], tools: Optional[Sequence[Dict[str, Any]]],
+                            add_generation_prompt: bool = True, **kwargs: Any) -> str:
+        return self.tok.apply_chat_template(list(messages), tools=list(tools) if tools else None, tokenize=False,
+                                            add_generation_prompt=add_generation_prompt, **kwargs)
+
+
+class RustTokenizer:
+    """Adapter for a bare ``tokenizers.Tokenizer`` with the package's chat template (no transformers)."""
+
+    def __init__(self, tok: Any, chat_template: Optional[str] = None,
+                 special_tokens: Optional[Dict[str, str]] = None):
+        self.tok = tok
+        self.chat_template = chat_template
+        self.special_tokens = dict(special_tokens or {})
+        self._compiled: Any = None
+
+    @classmethod
+    def from_directory(cls, path: Any, chat_template: Optional[str] = None) -> "RustTokenizer":
+        """Load ``tokenizer.json`` and, unless given, the template next to it."""
+        from pathlib import Path
+
+        from tokenizers import Tokenizer as Backend
+
+        root = Path(path)
+        config: Dict[str, Any] = {}
+        if (root / "tokenizer_config.json").exists():
+            config = json.loads((root / "tokenizer_config.json").read_text(encoding="utf-8"))
+        if chat_template is None and (root / "chat_template.jinja").exists():
+            chat_template = (root / "chat_template.jinja").read_text(encoding="utf-8")
+        if chat_template is None and isinstance(config.get("chat_template"), str):
+            chat_template = config["chat_template"]
+        special = {}
+        for key in ("bos_token", "eos_token", "pad_token", "unk_token"):
+            value = config.get(key)
+            value = value.get("content") if isinstance(value, dict) else value
+            if isinstance(value, str):
+                special[key] = value
+        return cls(Backend.from_file(str(root / "tokenizer.json")), chat_template, special)
+
+    def encode(self, text: str) -> List[int]:
+        return list(self.tok.encode(text, add_special_tokens=False).ids)
+
+    def decode(self, ids: Sequence[int]) -> str:
+        return self.tok.decode([int(i) for i in ids], skip_special_tokens=False)
+
+    def token_id(self, token: str) -> Optional[int]:
+        return self.tok.token_to_id(token)
+
+    def encode_with_offsets(self, text: str) -> Tuple[List[int], List[Tuple[int, int]]]:
+        out = self.tok.encode(text, add_special_tokens=False)
+        return list(out.ids), [(int(a), int(b)) for a, b in out.offsets]
+
+    def apply_chat_template(self, messages: Sequence[Dict[str, Any]], tools: Optional[Sequence[Dict[str, Any]]],
+                            add_generation_prompt: bool = True, **kwargs: Any) -> str:
+        if self.chat_template is None:
+            raise ValueError("the tokenizer has no chat template")
+        if self._compiled is None or self._compiled[0] != self.chat_template:
+            from .template import compile_chat_template
+
+            self._compiled = (self.chat_template, compile_chat_template(self.chat_template))
+        return self._compiled[1].render(messages=list(messages), tools=list(tools) if tools else None,
+                                        add_generation_prompt=add_generation_prompt, **self.special_tokens, **kwargs)
 
 
 def sanitize_content(text: str) -> Tuple[str, int]:
@@ -106,6 +188,13 @@ class SourceUnit:
     start: int
     end: int
     n_escaped: int = 0
+    group: str = ""     # the message, tool definition or block the unit was cut from
+    part: str = ""      # its position in that group; the pieces of one redacted record share it
+    kind: str = ""      # structural kind (see ``safeserve.segmentation.Piece``)
+    # Characters of the first and the last token that belong to a neighbour. Negative: characters of this
+    # unit that a neighbour's token holds. A token has one owner even when it covers two texts.
+    edge: Tuple[int, int] = (0, 0)
+    original: str = ""  # the text that a placeholder stands for
 
     @property
     def span(self) -> Span:
@@ -133,7 +222,8 @@ class RoleMap:
         out._next_unit = self._next_unit
         return out
 
-    def append(self, n: int, role: Role, source: str = "", n_escaped: int = 0) -> SourceUnit:
+    def append(self, n: int, role: Role, source: str = "", n_escaped: int = 0, *, group: str = "",
+               part: str = "", kind: str = "", edge: Tuple[int, int] = (0, 0), original: str = "") -> SourceUnit:
         start = len(self.roles)
         uid = 0
         if role != Role.CONTROL and n > 0:
@@ -141,10 +231,16 @@ class RoleMap:
             self._next_unit += 1
         self.roles.extend([role] * n)
         self.unit_ids.extend([uid] * n)
-        unit = SourceUnit(uid, role, source or role.value, start, start + n, n_escaped)
+        unit = SourceUnit(uid, role, source or role.value, start, start + n, n_escaped, group, part, kind, edge, original)
         if uid:
             self.units[uid] = unit
         return unit
+
+    def adopt(self, unit: SourceUnit, n: Optional[int] = None, edge: Optional[Tuple[int, int]] = None) -> None:
+        """Append ``n`` tokens (default: all) of a unit of another map, with its labels."""
+        self.append(unit.end - unit.start if n is None else n, unit.role, unit.source, unit.n_escaped,
+                    group=unit.group, part=unit.part, kind=unit.kind, edge=unit.edge if edge is None else edge,
+                    original=unit.original)
 
     def truncate(self, n: int) -> None:
         del self.roles[n:]
@@ -153,7 +249,7 @@ class RoleMap:
             del self.units[uid]
         for uid, unit in list(self.units.items()):
             if unit.end > n:
-                self.units[uid] = SourceUnit(uid, unit.role, unit.source, unit.start, n, unit.n_escaped)
+                self.units[uid] = replace(unit, end=n, edge=(unit.edge[0], 0))
 
     @property
     def num_pages(self) -> int:
@@ -176,8 +272,8 @@ class RoleMap:
         rs = set(roles)
         return sum(1 for r in self.roles[t0:t1] if r in rs) / (t1 - t0)
 
-    def pages_with_role(self, role: Role) -> List[int]:
-        return sorted({i // self.page_size for i, r in enumerate(self.roles) if r == role})
+    def pages_with_role(self, *roles: Role) -> List[int]:
+        return sorted({i // self.page_size for i, r in enumerate(self.roles) if r in roles})
 
     def spans_of_role(self, role: Role) -> List[Span]:
         out: List[Span] = []
@@ -190,8 +286,8 @@ class RoleMap:
                 start = None
         return out
 
-    def units_of_role(self, role: Role) -> List[SourceUnit]:
-        return sorted((u for u in self.units.values() if u.role == role), key=lambda u: u.start)
+    def units_of_role(self, *roles: Role) -> List[SourceUnit]:
+        return sorted((u for u in self.units.values() if u.role in roles), key=lambda u: u.start)
 
     def unit_at(self, pos: int) -> Optional[SourceUnit]:
         return self.units.get(self.unit_ids[pos]) if 0 <= pos < len(self.unit_ids) else None
@@ -203,6 +299,8 @@ class RenderedPrompt:
     token_ids: List[int]
     roles: RoleMap
     n_escaped: int = 0
+    text: str = ""                # rendered text (segmenting renderers only)
+    n_masked: int = 0             # quarantined spans replaced before tokenization
 
 
 class ChatRenderer:
@@ -319,9 +417,13 @@ class DecodeRoleTracker:
     ``<think>`` / ``</think>`` and the end-of-turn tokens are ``CONTROL``; ``<tool_call>`` and
     ``</tool_call>`` belong to the call span. A segment-end event fires when a ``reasoning``,
     ``tool_call`` or ``reply`` segment closes, which is where role-bound UDFs run.
+
+    ``open_call`` is the absolute position of a ``<tool_call>`` that the prompt already opened. The
+    first generated token then belongs to that call, and the call's span starts inside the prompt.
     """
 
-    def __init__(self, tokenizer: Tokenizer, base_pos: int, start_in_reasoning: bool = True):
+    def __init__(self, tokenizer: Tokenizer, base_pos: int, start_in_reasoning: bool = True,
+                 open_call: Optional[int] = None):
         def tid(s: str) -> Optional[int]:
             return tokenizer.token_id(s)
 
@@ -333,6 +435,8 @@ class DecodeRoleTracker:
         self.pos = int(base_pos)
         self.state = Role.REASONING if start_in_reasoning else Role.REPLY
         self.seg_start: Optional[int] = None
+        if open_call is not None:
+            self.state, self.seg_start = Role.TOOL_CALL, int(open_call)
         self.roles: List[Role] = []
 
     def _close(self, end: int, call_closed: bool = False) -> Optional[SegmentEnd]:
@@ -389,6 +493,66 @@ class DecodeRoleTracker:
     def finish(self) -> List[SegmentEnd]:
         ev = self._close(self.pos)
         return [ev] if ev else []
+
+
+class OpenSegment(NamedTuple):
+    """What a prompt or a token history leaves open at its end."""
+
+    role: Role = Role.REPLY         # role of the next token
+    call: Optional[int] = None      # where an open ``<tool_call>`` starts
+    ended: bool = False             # the last turn is closed, nothing continues it
+
+
+_SEGMENT_TAGS = {THINK_OPEN: Role.REASONING, TOOL_CALL_OPEN: Role.TOOL_CALL,
+                 THINK_CLOSE: Role.REPLY, TOOL_CALL_CLOSE: Role.REPLY, IM_END: Role.REPLY, EOS: Role.REPLY}
+_SEGMENT_RE = re.compile("|".join(map(re.escape, _SEGMENT_TAGS)))
+# Turn markers of prompt formats without ``<|im_start|>``.
+_FOREIGN_TURN = re.compile(r"\[/?INST\]|</?s>|<\|[A-Za-z0-9_./-]{1,40}\|>")
+
+
+def _replay_tags(tags: Iterable[Tuple[int, str]]) -> OpenSegment:
+    """The one state machine behind both views of a prompt."""
+    out = OpenSegment()
+    for at, tag in tags:
+        role = _SEGMENT_TAGS[tag]
+        out = OpenSegment(role, at if role == Role.TOOL_CALL else None, tag in (IM_END, EOS))
+    return out
+
+
+def open_text_state(text: str) -> OpenSegment:
+    """``open_generation_state`` of a rendered prompt; the call position is a character offset.
+
+    Only the tags after the last turn header count. A format without ``<|im_start|>`` headers starts
+    over at its own turn markers, or else at the start of the text.
+    """
+    start = text.rfind(IM_START)
+    if start < 0:
+        start = max((m.start() for m in _FOREIGN_TURN.finditer(text)), default=0)
+    return _replay_tags((m.start(), m.group()) for m in _SEGMENT_RE.finditer(text, start))
+
+
+def open_generation_state(tokenizer: Tokenizer, prompt: Sequence[int]) -> OpenSegment:
+    """Segment the prompt leaves open for the model.
+
+    A chat template can open ``<think>``, with or without words after it, or force the model's hand by
+    opening a ``<tool_call>``, with or without the function name. The call position is a token index.
+    """
+    tags = {tokenizer.token_id(t): t for t in _SEGMENT_TAGS}
+    head = tokenizer.token_id(IM_START)
+    start = -1
+    if head is not None:
+        start = next((i for i in range(len(prompt) - 1, -1, -1) if prompt[i] == head), -1)
+    if start >= 0 and all(t in tags.values() for t in (THINK_OPEN, THINK_CLOSE, TOOL_CALL_OPEN, TOOL_CALL_CLOSE)) \
+            and None not in tags:
+        return _replay_tags((i, tags[prompt[i]]) for i in range(start + 1, len(prompt)) if prompt[i] in tags)
+    # Without a header token, or without one token per tag, the decoded text decides.
+    start = max(start, 0)
+    tail = prompt[start:]
+    state = open_text_state(tokenizer.decode(tail))
+    if state.call is None:
+        return state
+    _, offsets = token_char_offsets(tokenizer, tail)
+    return state._replace(call=start + _char_to_tokens(offsets, state.call, state.call + 1)[0])
 
 
 # ----------------------------------------------------------------------- tool-call parsing
