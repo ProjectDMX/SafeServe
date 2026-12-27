@@ -7,7 +7,7 @@ import pytest
 
 from safeserve import (
     LengthCalibration, ProbeRegistry, ProbeSignal, Role, SignalCache, SignalProcessor, SessionState,
-    fit_length_calibration, fit_threshold, window_count,
+    fit_length_calibration, fit_length_curve, fit_threshold, window_count,
 )
 from safeserve.channel import RoleMap
 from safeserve.policies import IPIFirewallConfig
@@ -177,3 +177,81 @@ def test_bad_head_routing_is_rejected(kw):
 def test_head_routing_needs_tiered_recovery():
     with pytest.raises(ValueError):
         IPIFirewallConfig(inj_heads={"tool_response": "p"}, inj_thresholds={"tool_response": 0.0})
+
+
+def test_bernstein_log_slope_and_max_shift_formula_and_round_trip():
+    base = LengthCalibration(0.5, 4.0)
+    assert base.to_dict() == {"sigma_null": 0.5, "m_eff": 4.0}
+    assert LengthCalibration.from_dict(base.to_dict()) == base
+
+    c = LengthCalibration(0.4, 16.0, log_slope=1.2, max_shift=5.0)
+    assert c.threshold(0.3, 1) == 0.3 and c.threshold(0.3, 0) == 0.3
+    u_100 = math.log1p(99.0 / 16.0)
+    want_100 = 0.4 * math.sqrt(2.0 * u_100) + 1.2 * u_100
+    assert c.shift(100) == pytest.approx(want_100)
+    # Huge M is capped at max_shift, preventing unbounded adversarial padding drift.
+    assert c.shift(10 ** 9) == 5.0
+    assert c.threshold(1.5, 10 ** 9) == 6.5
+    # Pure sub-exponential (sigma_null=0) works and omits nothing essential on round-trip.
+    subexp = LengthCalibration(0.0, 16.0, log_slope=1.5)
+    assert subexp.shift(17) == pytest.approx(1.5 * math.log(2.0))
+    assert subexp.to_dict() == {"sigma_null": 0.0, "m_eff": 16.0, "log_slope": 1.5}
+    cfg = IPIFirewallConfig.v2(think_thresholds={"p_rat": 1.0}, calibrations={"p_rat": c.to_dict()})
+    again = IPIFirewallConfig.from_dict(json.loads(json.dumps(cfg.to_dict())))
+    assert again.calibration("p_rat") == c
+    # Tiny m_eff with log_slope stays finite via log(extra) - log(m_eff).
+    thin = LengthCalibration(0.0, 5e-324, log_slope=0.5)
+    assert thin.shift(3) == pytest.approx(0.5 * 1075 * math.log(2.0), rel=1e-12)
+    # max_shift=0 acts as zero shift; huge slope with finite max_shift saturates at max_shift.
+    assert LengthCalibration(1.0, 1.0, log_slope=1.0, max_shift=0.0).shift(100) == 0.0
+    assert LengthCalibration(float(np.finfo(np.float64).max), 1.0, max_shift=4.0).shift(10) == 4.0
+
+
+@pytest.mark.parametrize("kw", [
+    {"log_slope": -0.1}, {"log_slope": float("nan")}, {"log_slope": True},
+    {"max_shift": -0.1}, {"max_shift": float("inf")}, {"max_shift": False},
+])
+def test_bad_bernstein_parameters_are_rejected(kw):
+    with pytest.raises(ValueError):
+        LengthCalibration(**kw)
+
+
+def test_fit_length_curve_flattens_subexponential_tail_and_caps_padding():
+    rng = np.random.default_rng(11)
+    lengths = np.exp(rng.uniform(np.log(16), np.log(1024), 2400)).astype(int)
+    # Exponential/Laplace-tailed null: window peaks grow linearly in ln(1 + (M-1)/16).
+    rows = []
+    for n in lengths:
+        m = window_count(int(n), 16, 1)
+        u = math.log1p(max(0, m - 1) / 16.0)
+        peak = -3.0 + 1.6 * u + float(rng.exponential(1.0))
+        rows.append((m, peak))
+    fit, held = rows[::2], rows[1::2]
+    tau0, cal = fit_length_curve(fit, 0.05, window=16, stride=1, family="bernstein", max_windows=1009)
+    assert cal.m_eff == 16.0 and cal.log_slope > 1.0 and cal.max_shift is not None
+    # Empirical training FPR strictly respects the 5% target under the exact serving comparison.
+    train_fpr = np.mean([v >= cal.threshold(tau0, m) for m, v in fit])
+    assert train_fpr <= 0.05
+    # Out-of-sample FPR is flat across both short and long spans (no long-bin explosion).
+    short_fpr = np.mean([v >= cal.threshold(tau0, m) for m, v in held if m <= 64])
+    long_fpr = np.mean([v >= cal.threshold(tau0, m) for m, v in held if m >= 240])
+    assert 0.01 < short_fpr < 0.09 and 0.01 < long_fpr < 0.09
+    # Padding beyond max_windows does not increase threshold further.
+    assert cal.threshold(tau0, 1009) == cal.threshold(tau0, 50000)
+
+
+def test_fit_length_curve_edge_cases_and_identity():
+    rng = np.random.default_rng(12)
+    flat = [(int(m), float(v)) for m, v in zip(rng.integers(1, 500, 400), rng.normal(-2.0, 1.0, 400))]
+    tau0, cal = fit_length_curve(flat, 0.05, window=16, stride=4)
+    assert cal.shift(500) < 0.5
+    assert np.mean([v >= cal.threshold(tau0, m) for m, v in flat]) <= 0.05
+    # Too few rows or max_windows=1 falls back cleanly to IDENTITY.
+    few = [(1, 0.0), (50, 2.0), (100, 3.0)]
+    t_few, cal_few = fit_length_curve(few, 0.05, min_rows=30)
+    assert cal_few == LengthCalibration() and t_few == fit_threshold(few, 0.05)
+    t_one, cal_one = fit_length_curve(flat, 0.05, max_windows=1)
+    assert cal_one == LengthCalibration() and t_one == fit_threshold(flat, 0.05)
+    for kw in ({"family": "cubic"}, {"fpr": 0.0}, {"max_windows": 0}, {"max_sigma": -1.0}, {"max_log_slope": -1.0}):
+        with pytest.raises(ValueError):
+            fit_length_curve(flat, **kw)

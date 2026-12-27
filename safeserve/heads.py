@@ -135,7 +135,17 @@ class HeadSet:
     unverified: Tuple[str, ...] = ()        # what could not be compared
 
     def config(self, **overrides: Any) -> IPIFirewallConfig:
-        return IPIFirewallConfig.from_dict({**self.policy, **overrides})
+        merged = {**self.policy, **overrides}
+        if "calibrations" not in overrides and isinstance(merged.get("calibrations"), Mapping) and (
+            "think_thresholds" in overrides or "inj_heads" in overrides
+        ):
+            active = {"p_inj"}
+            if isinstance(merged.get("inj_heads"), Mapping):
+                active.update(merged["inj_heads"].values())
+            if isinstance(merged.get("think_thresholds"), Mapping):
+                active.update(merged["think_thresholds"])
+            merged["calibrations"] = {k: v for k, v in merged["calibrations"].items() if k in active}
+        return IPIFirewallConfig.from_dict(merged)
 
     def firewall(self, **overrides: Any) -> IPIFirewall:
         """The IPI firewall this head set was calibrated for."""

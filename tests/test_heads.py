@@ -141,3 +141,24 @@ def test_an_override_cannot_switch_on_a_head_that_was_not_loaded():
     more = load(HEADS / "flash-next-125b-v2", include=["p_rationalize"])
     assert more.firewall(think_thresholds={"p_rationalize": 0.87}).heads["p_rationalize"]
     assert probes_of(IPIFirewallConfig()) == {"p_inj", "p_tool", "p_reply"}
+
+
+def test_flash_next_125b_v2_reasoning_probes_carry_bounded_length_calibration():
+    hs = load(HEADS / "flash-next-125b-v2", hidden_dim=2560)
+    fw = hs.firewall()
+    for name in ("p_rationalize_v2", "p_suspicion_v2"):
+        cal = fw.cfg.calibration(name)
+        assert cal.m_eff == 16.0
+        assert cal.log_slope > 0.0
+        assert cal.max_shift is not None and cal.max_shift > 0.0
+        t0 = fw.cfg.think_thresholds[name]
+        assert cal.threshold(t0, 1) == t0
+        assert cal.threshold(t0, 200) > t0
+        assert cal.threshold(t0, 497) == cal.threshold(t0, 10000)
+        assert "long reasoning (no length correction)" not in hs.info[name]["provenance"]["not_validated_on"]
+    assert fw.cfg.calibration("p_inj") == LengthCalibration()
+    # Overriding think_thresholds keeps manifest calibrations for remaining probes and prunes dropped ones.
+    only_susp = hs.firewall(think_thresholds={"p_suspicion_v2": fw.cfg.think_thresholds["p_suspicion_v2"]})
+    assert set(only_susp.cfg.calibrations) == {"p_suspicion_v2"}
+    with pytest.raises(ValueError, match="not used"):
+        hs.firewall(calibrations={"p_bogus": {"sigma_null": 0.1, "m_eff": 4.0}})

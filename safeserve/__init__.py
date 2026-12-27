@@ -16,7 +16,7 @@ from .actions import (
     parse_typed_verdict, parse_verdict,
 )
 from .authority import AuthorityLedger
-from .calibration import LengthCalibration, fit_length_calibration, fit_threshold, window_count
+from .calibration import LengthCalibration, fit_length_calibration, fit_length_curve, fit_threshold, window_count
 from .channel import (
     ChatRenderer, DecodeRoleTracker, HFTokenizer, RoleMap, RustTokenizer, parse_tool_call, sanitize_content,
 )
@@ -51,6 +51,7 @@ __all__ = [
     "parse_tool_call", "parse_verdict", "sanitize_content", "udf",
     "EXTERNAL_ROLES", "SAFE_REFUSAL", "UNAUTHORIZED_RESULT", "DeniedToolCall", "LengthCalibration",
     "NativeTemplateRenderer", "Quarantine", "RustTokenizer", "SegmentedChatRenderer", "ToolEffect",
-    "HeadSet", "ServedModel", "load_head_set", "align_rendered_prompt", "classify_tool", "fit_length_calibration", "fit_threshold",
+    "HeadSet", "ServedModel", "load_head_set", "align_rendered_prompt", "classify_tool", "fit_length_calibration",
+    "fit_length_curve", "fit_threshold",
     "window_count",
 ]
