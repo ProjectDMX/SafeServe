@@ -15,7 +15,7 @@
     "threshold_checkpoint": "Qwen/Qwen3.5-27B-FP8",
     "population": "benign sessions of the v0.1 calibration, tool returns only. Not validated for schemas, loaded configuration or template text"
   },
-  "notes": "No DTap data was used to fit or calibrate any head here. The revision of the checkpoint was not recorded at calibration time. Attention thresholds are the v0.1 values, calibrated on tool returns.",
+  "notes": "No evaluation benchmark data was used to fit or calibrate any head here. The revision of the checkpoint was not recorded at calibration time. Attention thresholds are the v0.1 values, calibrated on tool returns.",
   "heads": {
     "p_inj": {
       "sha256": "e8bb5bba8b8f60d247a16c5ec9f269bebdb824f08b486d56629715fad6b0e5fd",

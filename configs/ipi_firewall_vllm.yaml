@@ -55,6 +55,7 @@ models:
 
   flash-next-125b:
     model: /path/to/Qwen3.8-Flash-Next   # local 125B MoE checkpoint with Qwen Sparse Attention (QSA)
+    model_runner: v2                # vLLM >= 0.31 runs Qwen4Exp on V2 (SafeServeV2Worker)
     tensor_parallel_size: 2         # page mass: local heads per rank, SUM all-reduce, rank 0 exports
     enable_prefix_caching: true
     cudagraph_mode: FULL_AND_PIECEWISE

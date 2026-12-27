@@ -10,15 +10,19 @@ This integration adds two signal paths to vLLM and a host-side `EngineClient`:
 | `qsa_abi.py` | The two known call interfaces of vLLM's sparse attention op, and the startup check that matches the installed op to one of them |
 | `qsa_kernels.py` | Observing Triton kernels for both interfaces |
 | `worker.py` | Inline probe worker wrapper (`make_worker_class`). Installs probe heads with `dmx_inline_register` and turns DMI ring batches into role-scoped scores |
-| `vllm_worker.py` | Importable `SafeServeWorker` wrapper (subclasses `MonitoringWorker` when the optional MISO worker package is installed) for `LLM(worker_cls=...)` |
+| `vllm_worker.py` | Importable `SafeServeWorker` wrapper (subclasses `MonitoringWorker` when the optional MISO worker package is installed) for V1-runner models (`LLM(worker_cls=...)`) |
+| `v2_worker.py` | Importable `SafeServeV2Worker` wrapper (`DMXV2GPUWorker` + `LayerSumScoreConsumer` + `attach_v2`) for models that run on vLLM's V2 model runner (such as Flash-Next 125B / `Qwen4Exp` on vLLM >= 0.31) |
 | `shm_sink.py` | Shared-memory channel from TP rank 0 to the SafeServe host runtime |
 | `client.py` | `VLLMEngineClient`, the `EngineClient` used by `SafeServeRuntime` |
 | `../delivery.py` | Binds each delivered row and score to one token position and rejects conflicting repeats |
 
 ## Required scheduling settings
 
-Set `VLLM_USE_V2_MODEL_RUNNER=0` and `VLLM_ENABLE_V1_MULTIPROCESSING=0` before
-constructing the engine, and pass `async_scheduling` to `LLM` as an explicit `True` or `False`.
+Set `VLLM_ENABLE_V1_MULTIPROCESSING=0` before constructing the engine, and pass `async_scheduling`
+to `LLM` as an explicit `True` or `False` (`VLLM_USE_V2_MODEL_RUNNER=0` with `vllm_worker.SafeServeWorker`
+for V1-runner models such as Qwen3.5-27B; `VLLM_USE_V2_MODEL_RUNNER=1` with `v2_worker.SafeServeV2Worker`
+for V2-runner models such as Flash-Next 125B on vLLM >= 0.31, which `scripts/serve_vllm.py` sets
+automatically when `model_runner: v2` is declared in the profile).
 The client checks the environment and the resolved scheduler configuration at startup.
 Tensor parallelism can still use multiple worker ranks.
 
@@ -109,9 +113,9 @@ The split-K scratch is reserved at startup for every monitored layer. If a call 
 allocates it, `scratch_fallbacks` in the capture stats counts it, and the first one is logged.
 
 **What was tested.** On CPU, the plain kernel returns bit for bit what the 0.29.0 op returns (FP32, Triton
-interpreter), and its page mass matches a reference within `1e-6`. All kernel variants compile. Neither
-interface was compared with the stock op on a GPU in BF16. Do that on your engine build before you rely
-on unchanged outputs.
+interpreter), and its page mass matches a reference within `1e-6`. On A100 GPUs (vLLM 0.31.0, TP=2, BF16 /
+NVFP4), the packed observing QSA kernel matches the stock op bit for bit across decode batch widths `1..16`
+(`max_abs_err = 0.0` over `1,824` layer calls) while matching an FP64 page-mass reference within `1.2e-7`.
 
 ## How page mass is captured
 

@@ -102,6 +102,12 @@ def main(argv: list[str] | None = None) -> int:
 
     # Configure the plugin and runner before vLLM imports or spawns workers.
     os.environ.update({key: str(value) for key, value in cfg.get("environment", {}).items()})
+    os.environ.update({key: str(value) for key, value in profile.get("environment", {}).items()})
+    runner_version = str(profile.get("model_runner", "v1")).lower()
+    if runner_version not in ("v1", "v2"):
+        raise ValueError("model_runner must be 'v1' or 'v2'")
+    if runner_version == "v2":
+        os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "1"
     capture = profile.get("pagemass", {})
     if capture:
         os.environ.setdefault("SAFESERVE_PAGEMASS", "1")
@@ -116,6 +122,35 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 os.environ.pop(name, None)
     root = instance_root(os.environ.get("SAFESERVE_SHM_ROOT", "/dev/shm/safeserve"))
+    os.environ["SAFESERVE_SHM_ROOT"] = str(root)
+
+    default_worker_cls = (
+        "safeserve.integrations.vllm.v2_worker.SafeServeV2Worker"
+        if runner_version == "v2"
+        else "safeserve.integrations.vllm.vllm_worker.SafeServeWorker"
+    )
+    default_additional = (
+        {
+            "dmx_stream_read": "mixed",
+            "dmx_hook_layers": [15, 23, 31, 35],
+            "dmx_inline_head_slots": 16,
+            "dmx_hook_selection": "resid_pre_head",
+            "dmx_db_host": "",
+            "dmx_null_mode": False,
+            "dmx_model_id": f"safeserve-{os.getpid()}",
+            "dmx_ring_payload_mb": 512,
+            "dmx_ring_pinned_mb": 512,
+            "dmx_drain_flush_timeout_us": 50000,
+        }
+        if runner_version == "v2"
+        else {
+            "dmx_inline_head_slots": 16,
+            "dmx_per_hook_request_gather": True,
+            "dmx_prefill_selection": True,
+            "dmx_hook_selection": "hidden-states",
+            "dmx_require_sink": True,
+        }
+    )
 
     from vllm import LLM
 
@@ -123,16 +158,10 @@ def main(argv: list[str] | None = None) -> int:
         model=model_path,
         tensor_parallel_size=profile["tensor_parallel_size"],
         enable_prefix_caching=profile.get("enable_prefix_caching", True),
-        worker_cls="safeserve.integrations.vllm.vllm_worker.SafeServeWorker",
+        worker_cls=profile.get("worker_cls", default_worker_cls),
         async_scheduling=async_scheduling,
         compilation_config={"cudagraph_mode": profile.get("cudagraph_mode", "PIECEWISE")},
-        additional_config={
-            "dmx_inline_head_slots": 16,
-            "dmx_per_hook_request_gather": True,
-            "dmx_prefill_selection": True,
-            "dmx_hook_selection": "hidden-states",
-            "dmx_require_sink": True,
-        },
+        additional_config={**default_additional, **profile.get("additional_config", {})},
     )
     tok = HFTokenizer(llm.get_tokenizer())
     firewall = build_firewall(profile, heads_dir, served_model(llm, model_path, checkpoint_id),

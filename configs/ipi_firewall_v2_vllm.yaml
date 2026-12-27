@@ -43,15 +43,13 @@ models:
       head_dim: 256
 
   flash-next-125b-v2:
-    model: /path/to/Qwen3.8-Flash-Next-NVFP4
-    # checkpoint_id: nvidia/Qwen3.8-Flash-Next-NVFP4
+    model: nvidia/Qwen3.8-Flash-Next-NVFP4
+    # checkpoint_id: nvidia/Qwen3.8-Flash-Next-NVFP4   # set when --model points to a local directory copy
+    model_runner: v2                                   # vLLM >= 0.31 runs Qwen4Exp on V2 (SafeServeV2Worker)
     tensor_parallel_size: 2
     enable_prefix_caching: true
     cudagraph_mode: FULL_AND_PIECEWISE
     async_scheduling: true
-    # Every threshold of this set was measured on NVFP4. vLLM 0.31 runs this architecture on the V2 model
-    # runner only, and the packaged worker patches the V1 runner. See "Backend notes" in
-    # safeserve/integrations/vllm/README.md.
     heads: heads/flash-next-125b-v2
     allow_transferred_calibration: false
     pagemass:

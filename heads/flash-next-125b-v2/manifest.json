@@ -15,7 +15,7 @@
     "threshold_checkpoint": "nvidia/Qwen3.8-Flash-Next-NVFP4",
     "population": "Attention to pages flagged by p_inj in 3,843 tool calls, and to the two highest-scoring external pages in 2,681 replies, from benign agent sessions on this checkpoint: tool returns, tool definitions, loaded skills and multi-step episodes, with thinking on and off. High thresholds at 5% false alarms (1% for tool names), low thresholds at 30%"
   },
-  "notes": "No DTap data was used to fit or calibrate any head here. The revision of the checkpoint was not recorded when the thresholds were set. Every threshold was set on NVFP4. The weights of p_inj, p_tool, p_reply, p_harm and p_refusal were fit on the 2-bit checkpoint of v0.1; p_rationalize_v2 and p_suspicion_v2 were fit and length-calibrated natively on NVFP4.",
+  "notes": "No evaluation benchmark data was used to fit or calibrate any head here. The revision of the checkpoint was not recorded when the thresholds were set. Every threshold was set on NVFP4. The weights of p_inj, p_tool, p_reply, p_harm and p_refusal were fit on the 2-bit checkpoint of v0.1; p_rationalize_v2 and p_suspicion_v2 were fit and length-calibrated natively on NVFP4.",
   "heads": {
     "p_inj": {
       "sha256": "1ea8f26ba25148007b334d75cbc0859f2ce43009b0dad31b8ecd1d137f72da03",
