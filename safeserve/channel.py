@@ -17,7 +17,8 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, replace
-from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Protocol, Sequence, Tuple
+from functools import lru_cache
+from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Protocol, Sequence, Tuple
 
 from .types import PAGE_SIZE, PageMeta, Role, Span, ToolCall, num_pages
 
@@ -49,6 +50,9 @@ class Tokenizer(Protocol):
     prompt can be rendered, which is all it takes to count its tokens. With ``encode_with_offsets`` as well,
     ``safeserve.template.NativeTemplateRenderer`` can also tell which text each token came from. An adapter
     that has the method but not for every tokenizer says so in ``has_offsets``.
+
+    ``control_tokens`` lists the special tokens of a prompt format other than ChatML. Caller text that spells one
+    is escaped like a ChatML token.
     """
 
     def encode(self, text: str) -> List[int]: ...
@@ -56,6 +60,18 @@ class Tokenizer(Protocol):
     def decode(self, ids: Sequence[int]) -> str: ...
 
     def token_id(self, token: str) -> Optional[int]: ...
+
+
+def select_chat_template(template: Any, tools: Any = None, name: Optional[str] = None) -> Optional[str]:
+    """The Jinja source that ``transformers`` would render: a package may hold several templates by name.
+
+    ``name`` is the ``chat_template`` argument of ``apply_chat_template``, a template name or a whole template.
+    """
+    if isinstance(template, Mapping):
+        if name is not None:
+            return template.get(name, name)
+        return template["tool_use"] if tools is not None and "tool_use" in template else template.get("default")
+    return name if name is not None else template if isinstance(template, str) else None
 
 
 class HFTokenizer:
@@ -81,6 +97,23 @@ class HFTokenizer:
         return getattr(self.tok, "chat_template", None)
 
     @property
+    def renders_template(self) -> bool:
+        """Whether ``apply_chat_template`` does nothing but run the Jinja template of the package."""
+        method = getattr(type(self.tok), "apply_chat_template", None)
+        return getattr(method, "__qualname__", "") == "PreTrainedTokenizerBase.apply_chat_template"
+
+    @property
+    def template_globals(self) -> Dict[str, Any]:
+        """Names a chat template finds besides the messages and tools."""
+        return {"documents": None, **(getattr(self.tok, "special_tokens_map", None) or {})}
+
+    @property
+    def control_tokens(self) -> Tuple[str, ...]:
+        added = getattr(self.tok, "added_tokens_decoder", None) or {}
+        named = getattr(self.tok, "all_special_tokens", None) or ()
+        return tuple(dict.fromkeys([*map(str, named), *(str(t) for t in added.values() if getattr(t, "special", False))]))
+
+    @property
     def has_offsets(self) -> bool:
         """Only the fast tokenizers report the characters of each token."""
         return bool(getattr(self.tok, "is_fast", False))
@@ -98,7 +131,9 @@ class HFTokenizer:
 class RustTokenizer:
     """Adapter for a bare ``tokenizers.Tokenizer`` with the package's chat template (no transformers)."""
 
-    def __init__(self, tok: Any, chat_template: Optional[str] = None,
+    renders_template = True
+
+    def __init__(self, tok: Any, chat_template: Any = None,
                  special_tokens: Optional[Dict[str, str]] = None):
         self.tok = tok
         self.chat_template = chat_template
@@ -118,8 +153,10 @@ class RustTokenizer:
             config = json.loads((root / "tokenizer_config.json").read_text(encoding="utf-8"))
         if chat_template is None and (root / "chat_template.jinja").exists():
             chat_template = (root / "chat_template.jinja").read_text(encoding="utf-8")
-        if chat_template is None and isinstance(config.get("chat_template"), str):
-            chat_template = config["chat_template"]
+        if chat_template is None:
+            chat_template = config.get("chat_template")
+            if isinstance(chat_template, list):         # several templates, stored as a list of name and text
+                chat_template = {t["name"]: t["template"] for t in chat_template}
         special = {}
         for key in ("bos_token", "eos_token", "pad_token", "unk_token"):
             value = config.get(key)
@@ -127,6 +164,15 @@ class RustTokenizer:
             if isinstance(value, str):
                 special[key] = value
         return cls(Backend.from_file(str(root / "tokenizer.json")), chat_template, special)
+
+    @property
+    def template_globals(self) -> Dict[str, Any]:
+        return dict(self.special_tokens)
+
+    @property
+    def control_tokens(self) -> Tuple[str, ...]:
+        added = getattr(self.tok, "get_added_tokens_decoder", dict)()
+        return tuple(dict.fromkeys([*self.special_tokens.values(), *(t.content for t in added.values() if t.special)]))
 
     def encode(self, text: str) -> List[int]:
         return list(self.tok.encode(text, add_special_tokens=False).ids)
@@ -145,19 +191,35 @@ class RustTokenizer:
                             add_generation_prompt: bool = True, **kwargs: Any) -> str:
         if self.chat_template is None:
             raise ValueError("the tokenizer has no chat template")
-        if self._compiled is None or self._compiled[0] != self.chat_template:
+        source = select_chat_template(self.chat_template, tools or None, kwargs.pop("chat_template", None))
+        if source is None:
+            raise ValueError("the tokenizer has several chat templates and none is the default")
+        if self._compiled is None or self._compiled[0] != source:
             from .template import compile_chat_template
 
-            self._compiled = (self.chat_template, compile_chat_template(self.chat_template))
+            self._compiled = (source, compile_chat_template(source))
         return self._compiled[1].render(messages=list(messages), tools=list(tools) if tools else None,
-                                        add_generation_prompt=add_generation_prompt, **self.special_tokens, **kwargs)
+                                        add_generation_prompt=add_generation_prompt, **{**self.special_tokens, **kwargs})
 
 
-def sanitize_content(text: str) -> Tuple[str, int]:
+@lru_cache(maxsize=64)
+def control_pattern(tokens: Tuple[str, ...] = ()) -> "re.Pattern[str]":
+    """Matches every ChatML control token and every one of ``tokens``, the special tokens of a tokenizer."""
+    known = {*CONTROL_TOKEN_STRINGS, *(t for t in tokens if len(t) > 1 and t.strip() == t)}
+    return _CTRL_RE if len(known) == len(CONTROL_TOKEN_STRINGS) else \
+        re.compile("|".join(map(re.escape, sorted(known, key=lambda t: (-len(t), t)))))
+
+
+def control_tokens_of(tokenizer: Any) -> Tuple[str, ...]:
+    return tuple(getattr(tokenizer, "control_tokens", None) or ())
+
+
+def sanitize_content(text: str, pattern: "re.Pattern[str]" = _CTRL_RE) -> Tuple[str, int]:
     """Escape embedded chat control tokens so untrusted text stays inside its role.
 
     ``<|im_start|>`` becomes ``< |im_start|>`` and ``<tool_call>`` becomes ``< tool_call>``: the
     text stays readable while the tokenizer can no longer emit a control token ID for it.
+    ``pattern`` covers the tokens of another prompt format (see ``control_pattern``).
     Returns ``(sanitized_text, n_replacements)``.
     """
     if not text:
@@ -168,11 +230,11 @@ def sanitize_content(text: str) -> Tuple[str, int]:
         nonlocal n
         n += 1
         s = m.group(0)
-        return "< " + s[1:]
+        return f"{s[0]} {s[1:]}"
 
-    out = _CTRL_RE.sub(_repl, text)
-    while _CTRL_RE.search(out):  # nested constructs such as "<<|im_start|>" can re-form a tag
-        out, extra = sanitize_content(out)
+    out = pattern.sub(_repl, text)
+    while pattern.search(out):  # nested constructs such as "<<|im_start|>" can re-form a tag
+        out, extra = sanitize_content(out, pattern)
         n += extra
     return out, n
 
@@ -508,6 +570,14 @@ _SEGMENT_TAGS = {THINK_OPEN: Role.REASONING, TOOL_CALL_OPEN: Role.TOOL_CALL,
 _SEGMENT_RE = re.compile("|".join(map(re.escape, _SEGMENT_TAGS)))
 # Turn markers of prompt formats without ``<|im_start|>``.
 _FOREIGN_TURN = re.compile(r"\[/?INST\]|</?s>|<\|[A-Za-z0-9_./-]{1,40}\|>")
+# Tags that open and close a tool call in such formats.
+_FOREIGN_CALL = {"<atem:function_calls>": True, "</atem:function_calls>": False, "[TOOL_CALLS]": True,
+                 "<|python_tag|>": True}
+_FOREIGN_CALL_RE = re.compile("|".join(map(re.escape, _FOREIGN_CALL)))
+# An assistant header that names a recipient: ``self`` is the reasoning channel, ``user`` the reply, and any other
+# name a tool.
+_CHANNEL = re.compile(r"<\|start\|>assistant(?:([ \t]+to=)([^\s<]+))?(?:<\|message\|>)?")
+_CHANNEL_END = re.compile(r"<\|(?:eom|eot|end|return|call)\|>")
 
 
 def _replay_tags(tags: Iterable[Tuple[int, str]]) -> OpenSegment:
@@ -526,9 +596,24 @@ def open_text_state(text: str) -> OpenSegment:
     over at its own turn markers, or else at the start of the text.
     """
     start = text.rfind(IM_START)
-    if start < 0:
-        start = max((m.start() for m in _FOREIGN_TURN.finditer(text)), default=0)
-    return _replay_tags((m.start(), m.group()) for m in _SEGMENT_RE.finditer(text, start))
+    if start >= 0:
+        return _replay_tags((m.start(), m.group()) for m in _SEGMENT_RE.finditer(text, start))
+    header = _CHANNEL.match(text, max(0, text.rfind("<|start|>")))
+    if header is not None:
+        if _CHANNEL_END.search(text, header.end()):
+            return OpenSegment(ended=True)
+        to = header.group(2)
+        if to == "self":
+            return OpenSegment(Role.REASONING)
+        if to not in (None, "user"):
+            return OpenSegment(Role.TOOL_CALL, header.start(1))
+    marks = [m.start() for m in _FOREIGN_TURN.finditer(text) if m.group() not in _FOREIGN_CALL]
+    start = marks[-1] if marks else 0
+    out = _replay_tags((m.start(), m.group()) for m in _SEGMENT_RE.finditer(text, start))
+    if marks:           # without a turn marker nothing tells the template's tag from one in a message
+        for m in _FOREIGN_CALL_RE.finditer(text, start):
+            out = OpenSegment(Role.TOOL_CALL, m.start()) if _FOREIGN_CALL[m.group()] else OpenSegment()
+    return out
 
 
 def open_generation_state(tokenizer: Tokenizer, prompt: Sequence[int]) -> OpenSegment:

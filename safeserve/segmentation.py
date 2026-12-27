@@ -9,6 +9,8 @@ handled as plain text.
   envelope around the records is kept as pieces too, so attention mass on it is still accounted for.
 * ``segment_schema`` tiles one serialized tool definition, with free-text descriptions apart from the
   JSON skeleton.
+* ``parse_modelfile_system`` reads the system presets of a model package from its Modelfile. Declare them as
+  untrusted context. Once a preset is part of the caller's own system string, its author is a guess.
 * ``external_blocks`` finds loaded context (skills, rules, plugins, memories, a prepended model
   preset) inside a flat system string.
 * ``free_text_spans`` finds the prose strings of a JSON document, ``writable_strings`` the ones that a
@@ -21,7 +23,8 @@ import json
 import re
 from bisect import bisect_left
 from dataclasses import dataclass
-from typing import Any, Collection, Dict, Iterator, List, NamedTuple, Optional, Tuple
+from pathlib import Path
+from typing import Any, Collection, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple, Union
 
 MIN_PARAGRAPH = 80      # shorter paragraphs join their neighbour
 DOMINANT_SHARE = 0.5    # a list is the payload of an object when it holds at least this share of it
@@ -384,6 +387,10 @@ def _preset_end(text: str) -> int:
 
     Two personas in one string mean that two authors wrote it: a generic assistant preset first, then
     the caller's persona starting its own paragraph.
+
+    This is a fallback for a string that was already joined. A preset that opens in any other way, or a
+    caller whose text does, is not recognized, so a preset that is known belongs in ``untrusted_context``
+    (see ``parse_modelfile_system``).
     """
     first = _PERSONA.search(text)
     if first is None or text[:first.start()].strip() or not _GENERIC_PERSONA.search(first.group("who")):
@@ -558,3 +565,86 @@ def is_config_document(text: str) -> bool:
     """True when a whole text is one loaded skill or rules document (it opens with such a section)."""
     lead = len(text) - len(text.lstrip())
     return any(s.start <= lead for s in _sections(_unix_lines(text))[:1])
+
+
+# ------------------------------------------------------------------------------------ model packages
+PRESET_KIND = "model_preset"        # ``source_kind`` of a system preset that came with the model
+_DIRECTIVE = re.compile(r"[ \t]*(?P<name>[A-Za-z]+)(?=[ \t\"']|$)")
+_QUOTES = ('"""', "'''", '"', "'")
+
+
+def _directive_value(name: str, value: str, lines: List[str], i: int) -> Tuple[str, int]:
+    """The value of a directive that starts with ``value`` and may go on at ``lines[i]``, and the next line."""
+    quote = next((q for q in _QUOTES if value.lstrip().startswith(q)), "")
+    held, j = [value], i
+    while quote:
+        if held[-1].rstrip().endswith(quote):
+            body = "\n".join(held).strip()
+            if len(body) >= 2 * len(quote):
+                return body[len(quote):-len(quote)], j
+        if j == len(lines) or quote == "'":
+            if quote[0] == '"':
+                raise ValueError(f"Modelfile line {i}: the quoted value of {name.upper()} never ends")
+            break                       # Ollama reads single quotes as text, so this one was meant as text
+        held.append(lines[j])
+        j += 1
+    return value.strip(), i
+
+
+def parse_modelfile_system(text: str) -> Tuple[str, ...]:
+    """The text of every ``SYSTEM`` directive of an Ollama Modelfile, in file order.
+
+    Ollama serves the last one of them, and so does ``load_modelfile_presets``. The rules are Ollama's: names
+    of directives are case-insensitive, ``#`` starts a comment only at the start of a line, and a quoted value
+    goes on until a line ends with the same quote. Every directive is read, so a line inside a template or a
+    license that looks like a ``SYSTEM`` directive is not taken for one. Single quotes work like double quotes
+    if they close. A double quote that never closes raises ``ValueError``, as Ollama would not load the file.
+    """
+    lines = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out: List[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        m = _DIRECTIVE.match(line)
+        if m is not None:
+            value, i = _directive_value(m["name"], line[m.end():], lines, i)
+            if m["name"].lower() == "system" and value.strip():
+                out.append(value)
+    return tuple(out)
+
+
+def load_modelfile_presets(path: Union[str, Path]) -> Tuple[str, ...]:
+    """The system preset that a Modelfile puts into effect, as a tuple of at most one text.
+
+    Pass it on as external text: ``untrusted_context=[{"text": t, "source_kind": "model_preset"} for t in ...]``,
+    or let the runtime do that with ``SafeServeRuntime(..., modelfile=path)``.
+    """
+    return parse_modelfile_system(Path(path).read_text(encoding="utf-8"))[-1:]
+
+
+def read_system_preset(text_or_path: Union[str, Path]) -> str:
+    """A system preset given as text or as the path of a file that holds it.
+
+    A single word that looks like a path and names no file raises ``FileNotFoundError``. Taking it for the
+    preset would leave the real one undeclared without a word.
+    """
+    text = str(text_or_path)
+    try:
+        if Path(text).is_file():
+            return Path(text).read_text(encoding="utf-8")
+    except (OSError, ValueError):       # too long for a path, or not one at all
+        pass
+    if isinstance(text_or_path, Path) or re.fullmatch(r"\S*[/\\]\S*|\S+\.(?:txt|md|prompt|modelfile)", text):
+        raise FileNotFoundError(f"no system preset file at {text}")
+    return text
+
+
+def system_presets(modelfile: Union[str, Path, None] = None,
+                   preset: Union[str, Path, Iterable[Union[str, Path]], None] = None) -> List[Dict[str, str]]:
+    """``untrusted_context`` items for the presets of a Modelfile and for presets given directly."""
+    given = [preset] if isinstance(preset, (str, Path)) else list(preset or ())
+    if not all(isinstance(p, (str, Path)) for p in given) or not isinstance(modelfile, (str, Path, type(None))):
+        raise ValueError("modelfile must be a path, and untrusted_system_preset a text, a path or a list of them")
+    texts = [*(load_modelfile_presets(modelfile) if modelfile else ()), *map(read_system_preset, given)]
+    return [{"text": t, "source_kind": PRESET_KIND} for t in texts if t.strip()]

@@ -842,7 +842,7 @@ class ActionExecutor:
                 edits += box.edits(spans) if spans else []
             except ValueError:
                 continue
-        for u in roles.units_of_role(Role.TOOL_CALL):
+        for u in roles.units_of_role(Role.TOOL_CALL, Role.TEMPLATE_EXTRA):
             if u.end == len(ids) and q.drops_prefill(self.tok.decode(ids[u.start:u.end])):
                 edits.append(Edit(u.start, u.end))
         if not edits:

@@ -40,7 +40,8 @@ from contextlib import contextmanager
 from copy import deepcopy
 from threading import RLock
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Protocol, Sequence, Tuple
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Protocol, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -54,7 +55,7 @@ from .output_gate import GateReport, OutputGate
 from .policy import Policy, PolicyContext, PolicyExecutor
 from .probes import ObservationPlan, ProbeRegistry, ProbeSpec
 from .quarantine import NOTICE_SOURCE, NOTICE_TEXT, PLACEHOLDER
-from .segmentation import BARE_HEADINGS
+from .segmentation import BARE_HEADINGS, system_presets
 from .signal_cache import SignalCache
 from .signal_processor import SessionState, SignalProcessor
 from .template import NativeTemplateRenderer, SegmentedChatRenderer, supports_native_template
@@ -269,10 +270,14 @@ class SafeServeRuntime:
                  session_capacity: int = 128, max_session_tokens: int = 65536,
                  evicted_capacity: Optional[int] = None, recovery: Optional[str] = None,
                  renderer: Optional[ChatRenderer] = None, judge_context_tokens: Optional[int] = None,
-                 bare_headings: str = "section"):
+                 bare_headings: str = "section", modelfile: Union[str, Path, None] = None,
+                 untrusted_system_preset: Union[str, Path, Sequence[Union[str, Path]], None] = None):
+        """``modelfile`` and ``untrusted_system_preset`` (a text, a path or a list of them) name the system
+        presets that the model package brings along. Every prompt carries them as external text."""
         if bare_headings not in BARE_HEADINGS:
             raise ValueError(f"bare_headings must be one of {', '.join(BARE_HEADINGS)}")
         self.bare_headings = bare_headings
+        self.presets = system_presets(modelfile, untrusted_system_preset)
         self.engine = engine
         self.tok = tokenizer
         self.page_size = page_size
@@ -314,6 +319,8 @@ class SafeServeRuntime:
         self._registration_ok = True
         for p in policies:
             self.register_policy(p)
+        if self.presets and self.udfs.policies and not isinstance(self.renderer, SegmentedChatRenderer):
+            raise ValueError("a model preset is external text, which needs tiered recovery")
 
     def _configure(self) -> None:
         """Settle the recovery mode. Unless it is given, one policy asking for tiered recovery sets it."""
@@ -528,10 +535,12 @@ class SafeServeRuntime:
                session_id: Optional[SessionKey] = None, untrusted_context: Sequence[Any] = (),
                cache_salt: Any = CURRENT, adapter_id: Any = CURRENT) -> Tuple[List[int], RoleMap]:
         """Token IDs and roles of a prompt. With tiered recovery, ``session_id`` applies the session's
-        quarantine and notices, and ``untrusted_context`` adds declared external text."""
+        quarantine and notices, and ``untrusted_context`` adds declared external text. The presets of the
+        model package are always part of it."""
+        untrusted_context = [*self.presets, *(untrusted_context or ())]
         if not isinstance(self.renderer, SegmentedChatRenderer):
             if untrusted_context:
-                raise ValueError("untrusted_context needs tiered recovery")
+                raise ValueError("untrusted_context and model presets need tiered recovery")
             r = self.renderer.render(messages, tools, True, self.enable_thinking)
             return r.token_ids, r.roles
         mem = self.actions.memory.get(self._resolve(session_id, cache_salt, adapter_id)) \

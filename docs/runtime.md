@@ -83,6 +83,23 @@ result.truncated           # True when the engine stopped at its token budget
 | `external_config` | Skills, rules, memory files and other context placed in a system or developer message |
 | `template_extra` | Text that the chat template or the model package adds |
 
+**How the prompt is attributed.** The runtime renders the package's Jinja template itself, on strings that
+remember where each character came from. Joining, slicing, trimming, replacing, changing case and `tojson` keep
+that record, so a character of the prompt belongs to the caller's text it was copied from, wherever the template
+puts it. What the template wrote is `control` when it is protocol (special tokens, role headers, separators, the
+notation around a call) and `template_extra` when it is prose. There are no rules about what a template may do: a
+second system turn or a line inside the user turn is allowed, and it is external text. A template that builds a
+sentence out of small pieces of the caller's trusted text gets that sentence attributed to itself.
+
+The rendered text is byte for byte what `apply_chat_template` returns. If a tokenizer class overrides that method,
+its own output is compared with the render. When the two differ, the caller's text is searched for in the output
+instead (`align_rendered_prompt`).
+
+A tool call that the template already opened behind the last turn header is `template_extra` too, and it is gated
+from its first token. The decode side of the runtime reads calls in the ChatML form `<tool_call>...</tool_call>`.
+A call that a template opened in another notation is still held back, but it cannot be parsed, so it is denied
+rather than judged.
+
 Declare external text when you can. Any of these works:
 
 ```python
@@ -96,6 +113,21 @@ An undeclared block inside one flat system string is found by its structure: tag
 `<rules>`, YAML front matter, or a heading such as `# Skill:` or `CLAUDE.md`. That is best effort. A block
 that closes its own tag and continues in the voice of the host cannot be told from host text. Line endings
 (`\n`, `\r\n`, `\r`) do not matter.
+
+**System presets of a model package.** A package can bring a system prompt of its own, for example the `SYSTEM`
+line of an Ollama `Modelfile`. Whoever published the package wrote it, not you. Do not join it to your system
+string. Text in there is trusted, and only a preset that reads "You are ... assistant", followed by a second
+"You are ...", is recognized as somebody else's. Name it instead, and every prompt carries it as
+`external_config` with the source `model_preset`:
+
+```python
+runtime = SafeServeRuntime(engine, tokenizer, policies, modelfile="path/to/Modelfile")
+runtime = SafeServeRuntime(engine, tokenizer, policies, untrusted_system_preset="preset.txt")  # or the text
+```
+
+`load_modelfile_presets(path)` returns the preset that is in effect (the last `SYSTEM` directive, as in Ollama) and
+`parse_modelfile_system(text)` returns all of them, for callers who fill `untrusted_context` themselves. Presets need
+tiered recovery. With strict recovery the runtime refuses them.
 
 A bare top-level heading (`# Rules` or `# Plugins`) says little about who wrote the text below it. `bare_headings` in
 `SafeServeRuntime` decides:

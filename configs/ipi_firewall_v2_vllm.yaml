@@ -14,6 +14,9 @@
 # checkpoint_id: a local path does not say which checkpoint it holds, so the launcher refuses it. For a plain
 # local copy, name the original here (or pass --checkpoint-id).
 #
+# modelfile, untrusted_system_preset: the system prompt that a model package brings along (an Ollama Modelfile, or
+# a text or file). It is served as external text. Do not copy it into the system message.
+#
 # Serving settings are those of configs/ipi_firewall_vllm.yaml: page mass is captured inside full decode
 # CUDA graphs, and rows and probe scores are matched to tokens by request and absolute position, so
 # async_scheduling can be true or false.

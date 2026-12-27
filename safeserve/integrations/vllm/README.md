@@ -212,6 +212,12 @@ Launch it with `scripts/serve_vllm.py --config configs/ipi_firewall_v2_vllm.yaml
 checkpoint, its ID included, and logs every threshold that was not validated for it. For a local copy of the
 checkpoint, name the original with `--checkpoint-id`.
 
+**System presets.** If the model package ships a system prompt, pass it with `--modelfile path/to/Modelfile` (its
+`SYSTEM` directive) or `--untrusted-system-preset TEXT_OR_PATH`, or set `modelfile` / `untrusted_system_preset` in the
+profile. The runtime then adds it to every prompt as external text (`external_config`, source `model_preset`). Do not
+paste it into the `system` message and do not let a gateway in front of the engine prepend it. Text in that message
+is trusted. See [Tiered recovery](../../../docs/runtime.md#tiered-recovery).
+
 Registering a policy installs its probe heads in the workers (`VLLMEngineClient.register_probe`,
 one inline head slot per probe). The worker selects head hooks and absolute role windows before transfer.
 Generation streams decode steps as their page-mass rows and decode-probe scores arrive, and every

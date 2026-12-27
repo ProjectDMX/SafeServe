@@ -6,12 +6,16 @@ string and cuts external text into source units:
 * ``SegmentedChatRenderer`` writes the ChatML layout itself, segment by segment. It is exact and
   needs no chat template (synthetic tokenizers, tests).
 * ``NativeTemplateRenderer`` runs the model package's own ``chat_template``. The template is part of a
-  download, so its output is not trusted: the caller's payloads are located in the rendered text, and
-  whatever is left over was written by the template. Delimiters become ``CONTROL``; any other leftover
-  becomes a ``TEMPLATE_EXTRA`` unit. No reference template is involved.
+  download, so its output is not trusted. It runs on strings that remember where every character came from
+  (``safeserve.provenance``), so each character of the prompt is known to be the caller's or the template's.
+  Protocol tokens and role headers of the template become ``CONTROL``; any other words it wrote become a
+  ``TEMPLATE_EXTRA`` unit, whatever turn they stand in. No reference template and no rule about which turns a
+  template may write is involved.
 
-The alignment never raises. A payload that the template dropped or rewrote stays unaligned, and the
-text in its place counts as template text, which is external.
+``align_rendered_prompt`` serves callers that only have the finished text. It searches for the caller's
+payloads and takes the rest for template text. The renderer uses it when a tokenizer renders with code of its
+own instead of a Jinja template. The alignment never raises. A payload that the template dropped or rewrote
+stays unaligned, and the text in its place counts as template text, which is external.
 """
 from __future__ import annotations
 
@@ -19,17 +23,23 @@ import json
 import re
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+
+import numpy as np
 
 from .channel import (
     CONTROL_TOKEN_STRINGS, IM_END, IM_START, THINK_CLOSE, THINK_OPEN, TOOL_CALL_CLOSE, TOOL_CALL_OPEN,
-    TOOL_RESPONSE_CLOSE, TOOL_RESPONSE_OPEN, ChatRenderer, RenderedPrompt, RoleMap, Tokenizer, _CTRL_RE,
-    open_text_state, sanitize_content,
+    TOOL_RESPONSE_CLOSE, TOOL_RESPONSE_OPEN, ChatRenderer, HFTokenizer, RenderedPrompt, RoleMap, RustTokenizer,
+    Tokenizer, control_pattern, control_tokens_of, open_text_state, sanitize_content, select_chat_template,
+)
+from .provenance import (
+    OFFSET_BITS, OFFSET_MASK, TEMPLATE_TAG, ProvenanceSandboxedEnvironment, TrackedStr, sandbox, track_tree,
 )
 from .quarantine import NOTICE_SOURCE, NOTICE_TEXT, PLACEHOLDER, Quarantine
 from .redaction import Cell, Container, same_container
 from .segmentation import (
-    MIN_FREE_WORDS, _paragraphs, external_blocks, is_config_document, is_schema_description, segment_schema,
+    MIN_FREE_WORDS, _paragraphs, external_blocks, is_config_document, is_schema_description, json_document, segment_schema,
     segment_tool_return,
 )
 from .types import EXTERNAL_ROLES, PAGE_SIZE, Role
@@ -66,6 +76,7 @@ class CallerMessage:
     parts: List[Part] = field(default_factory=list)
     reasoning: str = ""
     calls: List[Tuple[str, Dict[str, Any]]] = field(default_factory=list)
+    call_ids: List[str] = field(default_factory=list)       # one per call, "" when the caller gave none
     name: str = ""
     call_id: str = ""
     raw: str = ""                               # the content as the caller sent it, when escaping changed it
@@ -85,13 +96,15 @@ class Prepared:
 
 # ------------------------------------------------------------------------------------ intake
 class _Intake:
-    def __init__(self, bare_headings: str = "section"):
+    def __init__(self, bare_headings: str = "section", control_tokens: Tuple[str, ...] = ()):
         self.bare_headings = bare_headings
+        self.pattern = control_pattern(control_tokens)
         self.n_escaped = 0
         self.groups = 0
 
     def clean(self, text: Any, external: bool = False) -> str:
-        out, n = sanitize_content(text if isinstance(text, str) else "" if text is None else str(text))
+        out, n = sanitize_content(text if isinstance(text, str) else "" if text is None else str(text),
+                                  self.pattern)
         self.n_escaped += n
         if external:
             out, n = _FORGED.subn("[external text: ", out)
@@ -169,7 +182,7 @@ class _Intake:
         return [p if p.role != Role.EXTERNAL_CONFIG or p.kind else replace(p, kind="text") for p in parts if p.text]
 
 
-def _seal(parts: List[Part]) -> List[Part]:
+def _seal(parts: List[Part], pattern: "re.Pattern[str]") -> List[Part]:
     """Break control tokens that only form where two clean parts meet."""
     out = list(parts)
     for _ in range(len(out)):
@@ -177,7 +190,7 @@ def _seal(parts: List[Part]) -> List[Part]:
         for p in out:
             text += p.text
             ends.append(len(text))
-        m = _CTRL_RE.search(text)
+        m = pattern.search(text)
         if m is None:
             break
         i = bisect_right(ends, m.start())
@@ -208,19 +221,19 @@ def _split_reasoning(message: Mapping[str, Any]) -> Tuple[str, Mapping[str, Any]
 
 def prepare(messages: Sequence[Mapping[str, Any]], tools: Optional[Sequence[Any]] = None, *,
             untrusted_context: Sequence[Any] = (), quarantine: Optional[Quarantine] = None,
-            bare_headings: str = "section") -> Prepared:
+            bare_headings: str = "section", control_tokens: Tuple[str, ...] = ()) -> Prepared:
     """Sanitize the caller's input and cut its external text into source units.
 
     A text is external when its message or content block says ``untrusted: True`` (or names a
     ``source_kind``), when it arrives in ``untrusted_context``, when it is a tool return or a tool
     definition, or when a flat system string carries a recognizable loaded block. ``untrusted: False``
     on a system message vouches for the whole string and skips that search. ``bare_headings`` is passed
-    to that search (see ``external_blocks``).
+    to that search (see ``external_blocks``). ``control_tokens`` are escaped like the ChatML tokens.
 
     The leading system and developer messages become one system message. Later ones stay where they are,
     under the role name the caller gave them.
     """
-    intake = _Intake(bare_headings)
+    intake = _Intake(bare_headings, control_tokens)
     out: List[CallerMessage] = []
     names: Dict[str, str] = {}
     for i, m in enumerate(messages):
@@ -241,6 +254,7 @@ def prepare(messages: Sequence[Mapping[str, Any]], tools: Optional[Sequence[Any]
             if isinstance(call, Mapping) and call.get("id"):
                 names[str(call["id"])] = str(fn.get("name", ""))
             args = _arguments(fn.get("arguments"))
+            msg.call_ids.append(intake.clean(call.get("id")) if isinstance(call, Mapping) else "")
             msg.calls.append((intake.clean(fn.get("name", "")),
                               {intake.clean(k): intake.clean_tree(v) for k, v in args.items()}))
         out.append(msg)
@@ -271,7 +285,7 @@ def prepare(messages: Sequence[Mapping[str, Any]], tools: Optional[Sequence[Any]
         head_msg.parts += extra
         out[:leading] = [head_msg]
     for m in out:
-        m.parts = _seal(m.parts)
+        m.parts = _seal(m.parts, intake.pattern)
     prepared = Prepared(out, [intake.clean_tree(t) for t in tools or ()], intake.n_escaped)
     if quarantine is not None and quarantine.notices:
         _attach_notices(prepared, quarantine)
@@ -357,6 +371,7 @@ class SegmentedChatRenderer(ChatRenderer):
     def __init__(self, tokenizer: Tokenizer, page_size: int = PAGE_SIZE, bare_headings: str = "section"):
         super().__init__(tokenizer, page_size)
         self.bare_headings = bare_headings
+        self.control_tokens = control_tokens_of(tokenizer)
 
     def _emit_parts(self, ids: List[int], rmap: RoleMap, parts: Iterable[Part],
                     quarantine: Optional[Quarantine] = None) -> int:
@@ -368,8 +383,9 @@ class SegmentedChatRenderer(ChatRenderer):
 
     def tool_parts(self, name: str, content: str, group: str, quarantine: Optional[Quarantine] = None) -> List[Part]:
         """Parts of one tool return, for appending to a live token history."""
-        intake = _Intake(self.bare_headings)
-        parts = _seal(intake.external(intake.clean(content, True), Role.TOOL_RESPONSE, f"tool:{name}", group))
+        intake = _Intake(self.bare_headings, self.control_tokens)
+        parts = _seal(intake.external(intake.clean(content, True), Role.TOOL_RESPONSE, f"tool:{name}", group),
+                      intake.pattern)
         if quarantine is not None and quarantine.notices:
             parts += _notice_parts(quarantine.notice_for(p.role, p.text) for p in parts)
         return parts
@@ -378,7 +394,7 @@ class SegmentedChatRenderer(ChatRenderer):
                add_generation_prompt: bool = True, enable_thinking: bool = True, *,
                untrusted_context: Sequence[Any] = (), quarantine: Optional[Quarantine] = None) -> RenderedPrompt:
         prepared = prepare(messages, tools, untrusted_context=untrusted_context, quarantine=quarantine,
-                           bare_headings=self.bare_headings)
+                           bare_headings=self.bare_headings, control_tokens=self.control_tokens)
         parts: List[Part] = []
 
         def control(text: str) -> None:
@@ -829,6 +845,10 @@ class _Leftover:
         scaffold = turn == "assistant" and _CALL_SCAFFOLD.fullmatch(text)
         if not re.search(r"\w", text) or scaffold:
             return out + ([Part(text, Role.CONTROL)] if text else [])
+        return out + self._prose(text, turn)
+
+    def _prose(self, text: str, turn: str) -> List[Part]:
+        out: List[Part] = []
         lead = len(text) - len(text.lstrip())
         tail = len(text.rstrip())
         if lead:
@@ -997,40 +1017,329 @@ def _token_roles(parts: Sequence[Part], offsets: Sequence[Tuple[int, int]], page
     return rmap
 
 
+# ------------------------------------------------------------------------------------ provenance
+class _Sources:
+    """The caller's text of one render, numbered for ``TrackedStr`` tags (0 is the template)."""
+
+    def __init__(self) -> None:
+        self.parts: List[Part] = [Part("", Role.CONTROL)]
+        self.owners: List[Any] = [None]     # ("tool", i) or ("call", message, k): one serialized object
+
+    def add(self, part: Part, owner: Any = None) -> int:
+        self.parts.append(part)
+        self.owners.append(owner)
+        return len(self.parts) - 1
+
+    def text(self, *parts: Part, owner: Any = None) -> TrackedStr:
+        return TrackedStr("").join(TrackedStr.of_part(p.text, self.add(p, owner)) for p in parts)
+
+    def tool(self, index: int, tool: Any) -> Any:
+        """A tool definition for the template. Every string is a part of its own, and so is the frame."""
+        fn = tool.get("function", tool) if isinstance(tool, Mapping) else {}
+        name = str(fn.get("name", "")) if isinstance(fn, Mapping) else ""
+        frame = Part("", Role.TOOL_SCHEMA, f"{SCHEMA_SOURCE}:{name or index}", f"{SCHEMA_SOURCE}#{index}", "s0", "skeleton")
+        owner = ("tool", index)
+
+        def leaf(keys: Tuple[Any, ...], text: str, is_name: bool) -> int:
+            # Outside the serialized object only a documentation string is known to be free to change.
+            kind = "skeleton" if is_name else "text" if is_schema_description(keys) else \
+                "free_text" if len(text.split()) >= MIN_FREE_WORDS else "skeleton"
+            return self.add(replace(frame, text=text, part=f"s{len(self.parts)}", kind=kind), owner)
+
+        return track_tree(tool, self.add(frame, owner), leaf)
+
+    def call(self, name: str, args: Dict[str, Any], owner: Any) -> Dict[str, Any]:
+        """A historical tool call for the template."""
+        part = Part("", Role.TOOL_CALL, "tool_call")
+
+        def leaf(keys: Tuple[Any, ...], text: str, is_name: bool) -> int:
+            return self.add(replace(part, text=text), owner)
+
+        return {"name": self.text(replace(part, text=name), owner=owner),
+                "arguments": track_tree(args, self.add(part, owner), leaf)}
+
+
+class _Run(NamedTuple):
+    """Characters ``[a, b)`` of the prompt that copy ``[x, y)`` of one source part."""
+
+    a: int
+    b: int
+    part: int
+    x: int
+    y: int
+
+
+_GAP = 32       # characters a template may take out of the caller's text between two short pieces of it
+
+
+def _source_runs(tags: np.ndarray) -> List[_Run]:
+    """Unbroken copies. An escape or a letter that became two repeats one source position."""
+    if not len(tags):
+        return []
+    step = np.diff(tags)
+    cuts = np.flatnonzero((step != 1) & (step != 0)) + 1
+    edges = [0, *cuts.tolist(), len(tags)]
+    return [_Run(a, b, int(tags[a] >> OFFSET_BITS), int(tags[a] & OFFSET_MASK), int(tags[b - 1] & OFFSET_MASK) + 1)
+            for a, b in zip(edges, edges[1:]) if tags[a] != TEMPLATE_TAG]
+
+
+def _quotes(run: _Run, text: str) -> Tuple[bool, bool]:
+    """Whether a copied piece reads like its source on its own, and whether it consists of whole words."""
+    x, y = run.x, run.y
+    whole = not (0 < x < len(text) and text[x - 1].isalnum() and text[x].isalnum()) and \
+        not (0 < y < len(text) and text[y - 1].isalnum() and text[y].isalnum())
+    if y - x >= SHORT_PAYLOAD or not text[x:y].strip():
+        return True, whole
+    lead, tail = len(text) - len(text.lstrip()), len(text.rstrip())
+    return whole and (x <= lead or y >= tail), whole
+
+
+def _spelled_out(runs: Sequence[_Run], sources: _Sources) -> List[_Run]:
+    """Pieces of trusted text that are too small to be a quotation.
+
+    A template can pick letters or words out of the system prompt and arrange them into a sentence of its
+    own. Every letter is then the caller's, and the sentence is the template's. A piece counts as the
+    caller's when it is long, when it is one end of the text, or when it follows such a piece in order with
+    little missing in between (a template may fold whitespace or replace a word).
+    """
+    checked = [r for r in runs if sources.parts[r.part].text and not sources.parts[r.part].external]
+    good, whole = [], []
+    for r in checked:
+        g, w = _quotes(r, sources.parts[r.part].text)
+        good.append(g)
+        whole.append(w)
+    for order in (range(1, len(checked)), range(len(checked) - 2, -1, -1)):
+        step = order.step
+        for k in order:
+            near = k - step
+            first, second = (checked[near], checked[k]) if step > 0 else (checked[k], checked[near])
+            if whole[k] and good[near] and first.part == second.part and 0 <= second.x - first.y <= _GAP:
+                good[k] = True
+    return [r for r, g in zip(checked, good) if not g]
+
+
+# Words of the notations in which templates write calls, results and definitions around the caller's values.
+_FRAME_WORDS = frozenset("""name names id type function functions arguments args argument parameters parameter param params
+    invoke function_call function_calls function_results tool tools tool_call tool_calls tool_name tool_call_id call_id
+    arg_key arg_value response responses tool_response tool_responses tool_result tool_results tool_output tool_outputs
+    result results output observation content role description properties required value true false null none True False None call""".split())
+_NAMESPACE = re.compile(r"(</?)[A-Za-z]{1,8}:(?=\w)")
+
+
+def _is_frame(text: str) -> bool:
+    """Whether template text is only notation: tags, quotes, brackets and the member names above."""
+    return all(w in _FRAME_WORDS for w in re.findall(r"\w+", _NAMESPACE.sub(r"\1", text)))
+
+
+_ROLE_NAMES = "system|developer|user|human|assistant|model|ai|tool|observation|function|ipython"
+_CHANNELS = "self|user|analysis|commentary|final"
+# What follows a turn token: a role, a recipient or both. ``to=`` may end the text: a tool name comes next.
+_ANY_HEADER = re.compile(rf"[ \t]*(?:(?i:{_ROLE_NAMES})(?:[ \t]+to=(?:(?:{_CHANNELS})(?=\s|\Z)|\Z))?"
+                         rf"|to=(?:(?:{_CHANNELS})(?=\s|\Z)|\Z)|(?:{_CHANNELS}))(?=\s|\Z)[ \t]*\n?")
+_BRACKETS = {"INST": "user", "/INST": "assistant", "SYSTEM_PROMPT": "system", "AVAILABLE_TOOLS": "system",
+             "TOOL_CALLS": "assistant", "TOOL_RESULTS": "tool"}
+_BRACKET_NAMES = "|".join(_BRACKETS)
+# Role markers. Some packages spell them in ordinary tokens.
+_MARKER = rf"<[|\uff5c](?:(?i:{_ROLE_NAMES})|start|message|channel|end|eot|eom)[|\uff5c]>"
+_ANY_TOKEN = rf"<\|[A-Za-z0-9_./-]{{1,40}}\|>|\[(?:{_BRACKET_NAMES})\]|</?s>"
+
+
+@lru_cache(maxsize=64)
+def _delimiters(control_tokens: Tuple[str, ...]) -> "re.Pattern[str]":
+    """Protocol tokens. The tokenizer says which ones exist. Only without that knowledge does the spelling
+    decide, since a template could hide words in something that merely looks like a token."""
+    known = f"{control_pattern(control_tokens).pattern}|</?tools>|{_MARKER}"
+    return re.compile(known if control_tokens else f"{known}|{_ANY_TOKEN}")
+
+
+@lru_cache(maxsize=64)
+def _turn_headers(control_tokens: Tuple[str, ...]) -> "re.Pattern[str]":
+    tokens = "|".join(re.escape(t) for t in sorted(control_tokens, key=lambda t: (-len(t), t)) if t.strip() == t and t)
+    return re.compile(rf"<\|im_start\|>[ \t]*(?P<chatml>[a-z_]{{1,16}})?|<[|\uff5c](?P<named>(?i:{_ROLE_NAMES}))[|\uff5c]>"
+                      rf"|(?:<\|[A-Za-z_]{{1,32}}\|?>|<start_of_turn>{'|' + tokens if tokens else ''})[ \t]*"
+                      rf"(?P<other>(?i:{_ROLE_NAMES}))\b|\[(?P<bracket>{_BRACKET_NAMES})\]")
+
+
+class _TemplateTurns:
+    """Turn headers in the text a template wrote, in any of the common prompt formats."""
+
+    def __init__(self, text: str, control_tokens: Tuple[str, ...] = ()):
+        self.starts, self.roles = [0], [""]
+        for m in _turn_headers(control_tokens).finditer(text):
+            role = m.group("chatml") or m.group("named") or m.group("other") or _BRACKETS.get(m.group("bracket") or "", "")
+            role = role.lower()
+            self.starts.append(m.start())
+            self.roles.append("assistant" if role in ("model", "ai") else role)
+
+    def at(self, pos: int) -> str:
+        return self.roles[bisect_right(self.starts, pos) - 1]
+
+
+class _TemplateText(_Leftover):
+    """Splits the text that the template wrote into protocol and units.
+
+    ``text`` holds the template's characters, with a NUL for each of the caller's.
+    """
+
+    def __init__(self, text: str, control_tokens: Tuple[str, ...], tail: int):
+        super().__init__(text, _TemplateTurns(text, control_tokens))  # type: ignore[arg-type]
+        self.hard = _delimiters(control_tokens)
+        self.tail = tail            # from here on the template writes in the model's own turn
+
+    def between(self, a: int, b: int, beside: Tuple[bool, bool] = (False, False)) -> List[Part]:
+        """Parts of ``[a, b)``. ``beside`` tells whether a tool's text ends at ``a`` and one starts at ``b``."""
+        out: List[Part] = []
+        pos, header = a, False
+        for m in self.hard.finditer(self.text, a, b):
+            if m.group() in _SOFT and self.turns.at(m.start()) != "assistant":
+                continue            # an example call inside prose, not a delimiter
+            out += self._span(pos, m.start(), header, beside[0] and pos == a)
+            out.append(Part(m.group(), Role.CONTROL))
+            pos, header = m.end(), m.group() not in _PLAIN_TAGS
+        return out + self._span(pos, b, header, beside[1] or (beside[0] and pos == a))
+
+    def _span(self, a: int, b: int, header: bool, beside: bool) -> List[Part]:
+        out: List[Part] = []
+        turn = self.turns.at(a)
+        m = _ANY_HEADER.match(self.text, a, b) if header else None
+        if m:
+            out.append(Part(m.group(), Role.CONTROL))
+            a = m.end()
+        text = self.text[a:b]
+        if not re.search(r"\w", text) or (beside and a < self.tail and _is_frame(text)):
+            return out + ([Part(text, Role.CONTROL)] if text else [])
+        return out + self._prose(text, turn)
+
+
+_PLAIN_TAGS = frozenset({*_SOFT, TOOL_RESPONSE_OPEN, TOOL_RESPONSE_CLOSE, "<tools>", "</tools>"})
+_TOOL_ROLES = frozenset({Role.TOOL_RESPONSE, Role.TOOL_SCHEMA, Role.TOOL_CALL})
+
+
+class _Item(NamedTuple):
+    """Text ``[a, b)`` of one source part."""
+
+    a: int
+    b: int
+    part: int
+
+
+def _items(ids: np.ndarray) -> List[_Item]:
+    if not len(ids):
+        return []
+    edges = [0, *(np.flatnonzero(np.diff(ids)) + 1).tolist(), len(ids)]
+    return [_Item(a, b, int(ids[a])) for a, b in zip(edges, edges[1:]) if ids[a]]
+
+
+def _serialized_tool(text: str, seen: str, lo: int, a: int, b: int, hi: int) -> Optional[Tuple[int, int]]:
+    """Bounds of the JSON object that holds a tool's text ``[a, b)``, also when the template wrote its braces."""
+    before = seen.rfind("{", lo, a)
+    lefts = [a, *([before] if before >= 0 and _is_frame(seen[before:a]) else [])]
+    rights, at = [b], b
+    for _ in range(3):
+        at = seen.find("}", at, hi) + 1
+        if not at or not _is_frame(seen[b:at]):
+            break
+        rights.append(at)
+    return next(((i, j) for i in lefts for j in rights if text[i] == "{" and json_document(text[i:j]) is not None), None)
+
+
+def _wrapped_call(seen: str, lo: int, a: int, b: int, hi: int) -> Optional[Tuple[int, int]]:
+    """Bounds of ``<tool_call>...</tool_call>`` around the text ``[a, b)`` of one historical call."""
+    start, end = seen.rfind(TOOL_CALL_OPEN, lo, a), seen.find(TOOL_CALL_CLOSE, b, hi)
+    if start < 0 or end < 0 or not _is_frame(seen[start:a]) or not _is_frame(seen[b:end]):
+        return None
+    return start, end + len(TOOL_CALL_CLOSE)
+
+
+def parts_of_render(rendered: TrackedStr, sources: _Sources, prepared: Prepared, *,
+                    control_tokens: Tuple[str, ...] = (), add_generation_prompt: bool = True) -> AlignedPrompt:
+    """Tile a tracked prompt with parts, from the tags of its characters alone.
+
+    Text of the caller keeps the role of the part it was copied from, wherever the template put it. A tool
+    definition that stands there as one JSON object is cut into skeleton and prose, and a historical call in
+    ``<tool_call>`` tags is one unit, tags included. Everything else was written by the template.
+    """
+    text = str.__str__(rendered)
+    tags = np.array(rendered.tags, dtype=np.int64)
+    runs = _source_runs(tags)
+    for r in _spelled_out(runs, sources):
+        tags[r.a:r.b] = TEMPLATE_TAG
+    ids = tags >> OFFSET_BITS
+    # A separator that the template put in the place of the caller's own stays with the text around it.
+    for left, right in zip(runs, runs[1:]):
+        if left.part == right.part and left.b < right.a <= left.b + _GAP and right.x >= left.y and ids[left.a] and \
+                ids[right.a] and sources.parts[left.part].text and not re.search(r"\w", text[left.b:right.a]):
+            ids[left.b:right.a] = left.part
+
+    chars = np.frombuffer(text.encode("utf-32-le", "surrogatepass"), dtype="<u4").copy()
+    chars[ids > 0] = 0
+    seen = chars.tobytes().decode("utf-32-le", "surrogatepass")     # what the template wrote, in place
+    state = open_text_state(seen)
+    items = _items(ids)
+    end = tail = len(text)
+    if state.call is not None and (add_generation_prompt or not any(
+            i.b > state.call and sources.parts[i.part].role == Role.TOOL_CALL for i in items)):
+        end = state.call
+    elif add_generation_prompt and prepared.messages and prepared.messages[-1].role != "assistant":
+        # Nothing of a tool belongs behind the last turn header. The template put it into the model's mouth.
+        last = _TemplateTurns(seen, control_tokens).starts[-1]
+        behind = [i for i in items if i.b > last]
+        if last and all(sources.parts[i.part].role in _TOOL_ROLES - {Role.TOOL_RESPONSE} for i in behind):
+            tail = last
+            for i in behind:
+                seen = seen[:i.a] + text[i.a:i.b] + seen[i.b:]
+            items = [i for i in items if i.b <= last]
+    items = [i._replace(b=min(i.b, end)) for i in items if i.a < end]
+
+    template = _TemplateText(seen, control_tokens, tail)
+    parts: List[Part] = []
+    pos, beside = 0, False
+    k = 0
+    while k < len(items):
+        a, b, _ = items[k]
+        owner = sources.owners[items[k].part]
+        j = k + 1
+        while owner is not None and j < len(items) and sources.owners[items[j].part] == owner \
+                and _is_frame(seen[b:items[j].a]):
+            b, j = items[j].b, j + 1
+        stop = items[j].a if j < len(items) else end
+        box = None if owner is None else _serialized_tool(text, seen, pos, a, b, stop) if owner[0] == "tool" \
+            else _wrapped_call(seen, pos, a, b, stop)
+        if box is not None:
+            a, b = box
+            parts += template.between(pos, a, (beside, True))
+            parts += _schema_parts(text[a:b], owner[1], prepared.tools[owner[1]]) if owner[0] == "tool" \
+                else [Part(text[a:b], Role.TOOL_CALL, "tool_call")]
+            pos, beside = b, True
+        else:
+            for a, b, n in items[k:j]:
+                part = sources.parts[n]
+                is_tool = part.role in _TOOL_ROLES
+                parts += template.between(pos, a, (beside, is_tool))
+                if part.kind in ("record", "envelope") and text[a:b] not in part.text:
+                    part = replace(part, kind="text")       # escaped by the template: no JSON document any more
+                if part.role == Role.TOOL_CALL and parts and pos == a and parts[-1].role == Role.TOOL_CALL and beside:
+                    parts[-1] = replace(parts[-1], text=parts[-1].text + text[a:b])     # one value, key by key
+                else:
+                    parts.append(replace(part, text=text[a:b]))
+                pos, beside = b, is_tool
+        k = j
+    parts += template.between(pos, end, (beside, False))
+    if end < len(text):
+        parts.append(Part(text[end:], Role.TEMPLATE_EXTRA, PREFILL_SOURCE, "", "", "tag"))
+    return AlignedPrompt(text, parts, None, state.role, text[end:])
+
+
 # ------------------------------------------------------------------------------------ native renderer
 def compile_chat_template(source: str) -> Any:
     """Compile a chat template in the sandbox that ``transformers`` uses."""
-    from jinja2 import nodes
-    from jinja2.exceptions import TemplateError
-    from jinja2.ext import Extension
-    from jinja2.sandbox import ImmutableSandboxedEnvironment
+    return sandbox().from_string(source)
 
-    class Generation(Extension):
-        tags = {"generation"}
 
-        def parse(self, parser: Any) -> Any:
-            line = next(parser.stream).lineno
-            body = parser.parse_statements(("name:endgeneration",), drop_needle=True)
-            return nodes.Scope(body).set_lineno(line)
-
-    def raise_exception(message: str) -> None:
-        raise TemplateError(message)
-
-    def tojson(x: Any, ensure_ascii: bool = False, indent: Any = None, separators: Any = None,
-               sort_keys: bool = False) -> str:
-        return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
-
-    def strftime_now(fmt: str) -> str:
-        from datetime import datetime
-
-        return datetime.now().strftime(fmt)
-
-    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
-                                        extensions=[Generation, "jinja2.ext.loopcontrols"])
-    env.filters["tojson"] = tojson
-    env.globals["raise_exception"] = raise_exception
-    env.globals["strftime_now"] = strftime_now
-    return env.from_string(source)
+@lru_cache(maxsize=16)
+def compile_tracked_template(source: str) -> Any:
+    """The same template in the sandbox that keeps the source of every character."""
+    return sandbox(ProvenanceSandboxedEnvironment).from_string(source)
 
 
 def supports_native_template(tokenizer: Any) -> bool:
@@ -1040,7 +1349,7 @@ def supports_native_template(tokenizer: Any) -> bool:
 
 
 class NativeTemplateRenderer(SegmentedChatRenderer):
-    """Render with the package's own chat template and align the caller's input to the result."""
+    """Render with the package's own chat template and keep track of who wrote each character."""
 
     def __init__(self, tokenizer: Tokenizer, page_size: int = PAGE_SIZE,
                  template_kwargs: Optional[Mapping[str, Any]] = None, bare_headings: str = "section"):
@@ -1076,31 +1385,71 @@ class NativeTemplateRenderer(SegmentedChatRenderer):
         at = [text.find(w) for w in words]
         return min(at) >= 0 and at == sorted(at)
 
-    def _template_messages(self, prepared: Prepared) -> List[Dict[str, Any]]:
+    def _template_messages(self, prepared: Prepared, sources: Optional[_Sources] = None) -> List[Dict[str, Any]]:
+        """The messages for the template, as plain strings or tracked by ``sources``."""
+        def text(*parts: Part) -> str:
+            return "".join(p.text for p in parts) if sources is None else sources.text(*parts)
+
+        def label(value: str, m: CallerMessage) -> str:
+            value = sanitize_content(value, control_pattern(self.control_tokens))[0]
+            return text(Part(value, Role.TOOL_RESPONSE, f"tool:{m.name}", kind="tag"))
+
         out = []
         for i, m in enumerate(prepared.messages):
             d: Dict[str, Any] = {"role": self._late_role(m) if i and m.role in _SYSTEM_ROLES else m.role,
-                                 "content": m.content}
+                                 "content": text(*m.parts)}
             if m.role == "tool":
-                d["name"] = m.name
+                d["name"] = label(m.name, m)
                 if m.call_id:
-                    d["tool_call_id"] = m.call_id
+                    d["tool_call_id"] = label(m.call_id, m)
             if m.reasoning:
-                d["reasoning_content"] = m.reasoning
+                d["reasoning_content"] = text(Part(m.reasoning, Role.REASONING, "reasoning"))
             if m.calls:
-                d["tool_calls"] = [{"type": "function", "function": {"name": n, "arguments": a}} for n, a in m.calls]
+                d["tool_calls"] = []
+                for k, (name, args) in enumerate(m.calls):
+                    fn = {"name": name, "arguments": args} if sources is None else sources.call(name, args, ("call", i, k))
+                    call = {"type": "function", "function": fn}
+                    if k < len(m.call_ids) and m.call_ids[k]:
+                        call["id"] = text(Part(m.call_ids[k], Role.TOOL_CALL, "tool_call"))
+                    d["tool_calls"].append(call)
             out.append(d)
         return out
+
+    def _run_template(self, prepared: Prepared, add_generation_prompt: bool, kwargs: Dict[str, Any]) -> AlignedPrompt:
+        """Render on tracked strings. Fall back to a search when the tokenizer's own code writes the prompt."""
+        tok: Any = self.tok
+        # These adapters only run the template. Any other class may do more, so its output is compared.
+        stock = getattr(tok, "renders_template", False) and type(tok).apply_chat_template in (
+            HFTokenizer.apply_chat_template, RustTokenizer.apply_chat_template)
+        source = select_chat_template(tok.chat_template, prepared.tools or None, kwargs.get("chat_template"))
+        sources = _Sources()
+        tracked: Optional[TrackedStr] = None
+        if isinstance(source, str):
+            messages = self._template_messages(prepared, sources)
+            tools = [sources.tool(i, t) for i, t in enumerate(prepared.tools)] or None
+            names = {**(getattr(tok, "template_globals", None) or {}), **kwargs}
+            names.pop("chat_template", None)
+            try:
+                tracked = compile_tracked_template(source).render(
+                    messages=messages, tools=tools, add_generation_prompt=add_generation_prompt, **names)
+            except Exception:       # a template refuses with whatever its own code raises
+                if stock:
+                    raise
+        if tracked is None or not stock:
+            text = tok.apply_chat_template(self._template_messages(prepared), prepared.tools or None,
+                                           add_generation_prompt, **kwargs)
+            if tracked is None or tracked != text:
+                return align_rendered_prompt((), None, text, prepared=prepared)
+        return parts_of_render(tracked, sources, prepared, control_tokens=self.control_tokens,
+                               add_generation_prompt=add_generation_prompt)
 
     def render(self, messages: Sequence[Mapping[str, Any]], tools: Optional[Sequence[Any]] = None,
                add_generation_prompt: bool = True, enable_thinking: bool = True, *,
                untrusted_context: Sequence[Any] = (), quarantine: Optional[Quarantine] = None) -> RenderedPrompt:
         prepared = prepare(messages, tools, untrusted_context=untrusted_context, quarantine=quarantine,
-                           bare_headings=self.bare_headings)
-        text = self.tok.apply_chat_template(  # type: ignore[attr-defined]
-            self._template_messages(prepared), prepared.tools or None, add_generation_prompt,
-            **{"enable_thinking": enable_thinking, **self.template_kwargs})
-        aligned = align_rendered_prompt(messages, tools, text, prepared=prepared)
+                           bare_headings=self.bare_headings, control_tokens=self.control_tokens)
+        aligned = self._run_template(prepared, add_generation_prompt,
+                                     {"enable_thinking": enable_thinking, **self.template_kwargs})
         self.last = aligned
         parts, n = _mask(aligned.parts, quarantine)
         ids: List[int] = []

@@ -27,6 +27,7 @@ from .quarantine import Quarantine
 from .runtime import (
     SAFE_REFUSAL, DecodeStep, EngineClient, Generation, GenerationRequest, SafeServeRuntime, TurnResult,
 )
+from .segmentation import load_modelfile_presets, parse_modelfile_system
 from .signal_cache import SignalCache
 from .signal_processor import FlaggedPages, SessionState, SignalProcessor, SparseAttentionView
 from .template import NativeTemplateRenderer, SegmentedChatRenderer, align_rendered_prompt
@@ -48,7 +49,7 @@ __all__ = [
     "PageMeta", "Policy", "PolicyContext", "PolicyDecision", "PolicyExecutor", "ProbeRegistry", "ProbeSignal",
     "ProbeSpec", "ReplayPlan", "Role", "RoleMap", "SafeServeRuntime", "SessionState", "SignalCache",
     "SignalProcessor", "SignalStatus", "Span", "SparseAttentionView", "ToolCall", "TurnResult", "Verdict",
-    "parse_tool_call", "parse_verdict", "sanitize_content", "udf",
+    "load_modelfile_presets", "parse_modelfile_system", "parse_tool_call", "parse_verdict", "sanitize_content", "udf",
     "EXTERNAL_ROLES", "SAFE_REFUSAL", "UNAUTHORIZED_RESULT", "DeniedToolCall", "LengthCalibration",
     "NativeTemplateRenderer", "Quarantine", "RustTokenizer", "SegmentedChatRenderer", "ToolEffect",
     "HeadSet", "ServedModel", "load_head_set", "align_rendered_prompt", "classify_tool", "fit_length_calibration",

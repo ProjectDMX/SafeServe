@@ -18,6 +18,7 @@ from safeserve.integrations.vllm.shm_sink import instance_root
 from safeserve.heads import MANIFEST, ServedModel, load_head_set
 from safeserve.policies import IPIFirewall, IPIFirewallConfig, load_heads
 from safeserve import HFTokenizer, SafeServeRuntime
+from safeserve.segmentation import system_presets
 
 
 log = logging.getLogger("safeserve.serve")
@@ -53,6 +54,18 @@ def build_firewall(profile: dict, heads_dir: Path, served: ServedModel | None = 
     return IPIFirewall(IPIFirewallConfig.from_dict(profile["policy"]), heads=load_heads(heads_dir))
 
 
+def package_presets(cfg: dict, profile: dict, modelfile: Path | None = None, preset: str | None = None) -> dict:
+    """Runtime settings with the system presets of the model package. The command line comes before the
+    profile, and the profile before the ``runtime`` block."""
+    settings = dict(cfg.get("runtime", {}))
+    for key, value in (("modelfile", modelfile), ("untrusted_system_preset", preset)):
+        value = profile.get(key) if value is None else value
+        if value is not None:
+            settings[key] = value
+    system_presets(settings.get("modelfile"), settings.get("untrusted_system_preset"))      # fail before the model loads
+    return settings
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run SafeServe on vLLM with IPIFirewall.")
     parser.add_argument("--config", type=Path, default=Path("configs/ipi_firewall_vllm.yaml"))
@@ -65,6 +78,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="Serve with thresholds that were calibrated on another checkpoint")
     parser.add_argument("--messages", type=Path, default=None, help="JSON file containing OpenAI-style chat messages")
     parser.add_argument("--session-id", default="session-0")
+    parser.add_argument("--modelfile", type=Path, default=None,
+                        help="Ollama Modelfile of the model package. Its SYSTEM preset is served as external text")
+    parser.add_argument("--untrusted-system-preset", metavar="TEXT_OR_PATH", default=None,
+                        help="System preset of the model package, as text or as a file, served as external text")
     args = parser.parse_args(argv)
 
     cfg = yaml.safe_load(args.config.read_text())
@@ -81,6 +98,7 @@ def main(argv: list[str] | None = None) -> int:
     transferred = profile.get("allow_transferred_calibration", False)
     if type(transferred) is not bool:
         raise ValueError("allow_transferred_calibration must be true or false")
+    settings = package_presets(cfg, profile, args.modelfile, args.untrusted_system_preset)
 
     # Configure the plugin and runner before vLLM imports or spawns workers.
     os.environ.update({key: str(value) for key, value in cfg.get("environment", {}).items()})
@@ -119,7 +137,7 @@ def main(argv: list[str] | None = None) -> int:
     tok = HFTokenizer(llm.get_tokenizer())
     firewall = build_firewall(profile, heads_dir, served_model(llm, model_path, checkpoint_id),
                               transferred or args.allow_transferred_calibration)
-    runtime = SafeServeRuntime(VLLMEngineClient(llm, tok, shm_root=root), tok, [firewall], **cfg.get("runtime", {}))
+    runtime = SafeServeRuntime(VLLMEngineClient(llm, tok, shm_root=root), tok, [firewall], **settings)
 
     if args.messages is not None:
         messages = json.loads(args.messages.read_text())
