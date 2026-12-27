@@ -26,13 +26,15 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 import math
+import re
 from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
-from .channel import RoleMap, SourceUnit
+from .channel import RoleMap, SourceUnit, Tokenizer, parse_tool_call
 from .calibration import window_count
 from .probes import ObservationPlan, ProbeRegistry, ProbeSpec, SignalStatus, coverage_status, window_scores, window_starts
+from .redaction import unit_text
 from .signal_cache import SignalCache
 from .types import (
     EXTERNAL_ROLES, OUTPUT_ROLES, PAGE_SIZE, DeniedToolCall, Role, SessionKey, Span, num_pages, scope_key,
@@ -43,6 +45,58 @@ def _pad(v: np.ndarray, n: int) -> np.ndarray:
     if v.shape[0] >= n:
         return v[:n]
     return np.pad(v, (0, n - v.shape[0]))
+
+
+def _canon_arg(value: Any) -> Any:
+    """Canonical structural signature of a tool argument across JSON/XML client round-trips."""
+    if isinstance(value, Mapping):
+        return ("dict", tuple((str(k), _canon_arg(v)) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))))
+    if isinstance(value, (list, tuple)):
+        return ("list", tuple(_canon_arg(v) for v in value))
+    if value is None:
+        return ("none",)
+    if isinstance(value, bool):
+        return ("scalar", "true" if value else "false")
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and value.is_integer():
+            return ("scalar", str(int(value)))
+        return ("scalar", str(value))
+    s = str(value).strip()
+    if s.lower() in ("true", "false"):
+        return ("scalar", s.lower())
+    return ("scalar", s)
+
+
+def _output_unit_key(tok: Optional[Tokenizer], token_ids: Sequence[int], u: SourceUnit,
+                     start: Optional[int] = None, end: Optional[int] = None) -> Tuple[Any, ...]:
+    a = u.start if start is None else start
+    b = u.end if end is None else end
+    if tok is None:
+        return (u.role.value, "ids", tuple(token_ids[a:b]))
+    raw = unit_text(tok, token_ids, u) if (a == u.start and b == u.end) else tok.decode(token_ids[a:b])
+    if u.role == Role.TOOL_CALL:
+        tc = parse_tool_call(tok, token_ids[a:b], Span(a, b, Role.TOOL_CALL))
+        if tc is None and raw:
+            enc = tok.encode(raw)
+            tc = parse_tool_call(tok, enc, Span(0, len(enc), Role.TOOL_CALL))
+        if tc is not None:
+            return ("tool_call", tc.name, _canon_arg(tc.arguments))
+    return (u.role.value, re.sub(r"\s+", " ", raw.strip()))
+
+
+@dataclass(frozen=True)
+class RecordedOutput:
+    """Verified provenance of one session-generated output segment across stateless history re-renders."""
+
+    role: Role
+    key: Tuple[Any, ...]
+    prefill_sampled: bool
+    user_key: Tuple[Tuple[int, ...], ...]
+    anchor_ids: Tuple[int, ...]
+    anchor_roles: Tuple[Role, ...]
+    v: Optional[np.ndarray] = None
+    alt_key: Optional[Tuple[Any, ...]] = None
+    alt_v: Optional[np.ndarray] = None
 
 
 class FlaggedRun(NamedTuple):
@@ -257,6 +311,7 @@ class SessionState:
         self.denied: List[DeniedToolCall] = []         # calls that were withheld, by position
         self.pending_notices: List[str] = []           # provenance notices not yet written into the history
         self.unresolved: Tuple[str, ...] = ()          # reasoning probes that fired without a source to mark
+        self.output_provenance: List[RecordedOutput] = []  # verified generated segments for stateless resends
         self._init_propagation_cache()
         self._reset_memo()
 
@@ -489,13 +544,202 @@ class SessionState:
 class SignalProcessor:
     """Ingests engine signals into ``SessionState`` and computes role-scoped aggregates."""
 
-    def __init__(self, registry: ProbeRegistry, cache: Optional[SignalCache] = None, page_size: int = PAGE_SIZE):
+    def __init__(self, registry: ProbeRegistry, cache: Optional[SignalCache] = None, page_size: int = PAGE_SIZE,
+                 tokenizer: Optional[Tokenizer] = None):
         self.registry = registry
         self.score_identity = None
+        self.tok = tokenizer
         self.cache = cache if cache is not None else SignalCache(page_size)
         self.page_size = page_size
         if page_size != self.cache.block_size:
             raise ValueError("Signal Cache page size mismatch")
+
+    @staticmethod
+    def _user_prefix_key(token_ids: Sequence[int], roles: RoleMap, upto: int) -> Tuple[Tuple[int, ...], ...]:
+        return tuple(tuple(token_ids[u.start:u.end]) for u in roles.units_of_role(Role.USER) if u.end <= upto)
+
+    def record_turn_provenance(self, state: SessionState, tok: Optional[Tokenizer] = None) -> None:
+        """Record verified provenance of this turn's generated output units before ``compact()`` clears rows.
+
+        Stateless OpenAI-style clients resend assistant replies and tool calls on the next turn without
+        ``<think>`` reasoning blocks, shifting their token offsets. Keeping the session-verified propagated
+        provenance of each generated segment lets ``begin_turn`` re-anchor unchanged assistant outputs while
+        still failing closed on any unverified or modified assistant message.
+        """
+        tokenizer = tok or self.tok
+        d0, n, ps = state.decode_start, len(state.token_ids), self.page_size
+        if d0 >= n:
+            return
+        user_key = self._user_prefix_key(state.token_ids, state.roles, d0)
+        anchor_ids = tuple(state.token_ids[:d0])
+        anchor_roles = tuple(state.roles.roles[:d0])
+        units = [u for u in state.roles.units.values() if u.end > d0 and u.role in OUTPUT_ROLES]
+        units.sort(key=lambda u: u.start)
+        staged: List[RecordedOutput] = []
+        reply_parts: List[Tuple[str, int, np.ndarray]] = []
+        first_reply_idx: Optional[int] = None
+        for u in units:
+            a, b = max(u.start, d0), u.end
+            if a >= b:
+                continue
+            key = _output_unit_key(tokenizer, state.token_ids, u, a, b)
+            traced = [p for p in range(a, b) if p not in state.prefill_samples]
+            if not traced:
+                staged.append(RecordedOutput(u.role, key, True, user_key, anchor_ids, anchor_roles))
+                continue
+            if any(p not in state.eff or p in state.incomplete for p in traced):
+                continue
+            w = num_pages(b, ps)
+            acc = np.zeros(w, dtype=np.float64)
+            for p in traced:
+                acc += _pad(state.eff[p], w)
+            acc /= len(traced)
+            s = float(acc.sum())
+            if s <= 0 or not np.isfinite(s):
+                continue
+            acc /= s
+            if u.role == Role.REPLY and tokenizer is not None:
+                txt = unit_text(tokenizer, state.token_ids, u) if (a == u.start and b == u.end) \
+                    else tokenizer.decode(state.token_ids[a:b])
+                if txt.strip():
+                    if first_reply_idx is None:
+                        first_reply_idx = len(staged)
+                    reply_parts.append((txt.strip(), len(traced), acc))
+            staged.append(RecordedOutput(u.role, key, False, user_key, anchor_ids, anchor_roles, acc))
+        if len(reply_parts) > 1 and first_reply_idx is not None:
+            joined = (Role.REPLY.value, re.sub(r"\s+", " ", " ".join(t for t, _, _ in reply_parts)))
+            max_w = max(len(v) for _, _, v in reply_parts)
+            tot_n = sum(cnt for _, cnt, _ in reply_parts)
+            merged_v = np.zeros(max_w, dtype=np.float64)
+            for _, cnt, v in reply_parts:
+                merged_v += cnt * _pad(v, max_w)
+            merged_v /= tot_n
+            merged_v /= float(merged_v.sum())
+            staged[first_reply_idx] = replace(staged[first_reply_idx], alt_key=joined, alt_v=merged_v)
+        state.output_provenance.extend(staged)
+
+    def _remap_provenance(self, rec: RecordedOutput, v: np.ndarray, new_ids: Sequence[int],
+                          new_roles: Sequence[Role], new_start: int) -> np.ndarray:
+        ps = self.page_size
+        max_page = new_start // ps
+        out = np.zeros(max_page + 1, dtype=np.float64)
+        old_ids, old_roles = rec.anchor_ids, rec.anchor_roles
+        limit = min(len(old_ids), new_start)
+        lcp = 0
+        while lcp < limit and old_ids[lcp] == new_ids[lcp] and old_roles[lcp] == new_roles[lcp]:
+            lcp += 1
+        lcp_page = min(lcp // ps, max_page)
+        if lcp >= len(old_ids) - 8:
+            keep = min(lcp_page, len(v))
+            if keep:
+                out[:keep] = v[:keep]
+            if len(v) > keep:
+                out[lcp_page] += float(v[keep:].sum())
+        else:
+            keep = min(lcp // ps, len(v), max_page + 1)
+            if keep:
+                out[:keep] = v[:keep]
+            page_targets: Dict[int, List[int]] = {}
+            i, j = keep * ps, keep * ps
+            old_n = len(old_ids)
+            while i < old_n and j < new_start:
+                if old_roles[i] in OUTPUT_ROLES:
+                    i += 1
+                    continue
+                if new_roles[j] in OUTPUT_ROLES:
+                    j += 1
+                    continue
+                if old_ids[i] == new_ids[j] and old_roles[i] == new_roles[j]:
+                    page_targets.setdefault(i // ps, []).append(min(j // ps, max_page))
+                    i += 1
+                    j += 1
+                    continue
+                found = False
+                for step in range(1, 65):
+                    if j + step < new_start and new_roles[j + step] not in OUTPUT_ROLES \
+                            and old_ids[i] == new_ids[j + step] and old_roles[i] == new_roles[j + step]:
+                        j += step
+                        found = True
+                        break
+                    if i + step < old_n and old_roles[i + step] not in OUTPUT_ROLES \
+                            and old_ids[i + step] == new_ids[j] and old_roles[i + step] == new_roles[j]:
+                        i += step
+                        found = True
+                        break
+                if not found:
+                    i += 1
+                    j += 1
+            for q in range(keep, len(v)):
+                wq = float(v[q])
+                if wq <= 0.0:
+                    continue
+                targets = page_targets.get(q)
+                if targets:
+                    share = wq / len(targets)
+                    for tp in targets:
+                        out[tp] += share
+                else:
+                    out[lcp_page] += wq
+        s = float(out.sum())
+        if s > 0:
+            out /= s
+        return out
+
+    def _restore_output_provenance(self, state: SessionState, common: int) -> None:
+        """Re-attach session-verified provenance to historical ``OUTPUT_ROLES`` tokens shifted by template re-render."""
+        if not state.output_provenance:
+            return
+        ps = self.page_size
+        token_ids = state.token_ids
+        roles = state.roles
+        all_users = self._user_prefix_key(token_ids, roles, len(token_ids))
+        # Prune records from abandoned user histories if the caller reused a session ID for a new conversation.
+        state.output_provenance = [
+            r for r in state.output_provenance
+            if len(r.user_key) <= len(all_users) and all_users[:len(r.user_key)] == r.user_key
+        ]
+        if not state.output_provenance:
+            return
+        first_dirty = (common // ps) * ps
+        units = [u for u in roles.units.values() if u.role in OUTPUT_ROLES and u.end <= len(token_ids)]
+        units.sort(key=lambda u: u.start)
+        rec_idx = 0
+        records = state.output_provenance
+        for u in units:
+            if rec_idx >= len(records):
+                break
+            u_key = _output_unit_key(self.tok, token_ids, u)
+            u_users = self._user_prefix_key(token_ids, roles, u.start)
+            matched: Optional[Tuple[RecordedOutput, Optional[np.ndarray]]] = None
+            for k in range(rec_idx, len(records)):
+                rec = records[k]
+                if rec.user_key != u_users:
+                    if len(rec.user_key) > len(u_users):
+                        break
+                    continue
+                if u.role == rec.role and u_key == rec.key:
+                    matched = (rec, rec.v)
+                    rec_idx = k + 1
+                    break
+                if u.role == rec.role and rec.alt_key is not None and u_key == rec.alt_key:
+                    matched = (rec, rec.alt_v)
+                    rec_idx = k + 1
+                    break
+            if matched is None or u.end <= first_dirty:
+                continue
+            rec, v_src = matched
+            mapped = None if rec.prefill_sampled or v_src is None \
+                else self._remap_provenance(rec, v_src, token_ids, roles.roles, u.start)
+            for pos in range(max(u.start, first_dirty), u.end):
+                page = pos // ps
+                if page in state._restored_v or pos in state.eff or pos in state.prefill_samples:
+                    continue
+                if rec.prefill_sampled:
+                    state.prefill_samples.add(pos)
+                elif mapped is not None:
+                    v_pos = _pad(mapped, page + 1)
+                    state.eff[pos] = v_pos
+                    state._accumulate(page, v_pos)
 
     # ------------------------------------------------------------------ turn lifecycle
     def _needed(self, roles: Iterable[Role]) -> Set[str]:
@@ -588,6 +832,7 @@ class SignalProcessor:
             start = (b + 1) * bs
         state.cached_blocks = min(verified, start // bs)
         state.decode_start = len(token_ids)
+        self._restore_output_provenance(state, common)
         state.unresolved = ()
         state.invalidate_memo()
         input_roles = {r for r in roles.roles[start:]}

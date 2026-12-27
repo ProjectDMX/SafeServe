@@ -283,7 +283,7 @@ class SafeServeRuntime:
         self.page_size = page_size
         self.registry = ProbeRegistry()
         self.cache = cache if cache is not None else SignalCache(page_size)
-        self.processor = SignalProcessor(self.registry, self.cache, page_size)
+        self.processor = SignalProcessor(self.registry, self.cache, page_size, tokenizer=tokenizer)
         self.processor.score_identity = getattr(engine, "score_identity", None)
         self.actions = ActionExecutor(tokenizer, engine, max_slice_pages=max_slice_pages,
                                       judge_max_tokens=judge_max_tokens,
@@ -644,6 +644,7 @@ class SafeServeRuntime:
             if not result.halted:
                 if result.replays:
                     self._strip_retry_hint(state)
+                self.processor.record_turn_provenance(state, self.tok)
                 self.processor.commit(state)
                 state.compact()
                 self.session(session_id, cache_salt, adapter_id).__dict__ = state.__dict__
