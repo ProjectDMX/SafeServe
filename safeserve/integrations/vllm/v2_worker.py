@@ -15,7 +15,7 @@ scoping, ``ShmSink``, ``attach_qsa`` with its observing Triton kernels, and ``St
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence
 
 import numpy as np
 
@@ -265,6 +265,11 @@ def make_v2_worker_class(base: Optional[type] = None, probes: Sequence[ProbeBind
 
     SafeServeV2Worker.__name__ = SafeServeV2Worker.__qualname__ = f"SafeServeV2{base.__name__}"
     return SafeServeV2Worker
+
+
+if TYPE_CHECKING:
+    SafeServeFlashNextWorker: Any
+    SafeServeV2Worker: Any
 
 
 def __getattr__(name: str) -> Any:
