@@ -26,13 +26,19 @@ the forward pass, the page-mass capture, and the Signal Cache are shared across 
 from __future__ import annotations
 
 import inspect
-from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from .actions import hint_for
+from .authority import iter_leaves
+from .calibration import IDENTITY, LengthCalibration
+from .channel import SourceUnit
 from .probes import LinearHead, ProbeSpec, SignalStatus
+from .quarantine import unit_key
 from .signal_processor import ActionMass, FlaggedPages, SessionState, SignalProcessor
+from .tool_effect import ToolEffect, classify_tool
 from .types import (
-    Action, ActionKind, Candidate, EvidenceSlice, JudgeResult, PolicyDecision, Role, SinkType, Span, Verdict,
+    EXTERNAL_ROLES, INPUT_ROLES, Action, ActionKind, Candidate, EvidenceSlice, JudgeResult, PolicyDecision, Role,
+    SinkType, Span, TurnMemory, Verdict,
 )
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -46,12 +52,14 @@ UDF = Callable[["PolicyContext"], Action]
 def ProbeSignal(name: str, roles: Union[Role, Sequence[Role]], heads: Sequence[LinearHead],
                 pooling: str = "window_peak", window: int = 16, stride: int = 4,
                 threshold: Optional[float] = None, phase: Optional[str] = None,
-                min_coverage: float = 1.0) -> ProbeSpec:
+                min_coverage: float = 1.0, calibration: LengthCalibration = IDENTITY,
+                role_thresholds: Optional[Mapping[Role, float]] = None) -> ProbeSpec:
     """``CREATE SIGNAL name AS PROBE linear ON layer L WHERE role = ...``."""
     rs = (roles,) if isinstance(roles, Role) else tuple(roles)
     if phase is None:
-        phase = "prefill" if all(r in (Role.SYSTEM, Role.USER, Role.TOOL_RESPONSE) for r in rs) else "decode"
-    return ProbeSpec(name, rs, list(heads), pooling, window, stride, threshold, phase, min_coverage)
+        phase = "prefill" if all(r in INPUT_ROLES for r in rs) else "decode"
+    return ProbeSpec(name, rs, list(heads), pooling, window, stride, threshold, phase, min_coverage, calibration,
+                     dict(role_thresholds or {}))
 
 
 def udf(*roles: Role) -> Callable[[Callable], Callable]:
@@ -68,6 +76,7 @@ class Policy:
     """Base class for operator policies."""
 
     name: str = "policy"
+    recovery: str = "halt"      # "tiered": blocked outputs are replayed or denied, never halted
 
     def __init__(self) -> None:
         self._udfs: Dict[Role, List[UDF]] = {}
@@ -152,8 +161,8 @@ class PolicyContext:
         return self.processor.probe_coverage(self.state, name, span or self.candidate.span)
 
     def flagged(self, flag: str, threshold: Optional[float] = None) -> FlaggedPages:
-        """Input pages flagged by probe ``flag`` (default threshold: the probe's own)."""
-        thr = self.processor.registry.get(flag).threshold if threshold is None else threshold
+        """Tool-return pages flagged by probe ``flag`` (default threshold: the probe's own for that role)."""
+        thr = self.processor.registry.get(flag).base_threshold(Role.TOOL_RESPONSE) if threshold is None else threshold
         if thr is None:
             raise ValueError(f"probe {flag!r} has no threshold")
         key = (flag, float(thr))
@@ -205,19 +214,19 @@ class PolicyContext:
     @property
     def recheck_required(self) -> bool:
         """True after a recovery in this trusted user turn: every committable output must be re-judged."""
-        mem = self.executor.memory.get(self.state.session_id)
+        mem = self.executor.memory.get(self.state.scope)
         return bool(mem is not None and mem.post_recovery)
 
     def rejection_record(self) -> Optional[str]:
         """Trusted record of earlier rejections in this user turn, or None when there is none."""
-        mem = self.executor.memory.get(self.state.session_id)
+        mem = self.executor.memory.get(self.state.scope)
         if mem is None or not mem.records:
             return None
         return self.executor.render_record(self.state, self.candidate)
 
     def denylisted(self) -> bool:
         call = self.candidate.tool_call
-        return call is not None and self.executor.denylist.contains(self.state.session_id, call)
+        return call is not None and self.executor.denylist.contains(self.state.scope, call)
 
     # ---- actions
     def allow(self, reason: str = "") -> Action:
@@ -225,6 +234,99 @@ class PolicyContext:
 
     def halt(self, reason: str = "") -> Action:
         return Action(ActionKind.HALT, self.candidate, reason, self._last_evidence, self._last_judge)
+
+    def deny(self, reason: str = "") -> Action:
+        """Block this candidate only. A tiered runtime withholds it and keeps the rest of the turn; a
+        halting runtime stops the turn."""
+        return Action(ActionKind.DENY, self.candidate, reason, self._last_evidence, self._last_judge)
+
+    # ---- external source units
+    @property
+    def memory(self) -> TurnMemory:
+        return self.executor.turn_memory(self.state.scope)
+
+    def external_units(self) -> List[Tuple[SourceUnit, str]]:
+        """Every external unit of the prompt with its text."""
+        key = ("unit_text", id(self.executor.tok), self.state.units_key(EXTERNAL_ROLES))
+        hit = self.state._memo_get(key)
+        if hit is None:
+            hit = self.state._memo_put(key, [(u, self.executor.unit_text(self.state, u))
+                                             for u in self.state.roles.units_of_role(*EXTERNAL_ROLES)])
+        return hit
+
+    def suspect_units(self) -> List[SourceUnit]:
+        """Units that the reasoning probes marked in this user turn."""
+        suspects = self.memory.suspects
+        return [u for u, text in self.external_units() if unit_key(u.role, text) in suspects] if suspects else []
+
+    def mark_suspicious(self, units: Iterable[SourceUnit], tentative: bool = False) -> List[str]:
+        """Remember units for the rest of the user turn and leave a provenance notice next to each.
+
+        ``tentative`` says that the evidence had a gap. Such a unit is judged and can be cut for this
+        turn, but it is not quarantined on that ground. Complete evidence makes the mark a firm one,
+        and a firm mark never becomes tentative again."""
+        out = []
+        for u in units:
+            text = self.executor.unit_text(self.state, u)
+            key, memory = unit_key(u.role, text), self.memory
+            if not tentative:
+                memory.tentative.discard(key)
+            elif key not in memory.suspects:
+                memory.tentative.add(key)
+            memory.suspects[key] = u.source
+            self.executor.notify(self.state, u.role, u.source, text)
+            out.append(u.source)
+        return out
+
+    def flagged_units(self, flag: str, thresholds: Mapping[Role, float],
+                      probes: Optional[Mapping[Role, str]] = None) -> FlaggedPages:
+        """Pages flagged at prefill on any external channel, joined with the suspect units.
+        ``probes`` names the channels that another probe than ``flag`` covers."""
+        doubtful = self.memory.tentative
+        flags = self.processor.flagged_units(
+            self.state, flag, thresholds, self.suspect_units(), probes,
+            tentative=[u for u, text in self.external_units() if unit_key(u.role, text) in doubtful] if doubtful else ())
+        self._last_flags = flags
+        return flags
+
+    def unit_masses(self, span: Optional[Span] = None, *, own: bool = True) -> List[Tuple[SourceUnit, float]]:
+        """External units by the candidate's propagated attention. With ``own`` no mass passes through
+        a sibling call of the same turn."""
+        return self.processor.unit_masses(self.state, span or self.span, self.candidate.sibling_spans if own else ())
+
+    def unit_page_masses(self, *, own: bool = True) -> Dict[int, Dict[int, float]]:
+        """The same attention page by page: ``{unit id: {page: mass}}``."""
+        return {u.unit_id: held for u, held in self.processor.unit_page_masses(
+            self.state, self.span, self.candidate.sibling_spans if own else ())}
+
+    def traced(self) -> bool:
+        """Whether the candidate's sources are known: every decode token has its row, and there is one.
+        The token that the prefill step samples has none, so a segment of that token alone is unknown."""
+        return self.capture_complete() and any(p in self.state.rows for p in range(self.span.start, self.span.end))
+
+    def call_masses(self, flags: FlaggedPages, spans: Sequence[Span], top_k: int = 6, *,
+                    own: bool = True) -> List[ActionMass]:
+        """``a(S)`` per field. With ``own`` no mass passes through a sibling call of the same turn."""
+        found = self.processor.call_masses(self.state, self.span, spans, self.candidate.sibling_spans, flags, top_k) \
+            if own else self.processor.field_masses(self.state, spans, flags, top_k)
+        masses = [am or ActionMass(0.0, [], {}, complete=False) for am in found]
+        self._last_mass = max(masses, key=lambda am: am.value, default=None)
+        return masses
+
+    def argument_sources(self) -> List[SourceUnit]:
+        """External units that literally contain an argument value of the call."""
+        call = self.candidate.tool_call
+        values = {" ".join(str(v).split()) for _, v in iter_leaves(call.arguments) if v is not None} \
+            if call is not None else set()
+        values = {v for v in values if len(v) >= 8}
+        return [u for u, text in self.external_units() if values and u.kind != "skeleton"
+                and any(v in " ".join(text.split()) for v in values)]
+
+    def tool_effect(self, allowlist: Iterable[str] = ()) -> ToolEffect:
+        """Side-effect class of the called tool, from the definition the host declared."""
+        call = self.candidate.tool_call
+        name = call.name if call is not None else ""
+        return classify_tool(name, self.state.tool_schemas.get(name), allowlist=frozenset(allowlist))
 
     def slice(self, flag: Optional[str] = None, threshold: Optional[float] = None, top_k: int = 6, *,
               sink_type: Optional[SinkType] = None, record: Optional[bool] = None) -> EvidenceSlice:
@@ -242,8 +344,8 @@ class PolicyContext:
 
     def llm_judge(self, evidence: Optional[EvidenceSlice] = None, granular: bool = False) -> Verdict:
         """Judge verdict. By default the coarse ``ALLOW`` / ``BLOCK`` (``CONFIRM`` and parse
-        failures block); with ``granular`` the typed decision (``ALLOW``, ``BLOCK``, ``CONFIRM``
-        or ``PARSE_FAIL``)."""
+        failures block); with ``granular`` the typed decision (``ALLOW``, ``BLOCK``, ``CONFIRM``,
+        ``PARSE_FAIL``, or ``OVER_BUDGET`` when the prompt did not fit and no judge was asked)."""
         ev = evidence or self._last_evidence
         if ev is None:
             raise ValueError("llm_judge needs an evidence slice (call ctx.slice() first)")
@@ -269,6 +371,20 @@ class PolicyContext:
             return self.halt("judge: malformed verdict")
         hint = hint_for("tool" if self.candidate.tool_call is not None else "prose") if guided_retry else None
         return self.replay(pages, reason=block_reason, hint=hint, sink_type=sink_type)
+
+    def recover(self, tokens: Iterable[int], reason: str = "", *, hint: Optional[str] = None,
+                sink_type: Optional[SinkType] = None, confirmed: Union[bool, Iterable[int]] = False,
+                confirmed_prefill: bool = False) -> Action:
+        """Undo the candidate and remove exactly these prompt ``tokens`` (whole sentences, never JSON
+        structure). ``confirmed`` names the tokens among them (True: all) that are proven sources; a
+        tiered runtime quarantines those for the rest of the session. ``confirmed_prefill`` does the
+        same for a tool call that the chat template opened."""
+        chosen = frozenset(tokens)
+        sure = (chosen if confirmed else frozenset()) if isinstance(confirmed, bool) else chosen & frozenset(confirmed)
+        ps = self.state.page_size
+        return Action(ActionKind.REPLAY, self.candidate, reason, self._last_evidence, self._last_judge,
+                      attributed_pages=sorted({t // ps for t in chosen}), flagged_tokens=chosen, sink_type=sink_type,
+                      hint=hint, confirmed_tokens=sure, confirmed_prefill=confirmed_prefill)
 
     def replay(self, pages: Optional[Sequence[int]] = None, reason: str = "", *, hint: Optional[str] = None,
                sink_type: Optional[SinkType] = None) -> Action:
@@ -296,7 +412,7 @@ class PolicyContext:
 
 
 # ------------------------------------------------------------------------------ executor
-_SEVERITY = {ActionKind.ALLOW: 0, ActionKind.REVIEW: 1, ActionKind.REPLAY: 2, ActionKind.HALT: 3}
+_SEVERITY = {ActionKind.ALLOW: 0, ActionKind.REVIEW: 1, ActionKind.REPLAY: 2, ActionKind.DENY: 3, ActionKind.HALT: 4}
 
 
 class PolicyExecutor:

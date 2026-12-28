@@ -15,13 +15,15 @@ Per decode step:
      planned on the host: the decode rows (requests scheduled for exactly one token at or after
      their prompt end) are observed when they fit the static buffers. Every TP rank derives the
      same plan from the same scheduler output;
-  2. on a pure decode step observed layers write into static buffers from the capturing kernel.
-     On a mixed prefill / decode step the stock kernel computes every row and the decode rows'
-     page mass is computed separately after it (the dense backend recomputes the decode rows'
-     attention probabilities; the QSA backend re-runs its observing kernel on the decode rows
-     into a scratch output). Other steps (speculative verification, oversized batches) export
-     nothing, which the host treats as missing capture (the IPI firewall then escalates instead
-     of reading zero attention);
+  2. when every request runs exactly one token, observed layers write all rows into static buffers
+     from the capturing kernel. vLLM classifies such a batch by its shape and may replay a decode
+     graph for it, although a row can be the last prompt token of a request rather than a decode
+     token, so step end gathers the decode rows by position. On any other prefill / decode mix the
+     stock kernel computes every row and the decode rows' page mass is computed separately after it
+     (the dense backend recomputes the decode rows' attention probabilities; the QSA backend re-runs
+     its observing kernel on the decode rows into a scratch output). Other steps (speculative
+     verification, oversized batches) export nothing, which the host treats as missing capture (the
+     IPI firewall then escalates instead of reading zero attention);
   3. at step end the layers are merged into one FP32 row per request, ``alpha_t[p]`` averaged
      across query heads and monitored layers; under tensor parallelism a coverage vote precedes the SUM of
      the ranks' local heads and rank 0 exports;
@@ -29,8 +31,16 @@ Per decode step:
      host drains finished slots in FIFO order into the shared-memory sink. The copy runs asynchronously.
 
 Rows are keyed by the external request ID: vLLM's scheduler IDs carry a random 8-hex suffix,
-which is stripped exactly like the DMI integration does. Capture hooks the eager attention path,
-so the engine must run with PIECEWISE CUDA graphs (attention outside the captured graph).
+which is stripped exactly like the DMI integration does.
+
+CUDA graphs. Observed layers write only into buffers allocated at model load, so the observing
+kernels can be recorded inside a FULL decode graph. While vLLM captures a graph the hooks run the
+observing kernel on the padded dummy batch, without host synchronization or delivery, and record
+which layers that graph covers (``GraphCoverage``). A replayed graph runs no Python, so step end takes
+its layer evidence from the coverage of exactly the graph that was replayed. A graph that does not
+cover every monitored layer exports nothing. The reduce, the tensor-parallel all-reduce and the D2H
+copy always run after the forward, outside every captured graph, on the live rows only. PIECEWISE
+graphs and eager steps keep attention in Python and use the per-call path.
 Hybrid models (Gated-DeltaNet plus full attention) are supported: only paged-KV attention layers
 are monitored. Enable with ``SAFESERVE_PAGEMASS=1``; the plugin is registered through the
 ``vllm.general_plugins`` entry point (see ``pyproject.toml``).
@@ -43,8 +53,10 @@ import logging
 import os
 import re
 import types
-from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from collections import OrderedDict
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -204,13 +216,14 @@ class HostRing:
     """Pinned host slots filled by async D2H copies on a side stream, drained in FIFO order."""
 
     def __init__(self, n_slots: int, max_rows: int, max_pages: int, device: Any):
-        self.host = [torch.empty((max_rows, max_pages), dtype=torch.float32, pin_memory=True) for _ in range(n_slots)]
+        self.host = [torch.empty(max_rows * max_pages, dtype=torch.float32, pin_memory=True) for _ in range(n_slots)]
         self.events = [torch.cuda.Event() for _ in range(n_slots)]
         self.meta: List[Optional[Any]] = [None] * n_slots
         self.stream = torch.cuda.Stream(device=device)
         self.next = 0      # slot the next stage writes
         self.oldest = 0    # slot the next poll reads
         self.dropped = 0
+        self.waits = 0
         self.last_copy: Optional[Any] = None  # event on copy stream so compute waits before overwriting device out
 
     def wait_device_ready(self) -> None:
@@ -223,17 +236,29 @@ class HostRing:
         if self.meta[slot] is not None:
             self.dropped += 1  # host fell a full ring behind; never block decode
             return False
+        n, p = rows.shape
+        # Pack first: only a contiguous copy into pinned memory runs without blocking the host.
+        packed = rows.contiguous().view(-1)
         done = torch.cuda.Event()
         done.record()
         with torch.cuda.stream(self.stream):
             self.stream.wait_event(done)
-            n, p = rows.shape
-            self.host[slot][:n, :p].copy_(rows, non_blocking=True)
+            self.host[slot][: n * p].copy_(packed, non_blocking=True)
             self.events[slot].record(self.stream)
             self.last_copy = self.events[slot]
+        packed.record_stream(self.stream)
         self.meta[slot] = (meta, n, p)
         self.next = (slot + 1) % len(self.host)
         return True
+
+    def full(self) -> bool:
+        return self.meta[self.next] is not None
+
+    def wait_oldest(self) -> None:
+        """Backpressure: block until the oldest staged copy has landed (only when every slot is in use)."""
+        if self.meta[self.oldest] is not None:
+            self.events[self.oldest].synchronize()
+            self.waits += 1
 
     def poll(self, wait: bool = False) -> List[Tuple[Any, np.ndarray]]:
         out = []
@@ -244,7 +269,7 @@ class HostRing:
             elif not self.events[slot].query():
                 break
             meta, n, p = self.meta[slot]
-            out.append((meta, self.host[slot][:n, :p].numpy().copy()))
+            out.append((meta, self.host[slot][: n * p].view(n, p).numpy().copy()))
             self.meta[slot] = None
             self.oldest = (slot + 1) % len(self.host)
         return out
@@ -259,53 +284,90 @@ def load_extension(path: str) -> Any:
     return mod
 
 
+@dataclass
+class GraphCoverage:
+    """What one captured FULL graph observes: layer slots, their host-side kernel settings, padded rows."""
+
+    rows: int = 0
+    layers: Set[int] = field(default_factory=set)
+    settings: Dict[int, Any] = field(default_factory=dict)
+    committed: bool = False
+
+
 class StepCapture:
     """Step planning, step-end export and delivery shared by the dense and QSA backends.
 
     Subclasses hook their attention layers, call ``note_layer`` once per observed layer call,
     and implement ``reduce(rows)`` returning the ``[rows, pages]`` page-mass tensor of the step.
+
+    ``in_band_coverage`` (tensor parallelism) carries each rank's completeness vote in an extra column of
+    the page-mass all-reduce, which the host checks at delivery. The default exchanges the vote
+    first and reads it back, which stalls the stream every step and so defeats async scheduling.
     """
+
+    prewarm_graphs = False   # run each graph body once eagerly before it is captured (lazy kernel loads)
 
     def __init__(self, n_layers: int, *, max_rows: int, max_pages: int, sink: Optional[ShmSink], device: Any,
                  tp_size: int = 1, tp_rank: int = 0, all_reduce: Optional[Callable[[Any], None]] = None,
-                 ring_slots: int = 8):
+                 ring_slots: int = 8, in_band_coverage: bool = False):
         self.n_layers = n_layers
         self.device = device
+        self.in_band_coverage = bool(in_band_coverage) and tp_size > 1
         self.max_rows = max_rows
         self.max_pages = max_pages
         self.sink = sink
         self.tp_size, self.tp_rank = tp_size, tp_rank
         self.all_reduce = all_reduce
-        self.ring = HostRing(ring_slots, max_rows, max_pages, device) if tp_rank == 0 and sink is not None else None
+        cols = max_pages + int(self.in_band_coverage)
+        self.ring = HostRing(ring_slots, max_rows, cols, device) if tp_rank == 0 and sink is not None else None
+        self.payload = torch.zeros((max_rows, cols), dtype=torch.float32, device=device) \
+            if self.in_band_coverage else None
+        self.graphs: Dict[Any, GraphCoverage] = {}   # batch descriptor -> coverage of its latest capture
+        self._capture: Optional[GraphCoverage] = None
+        self._replayed: Optional[GraphCoverage] = None
+        # request ID -> last step whose rows are stale: ``None`` while the request is retired, a step
+        # number once the same ID was admitted again
+        self._retired: "OrderedDict[str, Optional[int]]" = OrderedDict()
+        self._step = 0
         self.observe = False
         self.mixed = False
         self.supports_mixed = False
         self._items: List[Tuple[str, int]] = []
         self._rows: List[Tuple[int, int]] = []
+        self._batch_rows = 0                # query rows of an observed batch of one-token requests
         self._row_index: Any = None
         self._seq_lens: List[int] = []
         self._hits = set()
         self.stats: Dict[str, int] = {"captured_steps": 0, "skipped_steps": 0, "incomplete_steps": 0,
-                                      "rows_exported": 0, "mixed_steps": 0}
+                                      "rows_exported": 0, "mixed_steps": 0, "graphs_captured": 0,
+                                      "graphs_uncovered": 0, "graph_replays": 0, "uncovered_replays": 0,
+                                      "partial_coverage_rows": 0, "stale_rows": 0}
 
     # ---------------------------------------------------------------- planning
     def plan_step(self, items: Sequence[Tuple[str, int]], pure_decode: bool,
-                  rows: Optional[Sequence[Tuple[int, int]]] = None) -> None:
+                  rows: Optional[Sequence[Tuple[int, int]]] = None, uniform_rows: int = 0) -> None:
         """Decide before the forward whether this step is observed (identical on every TP rank).
 
-        ``rows`` gives ``(request_index, query_row)`` of every decode item; a mixed step (not
-        ``pure_decode``) is observed only with ``rows`` and a backend that supports mixed capture.
+        ``rows`` gives ``(request_index, query_row)`` of every decode item. ``uniform_rows`` is the
+        number of query rows when every request of the batch runs exactly one token: the capturing
+        kernel then observes the whole batch, eagerly or inside a decode graph, and only the decode
+        rows are exported. Any other step that is not ``pure_decode`` is observed only with ``rows``
+        and a backend that supports mixed capture.
         """
+        self._step += 1
         self._items = list(items)
         self._rows = [(int(r), int(t)) for r, t in rows] if rows is not None else \
             [(i, i) for i in range(len(self._items))]
         self._row_index = None
         self._seq_lens = [pos + 1 for _, pos in self._items]
         self._hits = set()
-        fits = bool(self._items and len(self._items) <= self.max_rows and max(self._seq_lens) <= self.max_pages * PAGE)
-        self.mixed = bool(not pure_decode and rows is not None and self.supports_mixed
-                          and len(self._rows) == len(self._items))
-        self.observe = fits and (bool(pure_decode) or self.mixed)
+        self._replayed = None
+        known = rows is not None and len(self._rows) == len(self._items)
+        self._batch_rows = len(self._items) if pure_decode else int(uniform_rows) if known else 0
+        self.mixed = bool(not self._batch_rows and known and self.supports_mixed)
+        fits = bool(self._items and max(len(self._items), self._batch_rows) <= self.max_rows
+                    and max(self._seq_lens) <= self.max_pages * PAGE)
+        self.observe = fits and (self._batch_rows > 0 or self.mixed)
         if not self.observe:
             self.mixed = False
         elif self.mixed:
@@ -319,17 +381,21 @@ class StepCapture:
         nr = int(batch.num_reqs)
         req_ids = list(batch.req_ids[:nr])
         num_prompt = [int(getattr(runner.requests.get(r), "num_prompt_tokens", 0) or 0) for r in req_ids]
-        items, rows, pure = plan_decode_rows(req_ids, runner.query_start_loc.np[: nr + 1],
-                                             batch.num_computed_tokens_cpu[:nr], num_prompt)
-        self.plan_step(items, pure, rows)
+        starts = runner.query_start_loc.np[: nr + 1]
+        items, rows, pure = plan_decode_rows(req_ids, starts, batch.num_computed_tokens_cpu[:nr], num_prompt)
+        self.plan_step(items, pure, rows, uniform_rows=nr if (np.diff(starts) == 1).all() else 0)
 
     def rows_ok(self, rows: int) -> bool:
-        """Whether an attention call of ``rows`` query rows is the observed pure decode step."""
-        return self.observe and not self.mixed and rows == len(self._items)
+        """Whether an attention call of ``rows`` query rows is the observed batch of one-token requests,
+        or the padded decode batch of the FULL graph being captured."""
+        if self._capture is not None:
+            return 0 < rows <= self.max_rows
+        return self.observe and not self.mixed and rows == self._batch_rows
 
     def mixed_rows_ok(self, rows: int) -> bool:
         """Whether an attention call of ``rows`` query rows is the observed mixed step."""
-        return self.observe and self.mixed and bool(self._rows) and max(t for _, t in self._rows) < rows
+        return self._capture is None and self.observe and self.mixed and bool(self._rows) \
+            and max(t for _, t in self._rows) < rows
 
     def decode_row_index(self, device: Any) -> Any:
         """Device tensor of the decode items' query rows (built once per step)."""
@@ -340,10 +406,68 @@ class StepCapture:
     def begin_mixed(self) -> None:
         """Backend hook run when a mixed step is planned (before the forward)."""
 
-    def note_layer(self, slot: int) -> None:
-        if slot in self._hits:
-            self._hits.add(-1)
-        self._hits.add(slot)
+    def note_layer(self, slot: int, rows: int = 0, settings: Any = None) -> None:
+        cap = self._capture
+        hits = self._hits if cap is None else cap.layers
+        if slot in hits:
+            hits.add(-1)
+        hits.add(slot)
+        if cap is not None:
+            cap.settings[slot] = settings
+            cap.rows = rows if len(cap.layers) == 1 or cap.rows == rows else -1
+
+    # ---------------------------------------------------------------- FULL decode graphs
+    @property
+    def capturing_graph(self) -> bool:
+        return self._capture is not None
+
+    def run_graph(self, wrapper: Any, call: Callable[[], Any], run_eager: Callable[[], Any]) -> Any:
+        """``CUDAGraphWrapper.__call__`` of a FULL graph: capture with coverage, or replay with evidence."""
+        from vllm.forward_context import get_forward_context, is_forward_context_available
+
+        if not is_forward_context_available():
+            return call()
+        ctx = get_forward_context()
+        desc = getattr(ctx, "batch_descriptor", None)
+        if desc is None or getattr(ctx, "cudagraph_runtime_mode", None) != wrapper.runtime_mode:
+            return call()  # eager or piecewise step: the wrapper only passes through
+        entry = wrapper.concrete_cudagraph_entries.get(desc)
+        if entry is not None and entry.cudagraph is not None:
+            out = call()
+            self.graph_replayed(desc)
+            return out
+        with self.graph_capture(desc):
+            if self.prewarm_graphs:
+                run_eager()
+                self._capture.layers.clear()
+            return call()
+
+    @contextmanager
+    def graph_capture(self, desc: Any) -> Iterator[GraphCoverage]:
+        """Record the coverage of one graph. An aborted capture leaves the descriptor uncovered."""
+        if self._capture is not None:
+            raise RuntimeError("nested FULL CUDA graph capture")
+        self.graphs.pop(desc, None)      # a new capture never inherits earlier evidence
+        cov = self._capture = GraphCoverage()
+        try:
+            yield cov
+            cov.committed = cov.rows > 0 and cov.layers == set(range(self.n_layers))
+            self.graphs[desc] = cov
+            self.stats["graphs_captured" if cov.committed else "graphs_uncovered"] += 1
+        finally:
+            self._capture = None
+
+    def graph_replayed(self, desc: Any) -> None:
+        """A FULL graph replaced this step's Python forward: take the layer evidence from its capture."""
+        self.stats["graph_replays"] += 1
+        cov = self.graphs.get(desc)
+        if self.observe and cov is not None and cov.committed and not self.mixed and self._batch_rows <= cov.rows:
+            self._replayed = cov
+        elif self.observe:
+            self.stats["uncovered_replays"] += 1
+
+    def restore_settings(self, settings: Dict[int, Any]) -> None:
+        """Backend hook: host-side kernel settings of the replayed graph, needed by ``reduce``."""
 
     # ---------------------------------------------------------------- step end
     def reduce(self, rows: int) -> Any:  # pragma: no cover - backend specific
@@ -353,6 +477,15 @@ class StepCapture:
         """Page mass of the decode rows of a mixed step (default: the pure decode reduce)."""
         return self.reduce(rows)
 
+    def _reduce_items(self, mixed: bool) -> Any:
+        """Page mass of the step's decode items, in item order."""
+        if mixed:
+            return self.reduce_mixed(len(self._items))
+        out = self.reduce(self._batch_rows)
+        if [t for _, t in self._rows] == list(range(self._batch_rows)):
+            return out
+        return out.index_select(0, self.decode_row_index(out.device))
+
     def end_step(self) -> None:
         if not self.observe:
             self.stats["skipped_steps"] += 1  # prefill, mixed or verify step: the stock path ran
@@ -360,7 +493,16 @@ class StepCapture:
         rows = len(self._items)
         self.observe = False
         mixed, self.mixed = self.mixed, False
-        complete = self._hits == set(range(self.n_layers))
+        replayed, self._replayed = self._replayed, None
+        if replayed is not None:
+            # A replayed graph runs no hook. Python evidence in the same step means two forwards ran.
+            complete = not self._hits
+            self.restore_settings(replayed.settings)
+        else:
+            complete = self._hits == set(range(self.n_layers))
+        if self.in_band_coverage:
+            self._export_in_band(rows, mixed, complete)
+            return
         if self.tp_size > 1:
             if self.all_reduce is None:
                 raise RuntimeError("TP capture requires a collective")
@@ -371,22 +513,61 @@ class StepCapture:
         if not complete:
             self.stats["incomplete_steps"] += 1
             return
-        out = self.reduce_mixed(rows) if mixed else self.reduce(rows)
+        out = self._reduce_items(mixed)
         if self.tp_size > 1:
             self.all_reduce(out)
         self.stats["captured_steps"] += 1
-        self.stats["mixed_steps"] += int(mixed)
+        self.stats["mixed_steps"] += int(mixed or self._batch_rows > rows)
+        self._stage(out[:, :self._live_pages()])
+
+    def _live_pages(self) -> int:
+        return (max(self._seq_lens) + PAGE - 1) // PAGE
+
+    def _export_in_band(self, rows: int, mixed: bool, complete: bool) -> None:
+        """Every rank joins one all-reduce of ``[rows, coverage + pages]``. An incomplete rank adds zeros,
+        so its missing coverage reaches the host with the rows and the host discards them."""
+        if self.all_reduce is None:
+            raise RuntimeError("TP capture requires a collective")
         if self.ring is not None:
-            n_pages = (max(self._seq_lens) + PAGE - 1) // PAGE
-            self.ring.stage(out[:, :n_pages], list(self._items))
+            self.ring.wait_device_ready()
+        pages = self._live_pages()
+        payload = self.payload.view(-1)[:rows * (pages + 1)].view(rows, pages + 1)
+        payload.zero_()
+        if complete:
+            out = self._reduce_items(mixed)
+            payload[:, 0] = 1.0
+            payload[:, 1:].copy_(out[:, :pages])
+        self.all_reduce(payload)
+        self.stats["captured_steps" if complete else "incomplete_steps"] += 1
+        self.stats["mixed_steps"] += int(complete and (mixed or self._batch_rows > rows))
+        self._stage(payload)
+
+    def _stage(self, rows: Any) -> None:
+        if self.ring is None:
+            return
+        if self.ring.full():
+            self.drain()
+            if self.ring.full():
+                self.ring.wait_oldest()     # never drop a row: a missing row would escalate a clean turn
+                self.drain()
+        self.ring.stage(rows, (self._step, list(self._items)))
 
     def drain(self, wait: bool = False) -> int:
         """Move finished ring slots into the sink. Runs on the host, never blocks decode."""
         if self.ring is None or self.sink is None:
             return 0
         n = 0
-        for meta, rows in self.ring.poll(wait):
-            for (req_id, pos), row in zip(meta, rows):
+        for (step, items), rows in self.ring.poll(wait):
+            for (req_id, pos), row in zip(items, rows):
+                stale = self._retired.get(req_id, -1)
+                if stale is None or step <= stale:
+                    self.stats["stale_rows"] += 1    # the step ran before its request ended
+                    continue
+                if self.in_band_coverage:
+                    if row[0] != self.tp_size:
+                        self.stats["partial_coverage_rows"] += 1
+                        continue
+                    row = row[1:]
                 self.sink.append_pagemass(req_id, pos, row)
                 n += 1
         self.stats["rows_exported"] += n
@@ -396,7 +577,17 @@ class StepCapture:
         """Delivery barrier: wait for every staged slot and drain it."""
         return self.drain(wait=True)
 
+    def admit(self, req_id: str) -> None:
+        """A request with this ID starts. Rows of the steps that ran for an earlier request of the same
+        ID stay stale, whenever their copies land."""
+        if req_id in self._retired:
+            self._retired[req_id] = self._step
+
     def retire(self, req_id: str) -> None:
+        self._retired[req_id] = None
+        self._retired.move_to_end(req_id)
+        if len(self._retired) > 4096:
+            self._retired.popitem(last=False)
         if self.sink is not None:
             self.sink.retire_prefix(req_id)
 
@@ -407,12 +598,57 @@ class StepCapture:
 
         def _model_forward(_self, *args, **kwargs):
             cap.plan_from_runner(_self)
-            out = orig(*args, **kwargs)
+            try:
+                out = orig(*args, **kwargs)
+            except BaseException:
+                cap.observe = False     # a failed forward leaves nothing to export
+                raise
             cap.end_step()
             cap.drain()
             return out
 
         runner._model_forward = types.MethodType(_model_forward, runner)
+        return hook_full_graphs(self, getattr(runner, "model", None))
+
+
+# ------------------------------------------------------------------- FULL graph entry
+_GRAPH_ENTRY_CLASSES: Dict[type, type] = {}
+
+
+def _graph_entry_class(base: type) -> type:
+    """Subclass of a graph wrapper whose ``__call__`` reports to the capture stored on the instance."""
+    cls = _GRAPH_ENTRY_CLASSES.get(base)
+    if cls is None:
+        def __call__(self, *args, **kwargs):
+            cap = self.__dict__.get("_safeserve_capture")
+            if cap is None:
+                return base.__call__(self, *args, **kwargs)
+            return cap.run_graph(self, lambda: base.__call__(self, *args, **kwargs),
+                                 lambda: self.runnable(*args, **kwargs))
+
+        cls = type(base.__name__, (base,), {"__call__": __call__, "__module__": base.__module__,
+                                            "_safeserve_graph_entry": True})
+        _GRAPH_ENTRY_CLASSES[base] = cls
+    return cls
+
+
+def hook_full_graphs(cap: StepCapture, model: Any) -> int:
+    """Hook every FULL-mode ``CUDAGraphWrapper`` around the runner's model; returns how many were found.
+
+    vLLM captures FULL graphs inside the wrapper's ``__call__`` (from ``_dummy_run``, not from
+    ``_model_forward``), so this is the one place that sees both capture and replay.
+    """
+    n, seen, obj = 0, set(), model
+    while obj is not None and id(obj) not in seen:
+        seen.add(id(obj))
+        state = getattr(obj, "__dict__", {})
+        if "concrete_cudagraph_entries" in state and getattr(state.get("runtime_mode"), "name", None) == "FULL":
+            if not getattr(type(obj), "_safeserve_graph_entry", False):
+                obj.__class__ = _graph_entry_class(type(obj))
+            state["_safeserve_capture"] = cap
+            n += 1
+        obj = state.get("runnable")
+    return n
 
 
 def supported_dense(impl, layer, md, kv_cache):
@@ -440,11 +676,13 @@ class PageMassCapture(StepCapture):
     def __init__(self, ext: Any, layers: Sequence[AttentionLayer], *, n_q: int, n_kv: int, head_dim: int,
                  max_rows: int, max_model_len: int, sink: Optional[ShmSink], device: Any,
                  tp_size: int = 1, tp_rank: int = 0, all_reduce: Optional[Callable[[Any], None]] = None,
-                 ring_slots: int = 8):
+                 ring_slots: int = 8, in_band_coverage: bool = False):
         L, T, ppt = len(layers), max_tiles(max_model_len, head_dim), pages_per_tile(head_dim)
         super().__init__(L, max_rows=max_rows, max_pages=T * ppt, sink=sink, device=device, tp_size=tp_size,
-                         tp_rank=tp_rank, all_reduce=all_reduce, ring_slots=ring_slots)
+                         tp_rank=tp_rank, all_reduce=all_reduce, ring_slots=ring_slots,
+                         in_band_coverage=in_band_coverage)
         self.ext = ext
+        self.max_model_len = int(max_model_len)
         self.layers = list(layers)
         self.n_q, self.n_kv = local_heads(n_q, n_kv, tp_size)
         self.head_dim = head_dim
@@ -492,6 +730,9 @@ class PageMassCapture(StepCapture):
                 return orig(layer, query, key, value, kv_cache, md, output, *args, **kwargs)
             if key_cache.shape[2] != cap.n_kv or query.stride(-1) != 1 or not output.is_contiguous():
                 return orig(layer, query, key, value, kv_cache, md, output, *args, **kwargs)
+            if cap.capturing_graph and int(md.max_seq_len) < cap.max_model_len:
+                # The recorded kernel keeps this key length forever, so it must cover every later step.
+                return orig(layer, query, key, value, kv_cache, md, output, *args, **kwargs)
             q = query[:rows].view(rows, cap.n_q, cap.head_dim)
             o = output[:rows].view(rows, cap.n_q, cap.head_dim)
             lse = cap.lse[slot, : cap.n_q * rows].view(cap.n_q, rows)
@@ -501,7 +742,7 @@ class PageMassCapture(StepCapture):
                 cap.raw[slot, :rows], cap.m[slot, :rows], float(_self.scale), int(md.max_seq_len), True)
             if slot == 0:
                 cap.seq_lens[:rows].copy_(md.seq_lens[:rows])
-            cap.note_layer(slot)
+            cap.note_layer(slot, rows)
             return output
 
         impl.forward = types.MethodType(forward, impl)
@@ -520,7 +761,7 @@ class PageMassCapture(StepCapture):
         block = int(key_cache.shape[1])
         g = self.n_q // self.n_kv
         for i, (req, row) in enumerate(self._rows):
-            seq = int(md.seq_lens[req])
+            seq = self._seq_lens[i]    # planned on the host: reading md.seq_lens back would stall the stream
             nb = -(-seq // block)
             blocks = md.block_table[req, :nb].long()
             k = key_cache.index_select(0, blocks).reshape(nb * block, self.n_kv, self.head_dim)[:seq].float()
@@ -552,11 +793,39 @@ def _tp_all_reduce(t: Any) -> None:
     t.copy_(tensor_model_parallel_all_reduce(t))
 
 
-def _require_eager_attention(runner: Any) -> None:
-    mode = getattr(getattr(runner, "compilation_config", None), "cudagraph_mode", None)
-    if mode is not None and hasattr(mode, "has_full_cudagraphs") and mode.has_full_cudagraphs():
-        raise ValueError(f"SafeServe page-mass capture hooks the eager attention path; run vLLM with "
-                         f"cudagraph_mode=PIECEWISE (got {mode})")
+def graph_safe_mode(runner: Any) -> str:
+    """Resolve the CUDA graph mode for capture and return its name (``""`` when unknown).
+
+    The observing kernels are decode kernels, so a FULL graph can observe a step only when decode has
+    its own graph. ``FULL`` records one graph per size from a mixed batch and replays it for decode,
+    which would export nothing. It is changed to the separate-decode mode vLLM itself falls back to for
+    attention backends limited to uniform batches. This runs at model load, before vLLM creates
+    its graph keys.
+    """
+    config = getattr(runner, "compilation_config", None)
+    mode = getattr(config, "cudagraph_mode", None)
+    if mode is None:
+        return ""
+    if getattr(mode, "name", str(mode)) == "FULL":
+        split = getattr(config, "splitting_ops_contain_attention", None)
+        name = "FULL_AND_PIECEWISE" if callable(split) and split() else "FULL_DECODE_ONLY"
+        logger.warning("SafeServe page-mass capture needs separate decode graphs: cudagraph_mode FULL -> %s", name)
+        mode = config.cudagraph_mode = type(mode)[name]
+    return str(getattr(mode, "name", mode))
+
+
+def capture_rows(runner: Any, mode: str) -> int:
+    """Static buffer rows: the live batch bound, plus the largest captured graph when FULL graphs exist."""
+    rows = int(runner.scheduler_config.max_num_seqs)
+    if mode.startswith("FULL"):
+        config = runner.compilation_config
+        sizes = [int(s) for s in getattr(config, "cudagraph_capture_sizes", None) or ()]
+        rows = max([rows, int(getattr(config, "max_cudagraph_capture_size", None) or 0), *sizes])
+    limit = os.environ.get("SAFESERVE_PAGEMASS_MAX_ROWS")
+    if limit:
+        # Graphs beyond the limit stay uncovered. Live batches never exceed max_num_seqs.
+        rows = max(int(runner.scheduler_config.max_num_seqs), min(rows, int(limit)))
+    return rows
 
 
 def attach(runner: Any) -> StepCapture:
@@ -565,14 +834,15 @@ def attach(runner: Any) -> StepCapture:
     Models with Qwen Sparse Attention layers get the QSA backend (``qsa_plugin``); every other
     model gets the dense FlashAttention backend.
     """
-    _require_eager_attention(runner)
+    mode = graph_safe_mode(runner)
     cfg = runner.model_config
     tp_size = runner.parallel_config.tensor_parallel_size
     tp_rank = torch.distributed.get_rank() if tp_size > 1 else 0
     all_reduce = _tp_all_reduce if tp_size > 1 else None
     sink = ShmSink(os.environ.get("SAFESERVE_SHM_ROOT", "/dev/shm/safeserve")) if tp_rank == 0 else None
     hf = cfg.hf_text_config
-    max_rows = runner.scheduler_config.max_num_seqs
+    max_rows = capture_rows(runner, mode)
+    in_band = bool(getattr(runner.scheduler_config, "async_scheduling", False))
 
     from . import qsa_plugin
 
@@ -587,7 +857,8 @@ def attach(runner: Any) -> StepCapture:
         cap: StepCapture = qsa_plugin.attach_qsa(runner.model, n_q=hf.num_attention_heads, max_rows=max_rows,
                                                  max_model_len=cfg.max_model_len, sink=sink, device=runner.device,
                                                  tp_size=tp_size, tp_rank=tp_rank, all_reduce=all_reduce,
-                                                 layers=os.environ.get("SAFESERVE_PAGEMASS_LAYERS"))
+                                                 layers=os.environ.get("SAFESERVE_PAGEMASS_LAYERS"),
+                                                 in_band_coverage=in_band)
     else:
         ext = load_extension(os.environ["SAFESERVE_PAGEMASS_EXT"])
         layers = discover_attention_layers(runner.model)
@@ -595,11 +866,15 @@ def attach(runner: Any) -> StepCapture:
         dense = PageMassCapture(
             ext, [layers[i] for i in chosen], n_q=hf.num_attention_heads, n_kv=hf.num_key_value_heads,
             head_dim=cfg.get_head_size(), max_rows=max_rows, max_model_len=cfg.max_model_len, sink=sink,
-            device=runner.device, tp_size=tp_size, tp_rank=tp_rank, all_reduce=all_reduce)
+            device=runner.device, tp_size=tp_size, tp_rank=tp_rank, all_reduce=all_reduce,
+            in_band_coverage=in_band)
         dense.wrap_layers()
         logger.info("SafeServe dense page-mass capture on %d/%d attention layers", len(chosen), len(layers))
         cap = dense
-    cap.wrap_runner(runner)
+    hooked = cap.wrap_runner(runner)
+    if mode.startswith("FULL") and not hooked:
+        raise RuntimeError(f"cudagraph_mode {mode} captures FULL graphs, but the runner's model has no FULL graph "
+                           "wrapper to observe")
     return cap
 
 

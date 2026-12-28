@@ -13,7 +13,13 @@ that public contract:
   scores in contiguous bulk arrays instead of raw hidden states;
 * **role scoping**: each request carries its role codes; prompt roles arrive at registration and
   generated roles are appended during decode. A probe's scores are kept only on tokens of its
-  target roles;
+  target roles. Under async scheduling the engine feeds a generated token before the host has
+  seen it, so its role is unknown at the forward. Such requests register a decode horizon: every
+  possible output position is selected for the output-role probes, and rows wait in the consumer, keyed by
+  ``(request, absolute position)``, until the host sends the roles;
+* **one request per ID**: a released request ID can be registered again only once a delivery barrier has
+  shown that no row of the earlier request is still on its way, because the native queue names rows
+  by request ID alone;
 * **cross-layer completion**: MISO accumulates first/mid/last contributions in the
   probe slot. The host reads the summed logit from the last layer.
 
@@ -32,7 +38,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from ...types import Role
+from ...types import OUTPUT_ROLES, Role
 
 from .shm_sink import ShmSink, score_key
 from .plugin import normalize_request_id
@@ -60,22 +66,49 @@ class RingScoreConsumer:
         self.probes = {p.name: p for p in probes}
         self.sink = sink
         self.requests: Dict[str, List[Role]] = {}
+        self.unfenced = set()                # released IDs whose last rows may still arrive
         self.tainted = set()
         self.windows = {}
-        self.stats = {"rows": 0, "unmapped": 0, "dropped_role": 0, "nonfinite": 0, "other_act": 0}
+        self.limits: Dict[str, int] = {}     # async requests: positions the engine may run ahead to
+        self.pending: Dict[str, List[Tuple[int, int, np.ndarray]]] = {}   # (layer, start, rows) without roles
+        self.stats = {"rows": 0, "unmapped": 0, "dropped_role": 0, "nonfinite": 0, "other_act": 0,
+                      "early_rows": 0, "unclaimed_rows": 0}
 
-    def register(self, req_id, roles):
+    def register(self, req_id, roles, decode_horizon: int = 0):
+        """Track a request. ``decode_horizon`` is the number of tokens it may generate when rows can
+        arrive before their roles (async scheduling); 0 keeps the strict synchronous contract."""
         if req_id in self.requests:
             raise ValueError("duplicate request")
+        if req_id in self.unfenced:
+            raise ValueError(f"request ID {req_id!r} was released before its captures were delivered: rows of the "
+                             "earlier request could be taken for this one")
         self.requests[req_id] = []
         self.windows[req_id] = {}
         self.extend_roles(req_id, roles)
+        if decode_horizon > 0:
+            start = len(self.requests[req_id])
+            self.limits[req_id] = start + int(decode_horizon)
+            self.pending[req_id] = []
+            for p in self.probes.values():
+                if set(p.roles) & (set(OUTPUT_ROLES) | {Role.CONTROL}):
+                    for layer in p.layers:
+                        spans = self.windows[req_id].setdefault((HEAD_TYPE, layer), [])
+                        if not spans or spans[-1][1] <= start:
+                            if spans and spans[-1][1] == start:
+                                spans[-1] = (spans[-1][0], self.limits[req_id])
+                            else:
+                                spans.append((start, self.limits[req_id]))
 
     def extend_roles(self, req_id, roles):
         current = self.requests[req_id]
         windows = self.windows[req_id]
         start = len(current)
         current.extend(map(Role, roles))
+        if req_id in self.limits:
+            if len(current) > self.limits[req_id]:
+                self.tainted.add(req_id)    # more tokens than the request may generate
+            self._claim_pending(req_id)
+            return                          # every output position is already selected
         for i in range(start, len(current)):
             for hook in {(HEAD_TYPE, layer) for p in self.probes.values() if current[i] in p.roles
                          for layer in p.layers}:
@@ -85,9 +118,18 @@ class RingScoreConsumer:
                 else:
                     spans.append((i, i + 1))
 
-    def release(self, req_id):
+    def release(self, req_id, fenced: bool = False):
+        """Forget a request. ``fenced`` states that a delivery barrier succeeded after its last forward and
+        that the queue was drained since. The barrier covers every request, so it clears earlier ones too."""
+        if fenced:
+            self.unfenced.clear()
+        elif req_id in self.requests:
+            self.unfenced.add(req_id)
         self.requests.pop(req_id, None)
         self.windows.pop(req_id, None)
+        self.limits.pop(req_id, None)
+        # A forward launched before the stop token was seen leaves rows no token will ever claim.
+        self.stats["unclaimed_rows"] += sum(len(rows) for _, _, rows in self.pending.pop(req_id, ()))
         self.tainted.discard(req_id)
 
     def invalidate(self, rid):
@@ -131,20 +173,43 @@ class RingScoreConsumer:
             if roles is None:
                 self.stats["unmapped"] += end - start
                 continue
-            if not 0 <= start < end <= len(roles) or off < 0 or off + end - start > len(rows):
+            known = len(roles)
+            if not 0 <= start < end <= self.limits.get(rid, known) or off < 0 or off + end - start > len(rows):
                 self.invalidate(rid)
                 continue
-            for probe in self.probes.values():
-                if probe.layers[-1] != layer:
-                    continue
-                vals = rows[off:off + end - start, probe.slot].copy()
-                allowed = np.array([r in probe.roles for r in roles[start:end]])
-                self.stats["dropped_role"] += (~allowed).sum()
-                self.stats["nonfinite"] += (~np.isfinite(vals[allowed])).sum()
-                vals[~allowed] = np.nan
-                if self.sink is not None and allowed.any():
-                    self.sink.append_scores(score_key(rid, probe.name), start, end, vals)
+            chunk = rows[off:off + end - start]
+            if start < known:
+                self._emit(rid, layer, start, chunk[:known - start])
+            if end > known and any(p.layers[-1] == layer for p in self.probes.values()):
+                first = max(start, known)
+                self.pending[rid].append((layer, first, chunk[first - start:].copy()))
+                self.stats["early_rows"] += end - first
             self.stats["rows"] += end - start
+
+    def _emit(self, rid, layer, start, rows):
+        """Publish rows whose roles are all known."""
+        end = start + len(rows)
+        roles = self.requests[rid][start:end]
+        for probe in self.probes.values():
+            if probe.layers[-1] != layer:
+                continue
+            vals = rows[:, probe.slot].copy()
+            allowed = np.array([r in probe.roles for r in roles])
+            self.stats["dropped_role"] += (~allowed).sum()
+            self.stats["nonfinite"] += (~np.isfinite(vals[allowed])).sum()
+            vals[~allowed] = np.nan
+            if self.sink is not None and allowed.any():
+                self.sink.append_scores(score_key(rid, probe.name), start, end, vals)
+
+    def _claim_pending(self, rid):
+        known, waiting = len(self.requests[rid]), []
+        for layer, start, rows in self.pending.get(rid, ()):
+            ready = min(len(rows), max(0, known - start))
+            if ready:
+                self._emit(rid, layer, start, rows[:ready])
+            if ready < len(rows):
+                waiting.append((layer, start + ready, rows[ready:]))
+        self.pending[rid] = waiting
 
 
 class SafeServeSink:
@@ -251,17 +316,22 @@ def make_worker_class(base: Optional[type] = None, probes: Sequence[ProbeBinding
             self.dmx_set_hook_request_selection({r: list(w) for r, w in windows.items()},
                                                 default=[], token_windows=windows)
 
-        def safeserve_register_request(self, req_id: str, roles: Sequence[str]) -> None:
-            if not self.safeserve_owner():
-                return
-            self.safeserve_consumer.register(req_id, roles)
-            self._select()
+        def safeserve_register_request(self, req_id: str, roles: Sequence[str], decode_horizon: int = 0) -> None:
+            owner = self.safeserve_owner()
+            if owner:
+                self.safeserve_consumer.register(req_id, roles, int(decode_horizon))
+            capture = getattr(getattr(self, "model_runner", None), "safeserve_capture", None)
+            if capture is not None and hasattr(capture, "admit"):
+                capture.admit(req_id)
+            if owner:
+                self._select()
 
         def safeserve_extend_roles(self, req_id: str, roles: Sequence[str]) -> None:
             if not self.safeserve_owner():
                 return
             self.safeserve_consumer.extend_roles(req_id, roles)
-            self._select()
+            if req_id not in self.safeserve_consumer.limits:
+                self._select()
 
         def safeserve_pump(self) -> int:
             c = self.safeserve_consumer
@@ -280,17 +350,7 @@ def make_worker_class(base: Optional[type] = None, probes: Sequence[ProbeBinding
             if finished is None:
                 status = self.dmx_drain_to_sink(int(timeout_ms))
             else:
-                # vLLM can report scheduler completion one step after the final public token.
-                # DMI reads the timeout from the worker. Scope it to this serialized RPC.
-                previous = self._dmx_finalize_drain_timeout_ms
-                self._dmx_finalize_drain_timeout_ms = int(timeout_ms)
-                try:
-                    result = self.dmx_finalize_requests([finished])
-                finally:
-                    self._dmx_finalize_drain_timeout_ms = previous
-                status = result["status"]
-                if finished in result["pending"]:
-                    self.safeserve_consumer.invalidate(finished)
+                status = self._finalize(finished, int(timeout_ms))
             n = self.safeserve_pump()
             capture = getattr(getattr(self, "model_runner", None), "safeserve_capture", None)
             if capture is not None:
@@ -299,15 +359,36 @@ def make_worker_class(base: Optional[type] = None, probes: Sequence[ProbeBinding
                 raise RuntimeError(f"SafeServe delivery barrier failed (status={status})")
             return n
 
-        def safeserve_release(self, req_id: str) -> None:
-            """Request finished: drain pending copies, drop consumer state, and retire shm files."""
+        def _finalize(self, req_id: str, timeout_ms: int) -> int:
+            """Producer barrier for a request that runs no further forward; 0 once its rows are queued."""
+            # vLLM can report scheduler completion one step after the final public token.
+            # DMI reads the timeout from the worker. Scope it to this serialized RPC.
+            previous = self._dmx_finalize_drain_timeout_ms
+            self._dmx_finalize_drain_timeout_ms = timeout_ms
+            try:
+                result = self.dmx_finalize_requests([req_id])
+            finally:
+                self._dmx_finalize_drain_timeout_ms = previous
+            if req_id in result["pending"]:
+                self.safeserve_consumer.invalidate(req_id)
+                return result["status"] or 1
+            return result["status"]
+
+        def safeserve_release(self, req_id: str, timeout_ms: int = 5000) -> None:
+            """The request finished or was aborted: fence its producers, drop its state and retire its files.
+
+            An aborted request can still have a forward in flight, so it passes the same barrier as a
+            finished one. If the barrier fails, the ID stays closed until a later barrier succeeds."""
             capture = getattr(getattr(self, "model_runner", None), "safeserve_capture", None)
+            fenced = False
             try:
                 if capture is not None:
                     capture.flush()
+                delivered = self._finalize(req_id, int(timeout_ms)) == 0
                 self.safeserve_consumer.drain(self.safeserve_queue)
+                fenced = delivered
             finally:
-                self.safeserve_consumer.release(req_id)
+                self.safeserve_consumer.release(req_id, fenced=fenced)
                 if capture is not None:
                     capture.retire(req_id)
                 if self.safeserve_shm is not None:

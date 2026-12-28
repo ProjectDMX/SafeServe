@@ -18,6 +18,7 @@ from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
 import numpy as np
 
+from .calibration import IDENTITY, LengthCalibration, check_number, window_count
 from .types import Role
 
 
@@ -84,9 +85,14 @@ class ProbeSpec:
     threshold: Optional[float] = None
     phase: str = "prefill"            # "prefill" (inline bulk scores) or "decode" (per-token stream)
     min_coverage: float = 1.0         # minimum finite-score fraction required inside each window
+    calibration: LengthCalibration = IDENTITY   # threshold correction for the number of windows
+    role_thresholds: Dict[Role, float] = field(default_factory=dict)    # where a role has its own
 
     def __post_init__(self) -> None:
         self.roles = tuple(Role(r) for r in self.roles)
+        self.role_thresholds = {Role(r): v for r, v in self.role_thresholds.items()}
+        if not isinstance(self.calibration, LengthCalibration):
+            self.calibration = LengthCalibration.from_dict(self.calibration)
         if self.pooling not in ("window_peak", "mean", "max", "last"):
             raise ValueError(f"unknown pooling {self.pooling!r}")
         self.validate()
@@ -97,6 +103,14 @@ class ProbeSpec:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value <= 0:
                 raise ValueError(f"probe {self.name!r}: {name} must be a positive integer")
+        if self.threshold is not None:
+            check_number(self.threshold, f"probe {self.name!r}: threshold")
+        for role, value in self.role_thresholds.items():
+            if role not in self.roles:
+                raise ValueError(f"probe {self.name!r} does not read role {role.value!r}")
+            check_number(value, f"probe {self.name!r}: threshold of {role.value!r}")
+        if self.calibration != IDENTITY and self.pooling != "window_peak":
+            raise ValueError(f"probe {self.name!r}: only a window peak has a length correction")
 
     @property
     def fingerprint(self) -> str:
@@ -130,8 +144,22 @@ class ProbeSpec:
     def pool(self, scores: np.ndarray) -> Optional[float]:
         return pool_scores(scores, self.pooling, self.window, self.stride, self.min_coverage)
 
-    def fires(self, value: Optional[float]) -> bool:
-        return value is not None and self.threshold is not None and value >= self.threshold
+    def base_threshold(self, role: Optional[Role] = None) -> Optional[float]:
+        """Threshold of a single window on tokens of ``role``."""
+        return self.threshold if role is None else self.role_thresholds.get(Role(role), self.threshold)
+
+    def threshold_at(self, n_tokens: int, role: Optional[Role] = None) -> Optional[float]:
+        """Threshold of a span of ``n_tokens`` tokens. Only a window peak grows with the span."""
+        base = self.base_threshold(role)
+        if base is None or self.pooling != "window_peak":
+            return base
+        return self.calibration.threshold(base, window_count(n_tokens, self.window, self.stride))
+
+    def fires(self, value: Optional[float], n_tokens: Optional[int] = None, role: Optional[Role] = None) -> bool:
+        """The one comparison of serving and fitting. It is made on doubles: next to a ``float32`` value,
+        NumPy would round a threshold that lies one double above it down to that value."""
+        threshold = self.base_threshold(role) if n_tokens is None else self.threshold_at(n_tokens, role)
+        return value is not None and threshold is not None and float(value) >= float(threshold)
 
 
 # ------------------------------------------------------------------------------- pooling

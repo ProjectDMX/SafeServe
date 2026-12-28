@@ -49,11 +49,13 @@ CUDA_VISIBLE_DEVICES="" python -m pytest -q
 CUDA_VISIBLE_DEVICES="" python examples/quickstart_cpu.py
 ```
 
-[Probe Heads](heads/README.md) · [Runtime Docs](docs/runtime.md) · [Model Configs](configs/ipi_firewall_vllm.yaml)
+[Probe Heads](heads/README.md) · [Runtime Docs](docs/runtime.md) · [Model Configs](configs/ipi_firewall_vllm.yaml) · [Tiered Configs](configs/ipi_firewall_v2_vllm.yaml)
 
 ## Programmable Policies
 
 Write concurrent guardrails in Python over live model **signals**, host-side **UDFs**, and runtime **actions** (`allow`, `review`, `slice` + `llm_judge`, `replay`, `halt`) sharing one forward pass.
+
+By default a blocked output is replayed once and then halts the turn. **Tiered recovery** (`IPIFirewallConfig.v2()`) guards every external channel (tool returns, tool definitions, skills and rules, text the chat template adds) and never ends the session over one blocked output: it replays from the clean prefix, or withholds only the blocked call. Both shipped v2 head sets (`qwen3.5-27b-v2` and `flash-next-125b-v2`) are natively calibrated on their served checkpoints and load by default; recalibrate reasoning heads and attention cutoffs when adapting to a new checkpoint or agent format ([details](heads/README.md#checkpoints)). See [Tiered recovery](docs/runtime.md#tiered-recovery).
 
 [IPI Firewall](safeserve/policies/ipi_firewall.py) · [Reasoning Drift Guard](safeserve/policies/custom_policy_example.py)
 

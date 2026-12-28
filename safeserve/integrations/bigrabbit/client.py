@@ -31,6 +31,8 @@ import numpy as np
 
 from ...runtime import DecodeStream, Generation, GenerationRequest, prefill_arrays
 
+from ..delivery import RowLog
+
 
 def uid_from_rid(rid) -> Optional[int]:
     m = re.fullmatch(r"(?:(?:chat)?cmpl-)?(0|[1-9][0-9]{0,18})", str(rid))
@@ -152,6 +154,7 @@ class BigRabbitEngineClient:
         tokens = []
         confirmed = False
         cached = 0
+        finish_reason = ""
         try:
             ids = json.loads(hdrs.get("x-miso-request-ids", "[]"))
             if not isinstance(ids, list) or len(ids) > 1:
@@ -181,6 +184,7 @@ class BigRabbitEngineClient:
                     tids = choice.get("token_ids") or []
                     if choice.get("finish_reason") in ("error", "abort", "cancelled"):
                         raise RuntimeError("interrupted BigRabbit generation")
+                    finish_reason = str(choice.get("finish_reason") or finish_reason)
                     if choice.get("text") and not tids:
                         raise RuntimeError("missing token ids")
                     if len(tokens) + len(tids) > request.max_tokens:
@@ -200,7 +204,7 @@ class BigRabbitEngineClient:
                 for pos, tid in enumerate(tokens, len(request.prompt_ids)):
                     yield stream.attach(stream.token(tid), pos, request, rows, scores)
 
-            return Generation(prefill_arrays(request, scores), steps(), cached, stream)
+            return Generation(prefill_arrays(request, scores), steps(), cached, stream, finish_reason=finish_reason)
         finally:
             close = getattr(lines, "close", None)
             try:
@@ -215,7 +219,7 @@ class BigRabbitEngineClient:
         return f"{self.base}/v1/safeserve/pagemass?{query}"
 
     def _collect(self, url, rid, monitors, owner, cursor):
-        rows, scores = {}, {}
+        rows, scores = RowLog(), {}
         session = incarnation = None
         mass_done, scores_done = False, not monitors
         deadline = time.monotonic() + self.poll_timeout_s
@@ -226,7 +230,7 @@ class BigRabbitEngineClient:
                         or payload.get("page_size") != 16 or payload.get("failed")):
                     raise RuntimeError("invalid page-mass delivery")
                 positions, matrix = decode_payload(payload)
-                rows.update(zip(positions, matrix))
+                rows.add(positions, matrix)
                 mass_done = payload.get("complete") is True
             if not scores_done:
                 page = self.score_reader(rid, after=cursor, final=True)

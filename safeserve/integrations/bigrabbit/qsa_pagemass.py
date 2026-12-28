@@ -17,7 +17,8 @@ cost scales with the top-``k`` budget rather than with context length.
 The kernel reads the same paged caches as the stock QSA kernels of BigRabbit and vLLM
 (``[num_blocks, block_size, H_kv, D]``, BF16 or INT8 with per-(token, head) ``k_scale`` /
 ``v_scale`` of shape ``[num_blocks, block_size, H_kv]``) and picks its split-K count with the
-same rule as BigRabbit's dispatcher (``qsa_num_splits``).
+same rule as BigRabbit's dispatcher (``qsa_num_splits``). Warps and stages are Triton's defaults, not
+matched to a stock launch.
 """
 from __future__ import annotations
 

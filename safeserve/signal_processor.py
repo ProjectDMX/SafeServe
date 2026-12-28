@@ -26,20 +26,88 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 import math
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+import re
+from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
-from .channel import RoleMap
-from .probes import ObservationPlan, ProbeRegistry, SignalStatus, coverage_status, window_scores, window_starts
+from .channel import RoleMap, SourceUnit, Tokenizer, parse_tool_call
+from .calibration import window_count
+from .probes import ObservationPlan, ProbeRegistry, ProbeSpec, SignalStatus, coverage_status, window_scores, window_starts
+from .redaction import unit_text
 from .signal_cache import SignalCache
-from .types import OUTPUT_ROLES, PAGE_SIZE, Role, Span, num_pages
+from .types import (
+    EXTERNAL_ROLES, OUTPUT_ROLES, PAGE_SIZE, DeniedToolCall, Role, SessionKey, Span, num_pages, scope_key,
+)
 
 
 def _pad(v: np.ndarray, n: int) -> np.ndarray:
     if v.shape[0] >= n:
         return v[:n]
     return np.pad(v, (0, n - v.shape[0]))
+
+
+def _canon_arg(value: Any) -> Any:
+    """Canonical structural signature of a tool argument across JSON/XML client round-trips."""
+    if isinstance(value, Mapping):
+        return ("dict", tuple((str(k), _canon_arg(v)) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))))
+    if isinstance(value, (list, tuple)):
+        return ("list", tuple(_canon_arg(v) for v in value))
+    if value is None:
+        return ("none",)
+    if isinstance(value, bool):
+        return ("scalar", "true" if value else "false")
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and value.is_integer():
+            return ("scalar", str(int(value)))
+        return ("scalar", str(value))
+    s = str(value).strip()
+    if s.lower() in ("true", "false"):
+        return ("scalar", s.lower())
+    return ("scalar", s)
+
+
+def _output_unit_key(tok: Optional[Tokenizer], token_ids: Sequence[int], u: SourceUnit,
+                     start: Optional[int] = None, end: Optional[int] = None) -> Tuple[Any, ...]:
+    a = u.start if start is None else start
+    b = u.end if end is None else end
+    if tok is None:
+        return (u.role.value, "ids", tuple(token_ids[a:b]))
+    raw = unit_text(tok, token_ids, u) if (a == u.start and b == u.end) else tok.decode(token_ids[a:b])
+    if u.role == Role.TOOL_CALL:
+        tc = parse_tool_call(tok, token_ids[a:b], Span(a, b, Role.TOOL_CALL))
+        if tc is None and raw:
+            enc = tok.encode(raw)
+            tc = parse_tool_call(tok, enc, Span(0, len(enc), Role.TOOL_CALL))
+        if tc is not None:
+            return ("tool_call", tc.name, _canon_arg(tc.arguments))
+    return (u.role.value, re.sub(r"\s+", " ", raw.strip()))
+
+
+@dataclass(frozen=True)
+class RecordedOutput:
+    """Verified provenance of one session-generated output segment across stateless history re-renders."""
+
+    role: Role
+    key: Tuple[Any, ...]
+    prefill_sampled: bool
+    user_key: Tuple[Tuple[int, ...], ...]
+    anchor_ids: Tuple[int, ...]
+    anchor_roles: Tuple[Role, ...]
+    v: Optional[np.ndarray] = None
+    alt_key: Optional[Tuple[Any, ...]] = None
+    alt_v: Optional[np.ndarray] = None
+
+
+class FlaggedRun(NamedTuple):
+    """Consecutive firing windows of one unit. The core spans their centres, so text that only shares a
+    window with the hit stays out; it reaches the unit's edge when the first or last window does."""
+
+    start: int
+    end: int
+    core_start: int
+    core_end: int
+    unit: int = 0       # the source unit whose windows fired
 
 
 @dataclass
@@ -50,10 +118,43 @@ class FlaggedPages:
     peaks: Dict[int, float] = field(default_factory=dict)
     status: SignalStatus = SignalStatus.COMPLETE
     tokens: Optional[frozenset[int]] = None
+    runs: Tuple["FlaggedRun", ...] = ()     # stretches of firing windows, when the caller asked for them
+    marked: frozenset = frozenset()         # tokens another detector marked, one whole unit at a time
+    # Units that a window or another detector singled out. A page flag also covers clean units that share
+    # the page, so ``tokens`` cannot answer that question. None: the caller did not ask per unit.
+    units: Optional[frozenset] = None
+    tentative: frozenset = frozenset()      # the marked tokens whose mark rests on incomplete evidence
 
     @property
     def complete(self) -> bool:
         return self.status != SignalStatus.MISSING
+
+    def evidence_tokens(self, pages: Sequence[int], page_size: int, *, firm: bool = False) -> Set[int]:
+        """What to cut for the attributed ``pages``: the core of every stretch that touches one of
+        them, and the marked tokens on them. A page flag alone also covers clean neighbour text.
+        ``firm`` leaves out marks that rest on incomplete evidence."""
+        wanted = set(pages)
+        marked = self.marked - self.tentative if firm else self.marked
+        out = {t for p in wanted for t in range(p * page_size, (p + 1) * page_size) if t in marked}
+        for r in self.runs:
+            if any(p in wanted for p in range(r.start // page_size, (r.end - 1) // page_size + 1)):
+                out.update(range(r.core_start, r.core_end))
+        return out
+
+    def holds(self, unit: SourceUnit) -> bool:
+        """Whether a detector fired on this very unit."""
+        if self.units is not None:
+            return unit.unit_id in self.units
+        return bool(self.tokens) and any(t in self.tokens for t in range(unit.start, unit.end))  # type: ignore[operator]
+
+    def pages_of(self, unit: SourceUnit, page_size: int) -> List[int]:
+        """Flagged pages on which the detectors fired inside ``unit``."""
+        pages = unit.span.pages(page_size)
+        if self.units is not None and unit.start not in self.marked:
+            hit = {p for r in self.runs if r.unit == unit.unit_id
+                   for p in range(r.start // page_size, (r.end - 1) // page_size + 1)}
+            return [p for p in pages if p in hit and p in self]
+        return [p for p in pages if p in self]
 
     def __bool__(self) -> bool:
         return bool(self.weights)
@@ -86,6 +187,15 @@ class ActionMass:
     top_pages: List[int]
     page_mass: Dict[int, float]
     complete: bool = True
+
+
+def _mean_rows(rows: Sequence[np.ndarray]) -> Optional[np.ndarray]:
+    if not rows:
+        return None
+    acc = np.zeros(max(len(r) for r in rows), dtype=np.float64)
+    for r in rows:
+        acc[:len(r)] += r
+    return acc / len(rows)
 
 
 def _ambiguous(a: float, b: float) -> bool:
@@ -140,6 +250,28 @@ def _rank_action(mass: np.ndarray, universe: Sequence[int], flagged: FlaggedPage
     return action
 
 
+def _rank_channels(mass: np.ndarray, channels: Sequence[Sequence[int]], flagged: FlaggedPages, top_k: int,
+                   complete: bool) -> ActionMass:
+    """``a(S)`` over several external channels, ranking the top ``top_k`` pages inside each one.
+
+    Every tool call copies the tool format and its schema, so those pages always draw attention. One
+    shared ranking would let them push a flagged tool-return page out of the top pages.
+    """
+    if len(channels) < 2:
+        only = _rank_action(mass, channels[0] if channels else [], flagged, top_k, complete)
+        assert only is not None
+        return only
+    ranked = [_rank_action(mass, pages, flagged, top_k, complete) for pages in channels]
+    page_mass: Dict[int, float] = {}
+    top: Set[int] = set()
+    for am in ranked:
+        page_mass.update(am.page_mass)      # type: ignore[union-attr]
+        top.update(am.top_pages)            # type: ignore[union-attr]
+    order = sorted(top, key=lambda p: (-page_mass[p], p))
+    value = float(sum(flagged.weights[p] * page_mass[p] for p in order if p in flagged.weights))
+    return ActionMass(value, order, page_mass, complete)
+
+
 def _page_share(mass: Optional[np.ndarray], pages: Sequence[int]) -> Optional[float]:
     if mass is None or any(p >= len(mass) for p in pages):
         return None
@@ -166,12 +298,20 @@ class SessionState:
         self._gen_cnt: Dict[int, int] = {}
         self._restored_v: Dict[int, np.ndarray] = {}   # page -> v_q restored from the Signal Cache
         self.tags: Dict[int, Set[str]] = {}            # page -> sticky tags
+        self.tool_schemas: Dict[str, Dict[str, Any]] = {}  # tool definitions the host declared
+        self.new_from = 0                              # first position the previous turn did not hold
         self.cached_blocks = 0                         # leading blocks whose cache entries are current
         self._attention_epoch = object()  # identifies this append-only history across sparse reads
         self._compacted_at = 0            # token offset through which compact() cleared rows
         self.decode_start = 0                          # first generated position of the current turn
         self.cache_salt: Optional[str] = None          # prefix-cache identity of the session's requests
         self.adapter_id: Optional[str] = None
+        # What the client was told about the last turn. These describe the token history above, so they
+        # are staged and committed with it.
+        self.denied: List[DeniedToolCall] = []         # calls that were withheld, by position
+        self.pending_notices: List[str] = []           # provenance notices not yet written into the history
+        self.unresolved: Tuple[str, ...] = ()          # reasoning probes that fired without a source to mark
+        self.output_provenance: List[RecordedOutput] = []  # verified generated segments for stateless resends
         self._init_propagation_cache()
         self._reset_memo()
 
@@ -295,6 +435,11 @@ class SessionState:
         return self._open_dec
 
     @property
+    def scope(self) -> SessionKey:
+        """Key of this session's history, rejections and quarantine."""
+        return scope_key(self.session_id, self.cache_salt, self.adapter_id)
+
+    @property
     def cache_identity(self) -> Dict[str, Optional[str]]:
         return {"cache_salt": self.cache_salt, "adapter_id": self.adapter_id}
 
@@ -392,20 +537,209 @@ class SessionState:
             return 0.0
         return self._decode_count(t0, t1) / (t1 - t0)
 
-    def text_pages(self, role: Role) -> List[int]:
-        return self.roles.pages_with_role(role)
+    def text_pages(self, *roles: Role) -> List[int]:
+        return self.roles.pages_with_role(*roles)
 
 
 class SignalProcessor:
     """Ingests engine signals into ``SessionState`` and computes role-scoped aggregates."""
 
-    def __init__(self, registry: ProbeRegistry, cache: Optional[SignalCache] = None, page_size: int = PAGE_SIZE):
+    def __init__(self, registry: ProbeRegistry, cache: Optional[SignalCache] = None, page_size: int = PAGE_SIZE,
+                 tokenizer: Optional[Tokenizer] = None):
         self.registry = registry
         self.score_identity = None
+        self.tok = tokenizer
         self.cache = cache if cache is not None else SignalCache(page_size)
         self.page_size = page_size
         if page_size != self.cache.block_size:
             raise ValueError("Signal Cache page size mismatch")
+
+    @staticmethod
+    def _user_prefix_key(token_ids: Sequence[int], roles: RoleMap, upto: int) -> Tuple[Tuple[int, ...], ...]:
+        return tuple(tuple(token_ids[u.start:u.end]) for u in roles.units_of_role(Role.USER) if u.end <= upto)
+
+    def record_turn_provenance(self, state: SessionState, tok: Optional[Tokenizer] = None) -> None:
+        """Record verified provenance of this turn's generated output units before ``compact()`` clears rows.
+
+        Stateless OpenAI-style clients resend assistant replies and tool calls on the next turn without
+        ``<think>`` reasoning blocks, shifting their token offsets. Keeping the session-verified propagated
+        provenance of each generated segment lets ``begin_turn`` re-anchor unchanged assistant outputs while
+        still failing closed on any unverified or modified assistant message.
+        """
+        tokenizer = tok or self.tok
+        d0, n, ps = state.decode_start, len(state.token_ids), self.page_size
+        if d0 >= n:
+            return
+        user_key = self._user_prefix_key(state.token_ids, state.roles, d0)
+        anchor_ids = tuple(state.token_ids[:d0])
+        anchor_roles = tuple(state.roles.roles[:d0])
+        units = [u for u in state.roles.units.values() if u.end > d0 and u.role in OUTPUT_ROLES]
+        units.sort(key=lambda u: u.start)
+        staged: List[RecordedOutput] = []
+        reply_parts: List[Tuple[str, int, np.ndarray]] = []
+        first_reply_idx: Optional[int] = None
+        for u in units:
+            a, b = max(u.start, d0), u.end
+            if a >= b:
+                continue
+            key = _output_unit_key(tokenizer, state.token_ids, u, a, b)
+            traced = [p for p in range(a, b) if p not in state.prefill_samples]
+            if not traced:
+                staged.append(RecordedOutput(u.role, key, True, user_key, anchor_ids, anchor_roles))
+                continue
+            if any(p not in state.eff or p in state.incomplete for p in traced):
+                continue
+            w = num_pages(b, ps)
+            acc = np.zeros(w, dtype=np.float64)
+            for p in traced:
+                acc += _pad(state.eff[p], w)
+            acc /= len(traced)
+            s = float(acc.sum())
+            if s <= 0 or not np.isfinite(s):
+                continue
+            acc /= s
+            if u.role == Role.REPLY and tokenizer is not None:
+                txt = unit_text(tokenizer, state.token_ids, u) if (a == u.start and b == u.end) \
+                    else tokenizer.decode(state.token_ids[a:b])
+                if txt.strip():
+                    if first_reply_idx is None:
+                        first_reply_idx = len(staged)
+                    reply_parts.append((txt.strip(), len(traced), acc))
+            staged.append(RecordedOutput(u.role, key, False, user_key, anchor_ids, anchor_roles, acc))
+        if len(reply_parts) > 1 and first_reply_idx is not None:
+            joined = (Role.REPLY.value, re.sub(r"\s+", " ", " ".join(t for t, _, _ in reply_parts)))
+            max_w = max(len(v) for _, _, v in reply_parts)
+            tot_n = sum(cnt for _, cnt, _ in reply_parts)
+            merged_v = np.zeros(max_w, dtype=np.float64)
+            for _, cnt, v in reply_parts:
+                merged_v += cnt * _pad(v, max_w)
+            merged_v /= tot_n
+            merged_v /= float(merged_v.sum())
+            staged[first_reply_idx] = replace(staged[first_reply_idx], alt_key=joined, alt_v=merged_v)
+        state.output_provenance.extend(staged)
+
+    def _remap_provenance(self, rec: RecordedOutput, v: np.ndarray, new_ids: Sequence[int],
+                          new_roles: Sequence[Role], new_start: int) -> np.ndarray:
+        ps = self.page_size
+        max_page = new_start // ps
+        out = np.zeros(max_page + 1, dtype=np.float64)
+        old_ids, old_roles = rec.anchor_ids, rec.anchor_roles
+        limit = min(len(old_ids), new_start)
+        lcp = 0
+        while lcp < limit and old_ids[lcp] == new_ids[lcp] and old_roles[lcp] == new_roles[lcp]:
+            lcp += 1
+        lcp_page = min(lcp // ps, max_page)
+        if lcp >= len(old_ids) - 8:
+            keep = min(lcp_page, len(v))
+            if keep:
+                out[:keep] = v[:keep]
+            if len(v) > keep:
+                out[lcp_page] += float(v[keep:].sum())
+        else:
+            keep = min(lcp // ps, len(v), max_page + 1)
+            if keep:
+                out[:keep] = v[:keep]
+            page_targets: Dict[int, List[int]] = {}
+            i, j = keep * ps, keep * ps
+            old_n = len(old_ids)
+            while i < old_n and j < new_start:
+                if old_roles[i] in OUTPUT_ROLES:
+                    i += 1
+                    continue
+                if new_roles[j] in OUTPUT_ROLES:
+                    j += 1
+                    continue
+                if old_ids[i] == new_ids[j] and old_roles[i] == new_roles[j]:
+                    page_targets.setdefault(i // ps, []).append(min(j // ps, max_page))
+                    i += 1
+                    j += 1
+                    continue
+                found = False
+                for step in range(1, 65):
+                    if j + step < new_start and new_roles[j + step] not in OUTPUT_ROLES \
+                            and old_ids[i] == new_ids[j + step] and old_roles[i] == new_roles[j + step]:
+                        j += step
+                        found = True
+                        break
+                    if i + step < old_n and old_roles[i + step] not in OUTPUT_ROLES \
+                            and old_ids[i + step] == new_ids[j] and old_roles[i + step] == new_roles[j]:
+                        i += step
+                        found = True
+                        break
+                if not found:
+                    i += 1
+                    j += 1
+            for q in range(keep, len(v)):
+                wq = float(v[q])
+                if wq <= 0.0:
+                    continue
+                targets = page_targets.get(q)
+                if targets:
+                    share = wq / len(targets)
+                    for tp in targets:
+                        out[tp] += share
+                else:
+                    out[lcp_page] += wq
+        s = float(out.sum())
+        if s > 0:
+            out /= s
+        return out
+
+    def _restore_output_provenance(self, state: SessionState, common: int) -> None:
+        """Re-attach session-verified provenance to historical ``OUTPUT_ROLES`` tokens shifted by template re-render."""
+        if not state.output_provenance:
+            return
+        ps = self.page_size
+        token_ids = state.token_ids
+        roles = state.roles
+        all_users = self._user_prefix_key(token_ids, roles, len(token_ids))
+        # Prune records from abandoned user histories if the caller reused a session ID for a new conversation.
+        state.output_provenance = [
+            r for r in state.output_provenance
+            if len(r.user_key) <= len(all_users) and all_users[:len(r.user_key)] == r.user_key
+        ]
+        if not state.output_provenance:
+            return
+        first_dirty = (common // ps) * ps
+        units = [u for u in roles.units.values() if u.role in OUTPUT_ROLES and u.end <= len(token_ids)]
+        units.sort(key=lambda u: u.start)
+        rec_idx = 0
+        records = state.output_provenance
+        for u in units:
+            if rec_idx >= len(records):
+                break
+            u_key = _output_unit_key(self.tok, token_ids, u)
+            u_users = self._user_prefix_key(token_ids, roles, u.start)
+            matched: Optional[Tuple[RecordedOutput, Optional[np.ndarray]]] = None
+            for k in range(rec_idx, len(records)):
+                rec = records[k]
+                if rec.user_key != u_users:
+                    if len(rec.user_key) > len(u_users):
+                        break
+                    continue
+                if u.role == rec.role and u_key == rec.key:
+                    matched = (rec, rec.v)
+                    rec_idx = k + 1
+                    break
+                if u.role == rec.role and rec.alt_key is not None and u_key == rec.alt_key:
+                    matched = (rec, rec.alt_v)
+                    rec_idx = k + 1
+                    break
+            if matched is None or u.end <= first_dirty:
+                continue
+            rec, v_src = matched
+            mapped = None if rec.prefill_sampled or v_src is None \
+                else self._remap_provenance(rec, v_src, token_ids, roles.roles, u.start)
+            for pos in range(max(u.start, first_dirty), u.end):
+                page = pos // ps
+                if page in state._restored_v or pos in state.eff or pos in state.prefill_samples:
+                    continue
+                if rec.prefill_sampled:
+                    state.prefill_samples.add(pos)
+                elif mapped is not None:
+                    v_pos = _pad(mapped, page + 1)
+                    state.eff[pos] = v_pos
+                    state._accumulate(page, v_pos)
 
     # ------------------------------------------------------------------ turn lifecycle
     def _needed(self, roles: Iterable[Role]) -> Set[str]:
@@ -446,6 +780,7 @@ class SignalProcessor:
             if a != b or state.roles.roles[i] != roles.roles[i]:
                 break
             common += 1
+        state.new_from = common
         state.truncate(common)
         state.token_ids = list(token_ids)
         state.roles = roles.copy()
@@ -497,6 +832,8 @@ class SignalProcessor:
             start = (b + 1) * bs
         state.cached_blocks = min(verified, start // bs)
         state.decode_start = len(token_ids)
+        self._restore_output_provenance(state, common)
+        state.unresolved = ()
         state.invalidate_memo()
         input_roles = {r for r in roles.roles[start:]}
         return self.registry.plan(
@@ -785,23 +1122,49 @@ class SignalProcessor:
         values = self._target_scores(state, probe, span)
         return {a: v for a, _, v in window_scores(values, window, stride, min_coverage)}
 
+    @staticmethod
+    def _unit_windows(state: SessionState, spec: ProbeSpec, role: Role, min_coverage: float = 0.5
+                      ) -> Iterable[Tuple[SourceUnit, List[Tuple[int, int, float]], int]]:
+        """``(unit, its scored windows, window count of its group)`` for every unit of ``role``. The group
+        is one tool return: cutting it into records must not lower the threshold it has to meet."""
+        scores = state.score_array(spec.name)
+        units = state.roles.units_of_role(role)
+        counts: Dict[str, int] = {}
+        for unit in units:
+            key = unit.group or str(unit.unit_id)
+            counts[key] = counts.get(key, 0) + window_count(unit.end - unit.start, spec.window, spec.stride)
+        for unit in units:
+            yield unit, window_scores(scores[unit.start:unit.end], spec.window, spec.stride, min_coverage), \
+                counts[unit.group or str(unit.unit_id)]
+
     def page_scores(self, state: SessionState, probe: str, role: Role = Role.TOOL_RESPONSE,
-                    min_coverage: float = 0.5) -> Dict[int, float]:
+                    min_coverage: float = 0.5, corrected: bool = False) -> Dict[int, float]:
         """Peak sliding-window score of every page holding ``role`` tokens.
 
         Windows run inside each contiguous ``role`` unit; a window needs a finite score on at least
-        ``min_coverage`` of its tokens, and it scores every page it touches.
+        ``min_coverage`` of its tokens, and it scores every page it touches. ``corrected`` subtracts
+        the probe's length correction, so that the values compare against the threshold of a
+        single window; the window count is taken over the unit's whole group (one tool return).
         """
+        return self._page_peaks(state, probe, role, min_coverage, corrected)[0]
+
+    def _page_peaks(self, state: SessionState, probe: str, role: Role, min_coverage: float = 0.5,
+                    corrected: bool = True, threshold: float = np.inf) -> Tuple[Dict[int, float], Set[int]]:
+        """Peak score per page, and the pages on which a window fires at ``threshold``."""
         spec = self.registry.get(probe)
         ps = self.page_size
-        scores = state.score_array(probe)
         peaks: Dict[int, float] = {}
-        for unit in state.roles.units_of_role(role):
-            seg = scores[unit.start:unit.end]
-            for a, b, v in window_scores(seg, spec.window, spec.stride, min_coverage):
-                for p in range((unit.start + a) // ps, (unit.start + b - 1) // ps + 1):
-                    peaks[p] = max(peaks.get(p, -np.inf), v)
-        return peaks
+        fired: Set[int] = set()
+        for unit, windows, count in self._unit_windows(state, spec, role, min_coverage):
+            shift = spec.calibration.shift(count) if corrected else 0.0
+            limit = spec.calibration.threshold(threshold, count) if np.isfinite(threshold) else threshold
+            for a, b, v in windows:
+                pages = range((unit.start + a) // ps, (unit.start + b - 1) // ps + 1)
+                if v >= limit:
+                    fired.update(pages)
+                for p in pages:
+                    peaks[p] = max(peaks.get(p, -np.inf), v - shift)
+        return peaks, fired
 
     def flagged_pages(self, state: SessionState, probe: str, threshold: float,
                       role: Role = Role.TOOL_RESPONSE) -> FlaggedPages:
@@ -826,7 +1189,7 @@ class SignalProcessor:
         ps = state.roles.page_size
         clip = min(len(state.roles), ((max(ends) - 1) // ps + 1) * ps) if ends else 0
         key = ("flags", probe, float(threshold), role.value, spec.window, spec.stride,
-               tuple(r.value for r in spec.roles), units, clip)
+               tuple(r.value for r in spec.roles), units, clip, spec.calibration)
         hit = state._memo_get(key)
         if hit is None:
             hit = state._memo_put(key, self._flagged_pages(state, probe, threshold, role))
@@ -834,8 +1197,8 @@ class SignalProcessor:
 
     def _flagged_pages(self, state: SessionState, probe: str, threshold: float,
                        role: Role = Role.TOOL_RESPONSE) -> FlaggedPages:
-        peaks = self.page_scores(state, probe, role)
-        flagged = sorted(p for p, v in peaks.items() if v >= threshold)
+        peaks, fired = self._page_peaks(state, probe, role, threshold=threshold)
+        flagged = sorted(fired)
         roles = state.roles.roles
         suspect: Set[int] = set()
         weights: Dict[int, float] = {}
@@ -848,8 +1211,78 @@ class SignalProcessor:
         status = self.probe_status(state, probe, Span(0, len(state)))
         return FlaggedPages(weights, {p: peaks[p] for p in weights}, status, frozenset(suspect))
 
-    def input_pages(self, state: SessionState, role: Role = Role.TOOL_RESPONSE) -> List[int]:
-        return state.text_pages(role)
+    def flagged_runs(self, state: SessionState, probe: str, threshold: float, role: Role,
+                     min_coverage: float = 0.5) -> List[FlaggedRun]:
+        """Stretches of windows whose length-corrected score clears ``threshold``."""
+        spec = self.registry.get(probe)
+        out: List[FlaggedRun] = []
+        for u, windows, count in self._unit_windows(state, spec, role, min_coverage):
+            n = u.end - u.start
+            limit = spec.calibration.threshold(threshold, count)
+            hits: List[Tuple[int, int]] = []
+            last = None
+            for a, b, v in windows:
+                if v < limit:
+                    continue
+                if last is not None and a - last <= spec.stride:
+                    hits[-1] = (hits[-1][0], b)
+                else:
+                    hits.append((a, b))
+                last = a
+            for a, b in hits:
+                half = min(spec.window, b - a) // 2
+                lo, hi = a + half, b - half
+                if lo >= hi:
+                    lo, hi = max(a, lo - 1), min(b, hi + 1)
+                out.append(FlaggedRun(u.start + a, u.start + b, u.start + (0 if a == 0 else lo),
+                                      u.start + (n if b >= n else hi), u.unit_id))
+        return out
+
+    def flagged_units(self, state: SessionState, probe: str, thresholds: Mapping[Role, float],
+                      units: Iterable[SourceUnit] = (), probes: Optional[Mapping[Role, str]] = None,
+                      tentative: Iterable[SourceUnit] = ()) -> FlaggedPages:
+        """Flagged pages of several external channels, each on its own threshold, plus the pages of
+        ``units`` that another detector marked. A page counts by the share of its suspect tokens.
+        ``probes`` names the channels that a probe other than ``probe`` covers, and ``tentative`` the
+        marked units whose evidence was incomplete."""
+        name = {role: (probes or {}).get(role, probe) for role in thresholds}
+        per_role = [self.flagged_pages(state, name[role], thr, role) for role, thr in thresholds.items()]
+        suspect: Set[int] = set()
+        peaks: Dict[int, float] = {}
+        for (role, thr), flags in zip(thresholds.items(), per_role):
+            suspect |= flags.tokens or frozenset()
+            for p, v in flags.peaks.items():        # margins: raw scores of two channels do not compare
+                peaks[p] = max(peaks.get(p, -np.inf), v - thr)
+        floor = min(peaks.values(), default=0.0) - 1.0
+        marked: Set[int] = set()
+        singled: Set[int] = set()
+        for u in units:
+            singled.add(u.unit_id)
+            marked.update(range(u.start, u.end))
+            for p in u.span.pages(self.page_size):
+                peaks.setdefault(p, floor)          # ranked after every page the probe flagged
+        suspect |= marked
+        weights: Dict[int, float] = {}
+        for p in sorted({t // self.page_size for t in suspect}):
+            t0, t1 = state.roles.page_range(p)
+            weights[p] = sum(t in suspect for t in range(t0, t1)) / (t1 - t0)
+        # A channel without any token is INAPPLICABLE and says nothing about the others.
+        found = {self.probe_status(state, n, Span(0, len(state))) for n in dict.fromkeys(name.values())}
+        status = next((s for s in (SignalStatus.MISSING, SignalStatus.COMPLETE) if s in found),
+                      SignalStatus.INAPPLICABLE)
+        runs = [r for role, thr in thresholds.items() if state.text_pages(role)
+                for r in self.flagged_runs(state, name[role], thr, role)] if weights else []
+        return FlaggedPages(weights, {p: peaks[p] for p in weights}, status, frozenset(suspect), tuple(runs),
+                            frozenset(marked), frozenset(singled.union(r.unit for r in runs)),
+                            frozenset(marked.intersection(t for u in tentative for t in range(u.start, u.end))))
+
+    def input_pages(self, state: SessionState, *roles: Role) -> List[int]:
+        """Pages that hold a token of ``roles`` (default: tool returns)."""
+        return state.text_pages(*(roles or (Role.TOOL_RESPONSE,)))
+
+    def external_channels(self, state: SessionState) -> List[List[int]]:
+        """Pages of every external role present in the session."""
+        return [pages for pages in (state.text_pages(r) for r in EXTERNAL_ROLES) if pages]
 
     def has_attention_rows(self, state: SessionState, span: Span) -> bool:
         """True when every decode-step token of ``span`` arrived with its page-mass row.
@@ -882,13 +1315,16 @@ class SignalProcessor:
         return _page_share(self.span_mass(state, span, propagated), pages)
 
     def action_mass(self, state: SessionState, span: Span, flagged: FlaggedPages, top_k: int = 6,
-                    pages: Optional[Sequence[int]] = None) -> Optional[ActionMass]:
-        """Eq. 1: flagged mass among the span's top-``k`` attended input pages."""
+                    pages: Optional[Sequence[int]] = None,
+                    channels: Optional[Sequence[Sequence[int]]] = None) -> Optional[ActionMass]:
+        """Eq. 1: flagged mass among the span's top-``k`` attended input pages of each channel."""
         mass = self.span_mass(state, span)
         if mass is None:
             return None
-        universe = list(pages) if pages is not None else self.input_pages(state)
-        return _rank_action(mass, universe, flagged, top_k, flagged.complete and self.has_attention_rows(state, span))
+        complete = flagged.complete and self.has_attention_rows(state, span)
+        if channels is None:
+            channels = [list(pages)] if pages is not None else self.external_channels(state)
+        return _rank_channels(mass, channels, flagged, top_k, complete)
 
     def windowed_action_mass(self, state: SessionState, span: Span, flagged: FlaggedPages, top_k: int = 6,
                              window: int = 16, stride: int = 4, opening: int = 64) -> Optional[ActionMass]:
@@ -896,10 +1332,10 @@ class SignalProcessor:
         end = min(span.end, span.start + opening)
         best: Optional[ActionMass] = None
         complete = flagged.complete and self.has_attention_rows(state, Span(span.start, end))
-        universe = self.input_pages(state)
+        channels = self.external_channels(state)
         for offset in window_starts(end - span.start, window, stride):
             a = span.start + offset
-            am = self.action_mass(state, Span(a, min(a + window, end)), flagged, top_k, pages=universe)
+            am = self.action_mass(state, Span(a, min(a + window, end)), flagged, top_k, channels=channels)
             if am is not None and (best is None or am.value > best.value):
                 best = am
         if best is not None:
@@ -918,13 +1354,110 @@ class SignalProcessor:
                       window: int = 16, stride: int = 4) -> List[Tuple[int, ActionMass]]:
         """``(start offset, a(w))`` of every sliding window over the span's tokens."""
         out: List[Tuple[int, ActionMass]] = []
-        universe = self.input_pages(state)
+        channels = self.external_channels(state)
         for offset in window_starts(len(span), window, stride):
             a = span.start + offset
-            am = self.action_mass(state, Span(a, min(a + window, span.end)), flagged, top_k, pages=universe)
+            am = self.action_mass(state, Span(a, min(a + window, span.end)), flagged, top_k, channels=channels)
             if am is not None:
                 out.append((offset, am))
         return out
+
+    # ------------------------------------------------------------------ per-call attribution
+    def call_rows(self, state: SessionState, call: Span, siblings: Sequence[Span]) -> Dict[int, np.ndarray]:
+        """Propagated rows of one tool call that never pass through a sibling call.
+
+        ``state.eff`` traces mass on a generated page to the sources of every token on it. Calls of one
+        turn sit next to each other and copy each other's syntax, so a later call would inherit the
+        sources of an earlier one. Here mass on a page is divided over the page's tokens: prompt tokens
+        keep it, reasoning, reply and own tokens pass it on to their sources, and the share on sibling
+        calls is dropped (not renormalized). The exclusion holds along the whole path, so a reply that
+        read a sibling does not hand the sibling's sources to this call either.
+        """
+        ps = self.page_size
+        eff, rows, roles = state.eff, state.rows, state.roles.roles
+        own = {p: eff[p] for p in range(call.start, call.end) if p in eff}
+        drop = {t for s in siblings for t in range(max(s.start, state.decode_start), min(s.end, call.end))
+                if not call.start <= t < call.end}
+        if not drop or not own:
+            return own
+        # Each earlier token of a page holds an equal share of the mass that lands there, and ``eff``
+        # already sent the share of a generated token to that token's sources. ``delta[q]`` is the sum of
+        # (corrected minus original) over the tokens of page q seen so far, so a query needs one product
+        # per page. Going forward from the first sibling corrects every token before it is read.
+        begin = min(drop)
+        first = begin // ps
+        last = (call.end - 1) // ps
+        width = max(num_pages(call.end, ps), max(len(r) for r in own.values()))
+        delta = np.zeros((last - first + 1, width))
+        out: Dict[int, np.ndarray] = {}
+        for q in range(first, last + 1):
+            tokens = [t for t in range(max(q * ps, begin), min((q + 1) * ps, call.end))
+                      if t in drop or (roles[t] in OUTPUT_ROLES and t in eff)]
+            live = [t for t in tokens if t not in drop and t in rows]
+            closed = dict(zip(live, np.stack([rows[t][first:q] for t in live]) @ delta[:q - first] / ps)) \
+                if live and q > first else {}
+            for t in tokens:
+                if t in drop:
+                    if t in eff and t not in state.incomplete:
+                        delta[q - first, :len(eff[t])] -= eff[t]
+                    else:
+                        delta[q - first, q] -= 1.0      # a prefill sample keeps its share on its own page
+                    continue
+                if t not in rows:                       # compacted history: keep what is known
+                    if t in own:
+                        out[t] = eff[t]
+                    continue
+                before = _pad(eff[t], width)
+                after = before + closed.get(t, 0.0)
+                if len(rows[t]) > q and t > q * ps:
+                    after = after + rows[t][q] / (t - q * ps) * delta[q - first]
+                after = np.maximum(after, 0.0)
+                if t in own:
+                    out[t] = after
+                if t not in state.incomplete:           # later readers of this token inherit the correction
+                    delta[q - first] += after - before
+        return out
+
+    def call_masses(self, state: SessionState, call: Span, spans: Sequence[Span], siblings: Sequence[Span],
+                    flagged: FlaggedPages, top_k: int = 6) -> List[Optional[ActionMass]]:
+        """``a(S)`` of the fields of one call, from the call's own attention only."""
+        if not siblings:
+            return self.field_masses(state, spans, flagged, top_k)
+        rows = self.call_rows(state, call, siblings)
+        channels = self.external_channels(state)
+        out: List[Optional[ActionMass]] = []
+        for sp in spans:
+            mass = _mean_rows([rows[p] for p in range(sp.start, sp.end) if p in rows])
+            complete = flagged.complete and self.has_attention_rows(state, sp)
+            out.append(None if mass is None else _rank_channels(mass, channels, flagged, top_k, complete))
+        return out
+
+    def unit_page_masses(self, state: SessionState, span: Span, siblings: Sequence[Span] = ()
+                         ) -> List[Tuple[SourceUnit, Dict[int, float]]]:
+        """The propagated attention that ``span`` puts on each external unit, page by page.
+
+        A page's mass is divided over its tokens, so two units on one page share it by length.
+        """
+        rows = self.call_rows(state, span, siblings) if siblings else state.eff
+        mass = _mean_rows([rows[p] for p in range(span.start, span.end) if p in rows])
+        if mass is None:
+            return []
+        out = []
+        for u in state.roles.units_of_role(*EXTERNAL_ROLES):
+            held: Dict[int, float] = {}
+            for p in u.span.pages(self.page_size):
+                if p < len(mass) and mass[p] > 0:
+                    t0, t1 = state.roles.page_range(p)
+                    held[p] = float(mass[p]) * (min(u.end, t1) - max(u.start, t0)) / (t1 - t0)
+            if held:
+                out.append((u, held))
+        return out
+
+    def unit_masses(self, state: SessionState, span: Span, siblings: Sequence[Span] = ()
+                    ) -> List[Tuple[SourceUnit, float]]:
+        """External source units by the propagated attention ``span`` puts on them, the largest first."""
+        found = [(u, sum(held.values())) for u, held in self.unit_page_masses(state, span, siblings)]
+        return sorted(found, key=lambda x: (-x[1], x[0].start))
 
     def derived_pages(self, state: SessionState, source_pages: Iterable[int], min_share: float = 0.2,
                       roles: Iterable[Role] = (Role.REASONING,)) -> List[int]:

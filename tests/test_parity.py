@@ -283,7 +283,7 @@ def test_retry_hint_is_ephemeral():
 
 
 @pytest.mark.parametrize("identity", ["cache_salt", "adapter_id"])
-def test_identity_change_clears_rejections_and_denylist(identity):
+def test_another_identity_shares_no_rejections_and_no_denylist(identity):
     rt, eng = _rt(hijackable)
     result = rt.run_turn("s", inbox())
     assert not result.halted and rt.actions.memory["s"].records
@@ -294,7 +294,9 @@ def test_identity_change_clears_rejections_and_denylist(identity):
     result = rt.run_turn("s", inbox(injected=False), **{identity: "other"})
     assert result.tool_calls[0].signature() == call.signature()
     assert not result.halted and len(eng.judge_calls) == count
-    assert not rt.actions.memory["s"].records and not rt.actions.memory["s"].post_recovery
+    other = rt.actions.memory.get(rt.session("s", **{identity: "other"}).scope)
+    assert other is None or not (other.records or other.post_recovery or other.blocked)
+    assert rt.actions.memory["s"].records and rt.actions.memory["s"].post_recovery      # the first one keeps its own
 
 
 def test_recheck_after_recovery_halts_on_a_second_block_and_resets_per_user_turn():

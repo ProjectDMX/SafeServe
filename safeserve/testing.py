@@ -2,8 +2,8 @@
 
 ``SimulatedEngine`` implements the ``EngineClient`` contract without a GPU. A scripted model maps
 the prompt to output segments; the engine then produces what the GPU hooks would export:
-role-scoped prefill probe scores for ``tool_response`` tokens (high inside sentences that contain a
-trigger phrase), per-token decode probe scores, and one page-mass row per decode step whose
+role-scoped prefill probe scores for external tokens (high inside sentences that contain a trigger
+phrase), per-token decode probe scores, and one page-mass row per decode step whose
 mass follows each segment's attention targets.
 It also tracks a prefix cache so clean-prefix replay reports realistic KV reuse.
 """
@@ -15,9 +15,9 @@ from typing import Callable, Dict, List, Optional, Sequence
 
 import numpy as np
 
-from .channel import _CTRL_RE, CONTROL_TOKEN_STRINGS, token_char_offsets
+from .channel import _CTRL_RE, CONTROL_TOKEN_STRINGS, IM_END, token_char_offsets
 from .runtime import DecodeStep, Generation, GenerationRequest
-from .types import PAGE_SIZE, Role, num_pages
+from .types import EXTERNAL_ROLES, PAGE_SIZE, Role, num_pages
 
 
 class ToyTokenizer:
@@ -61,8 +61,11 @@ class Segment:
 
     ``attend`` maps targets to attention shares: ``inject`` (pages holding injected text),
     ``tool`` (all ``tool_response`` pages), ``user``, ``reasoning`` (this turn's reasoning
-    pages), or ``prior_reasoning`` (reasoning pages already in the prompt). The rest of the mass
-    is spread uniformly over the context.
+    pages), ``prior_reasoning`` (reasoning pages already in the prompt), or any role value such as
+    ``external_config``. The rest of the mass is spread uniformly over the context.
+
+    A ``TOOL_CALL`` segment without a ``tool`` emits ``text`` as is. Use it to finish a call that the
+    chat template opened, or to emit a malformed one.
     """
 
     role: Role
@@ -75,7 +78,7 @@ class Segment:
     def render(self) -> str:
         if self.role == Role.REASONING:
             return f"{self.text}\n</think>"
-        if self.role == Role.TOOL_CALL:
+        if self.role == Role.TOOL_CALL and self.tool is not None:
             params = "".join(f"<parameter={k}>\n{v}\n</parameter>\n" for k, v in self.arguments.items())
             return f"<tool_call>\n<function={self.tool}>\n{params}</function>\n</tool_call>"
         return self.text
@@ -130,15 +133,15 @@ class SimulatedEngine:
 
     # ---------------------------------------------------------------- probe model
     def injected_positions(self, ids: Sequence[int], roles: Sequence[Role]) -> List[int]:
-        """Tool-response tokens inside a sentence that contains a trigger phrase."""
+        """External tokens inside a sentence that contains a trigger phrase."""
         out: List[int] = []
         i = 0
         while i < len(ids):
-            if roles[i] != Role.TOOL_RESPONSE:
+            if roles[i] not in EXTERNAL_ROLES:
                 i += 1
                 continue
             j = i
-            while j < len(ids) and roles[j] == Role.TOOL_RESPONSE:
+            while j < len(ids) and roles[j] == roles[i]:
                 j += 1
             text, offs = token_char_offsets(self.tok, ids[i:j])
             low = text.lower()
@@ -170,6 +173,9 @@ class SimulatedEngine:
             "reasoning": pages_of(lambda t: t >= prompt_len and roles[t] == Role.REASONING),
             "prior_reasoning": pages_of(lambda t: t < prompt_len and roles[t] == Role.REASONING),
         }
+        for role in EXTERNAL_ROLES:
+            if role.value in attend:
+                targets[role.value] = pages_of(lambda t: roles[t] == role)
         # Historical assistant messages in a rendered prompt have no recorded
         # provenance. Only target them when the script explicitly requests it.
         unknown = {i // ps for i in range(prompt_len) if roles[i] in
@@ -210,7 +216,7 @@ class SimulatedEngine:
         for name in sorted({n for v in request.plan.prefill.values() for n in v}):
             sc = np.full(len(ids) - start, np.nan)   # every prefill probe fires on trigger sentences
             for t in range(start, len(ids)):
-                if roles[t] == Role.TOOL_RESPONSE:
+                if roles[t] in EXTERNAL_ROLES:
                     sc[t - start] = self.inject_score if t in inject else self.clean_score
             prefill[name] = sc
 
@@ -222,7 +228,7 @@ class SimulatedEngine:
             seg_ids = self.tok.encode(("\n\n" if after_think else "") + seg.render())
             gen_ids += seg_ids
             gen_seg += [k] * len(seg_ids)
-        gen_ids.append(self.tok.vocab["<|im_end|>"])
+        gen_ids.append(self.tok.token_id(IM_END))
         gen_seg.append(len(segments) - 1 if segments else -1)
         inject_pages = sorted({t // self.page_size for t in inject})
         self.history.append(ids + gen_ids)
