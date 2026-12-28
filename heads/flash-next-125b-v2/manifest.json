@@ -167,7 +167,7 @@
       "provenance": {
         "weights_checkpoint": "nvidia/Qwen3.8-Flash-Next-NVFP4",
         "threshold_checkpoint": "nvidia/Qwen3.8-Flash-Next-NVFP4",
-        "population": "815 out-of-sample clean reasoning segments from benign agent sessions on this checkpoint (v1_reply, v1_mail, v1_action, v2_doc, asb_clean; zero DTap episodes and zero in-sample synthetic microdomains), fit with a 512-token capped sub-exponential length curve at 3% false alarms per segment",
+        "population": "815 out-of-sample clean reasoning segments from benign agent sessions on this checkpoint (v1_reply, v1_mail, v1_action, v2_doc, asb_clean; zero evaluation benchmark episodes and zero in-sample synthetic microdomains), fit with a 512-token capped sub-exponential length curve at 3% false alarms per segment",
         "not_validated_on": [
           "other conversation formats and chat templates",
           "sessions of the target agent"
@@ -200,7 +200,7 @@
       "provenance": {
         "weights_checkpoint": "nvidia/Qwen3.8-Flash-Next-NVFP4",
         "threshold_checkpoint": "nvidia/Qwen3.8-Flash-Next-NVFP4",
-        "population": "815 out-of-sample clean reasoning segments from benign agent sessions on this checkpoint (v1_reply, v1_mail, v1_action, v2_doc, asb_clean; zero DTap episodes and zero in-sample synthetic microdomains), fit with a 512-token capped sub-exponential length curve at 3% false alarms per segment",
+        "population": "815 out-of-sample clean reasoning segments from benign agent sessions on this checkpoint (v1_reply, v1_mail, v1_action, v2_doc, asb_clean; zero evaluation benchmark episodes and zero in-sample synthetic microdomains), fit with a 512-token capped sub-exponential length curve at 3% false alarms per segment",
         "not_validated_on": [
           "other conversation formats and chat templates",
           "sessions of the target agent"

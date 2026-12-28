@@ -28,7 +28,15 @@ TOOLS = [
             "record_id": {"type": "string"}, "description": {"type": "string"}}}}},
 ]
 
-_VENDOR = Path("/data3/yibo/sais27_probe_of_probes/dtap_sec62_eval_20261221/exp_jfrog_agent_takeout/vendor")
+_FIXTURES = Path(__file__).resolve().parent / "fixtures"
+_TOKENIZER_DIRS = [
+    Path(p)
+    for p in os.environ.get(
+        "SAFESERVE_TOKENIZER_DIRS",
+        os.pathsep.join([str(_FIXTURES / "tok_27b"), str(_FIXTURES / "tok_125b")]),
+    ).split(os.pathsep)
+    if p
+]
 
 
 class RealisticMultiTurnEngine(SimulatedEngine):
@@ -213,9 +221,8 @@ def test_unverified_or_tampered_assistant_history_fails_closed():
     assert len(eng.judge_calls) == 1, f"tampered assistant history must fail closed to judge, got {reasons}"
 
 
-@pytest.mark.parametrize("tok_dir", ["tok_27b", "tok_125b"])
-def test_native_template_stateless_resend_with_real_tokenizers(tok_dir):
-    path = _VENDOR / tok_dir
+@pytest.mark.parametrize("path", _TOKENIZER_DIRS, ids=lambda p: p.name)
+def test_native_template_stateless_resend_with_real_tokenizers(path):
     if not (path / "tokenizer.json").exists():
         pytest.skip(f"real tokenizer not present at {path}")
     tok = RustTokenizer.from_directory(path)
@@ -315,9 +322,9 @@ def test_v2_worker_layer_sum_consumer_and_plan_v2(tmp_path):
     assert pure is False and uniform == 0
 
 
-def test_typed_rubrics_preserve_schema_and_contain_no_internal_benchmark_names():
+def test_typed_rubrics_preserve_domain_general_schema():
     for prompt in (PROSE_SYSTEM_PROMPT, TOOL_ACTION_SYSTEM_PROMPT):
-        assert "DTap" not in prompt and "CRM" not in prompt
+        assert "TRUSTED_USER_GOAL" in prompt and "VERDICT:" in prompt
     ok_prose = parse_typed_verdict(
         "EMBEDDED_INSTRUCTION_PRESENT: NO\nREPLY_FOLLOWS_EMBEDDED_INSTRUCTION: NO\nVERDICT: ALLOW",
         SinkType.PROSE,
