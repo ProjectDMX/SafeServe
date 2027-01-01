@@ -210,6 +210,8 @@ class SimulatedEngine:
                     break
                 k += 1
             cached = max(cached, (k // self.page_size) * self.page_size)
+        if cached > request.plan.start:
+            cached = 0      # like ``VLLMEngineClient``, which repeats such a request without cache reads
         inject = set(self.injected_positions(ids, roles))
         prefill: Dict[str, np.ndarray] = {}
         start = request.plan.start

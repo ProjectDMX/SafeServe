@@ -765,6 +765,12 @@ class SignalProcessor:
         restored from the Signal Cache, and only the remaining suffix is scored by the engine. A
         prefix block (kept or cached) that misses a prefill probe registered after it was scored
         ends the reusable prefix, so the new probe rescores it and ``commit`` refreshes its entry.
+
+        A generated token can change its role when a stateless client sends the turn back: the newline
+        before ``</think>`` is reasoning while it is decoded and control text once a template writes it.
+        No prefill probe reads either role, so such tokens do not stand in the way of KV reuse. One token
+        without a verified score that a prefill probe reads, under its recorded or its new role, does:
+        ``start`` then stays in front of all of them and engine cache reads are turned off.
         """
         if len(roles) != len(token_ids) or roles.page_size != self.page_size:
             raise ValueError("invalid prompt role map")
@@ -831,6 +837,12 @@ class SignalProcessor:
                 state.tags.setdefault(b, set()).update(entry.tags)
             start = (b + 1) * bs
         state.cached_blocks = min(verified, start // bs)
+        reusable = max(common, len(hits) * bs)      # what the engine may hold of this prompt
+        probed = {r for spec in self.registry if spec.phase == "prefill" for r in spec.roles}
+        if start >= common and all(roles.roles[i] not in probed
+                                   and Role.from_code(hits[i // bs].roles[i % bs]) not in probed
+                                   for i in range(start, reusable)):
+            start = reusable
         state.decode_start = len(token_ids)
         self._restore_output_provenance(state, common)
         state.unresolved = ()
@@ -838,7 +850,7 @@ class SignalProcessor:
         input_roles = {r for r in roles.roles[start:]}
         return self.registry.plan(
             start, input_roles, OUTPUT_ROLES,
-            skip_prefix_cache=(start < common) or (verified < len(hits)),
+            skip_prefix_cache=start < reusable,
         )
 
     def ingest_prefill(self, state: SessionState, probe: str, start: int, scores: Sequence[float]) -> None:
