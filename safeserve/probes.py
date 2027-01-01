@@ -210,8 +210,8 @@ class ObservationPlan:
     """What the engine hooks evaluate for one request step.
 
     ``start`` is the first token position that still needs scoring (positions before it were
-    restored from the Signal Cache). ``prefill`` and ``decode`` map each role to the probes
-    scored on tokens of that role.
+    restored from the Signal Cache, or hold a role that no prefill probe reads). ``prefill`` and
+    ``decode`` map each role to the probes scored on tokens of that role.
     """
 
     start: int
@@ -219,7 +219,7 @@ class ObservationPlan:
     decode: Dict[Role, Tuple[str, ...]] = field(default_factory=dict)
     layers: Tuple[int, ...] = ()
     version: int = 0
-    skip_prefix_cache: bool = False   # True when a newly registered probe needs rescoring of a cached prefix
+    skip_prefix_cache: bool = False   # True when a cached prefix holds a token that still needs a prefill score
 
     @property
     def empty(self) -> bool:
